@@ -69,7 +69,7 @@ impl HireSettleContract {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
 
-        if !Self::is_company_disputer(&env, &company, &engagement.company) {
+        if !Self::is_company_disputer(&env, &company, &engagement.company, &engagement_id) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 
@@ -218,7 +218,7 @@ impl HireSettleContract {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
 
-        if !Self::is_company_disputer(&env, &company, &engagement.company) {
+        if !Self::is_company_disputer(&env, &company, &engagement.company, &engagement_id) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 
@@ -712,7 +712,8 @@ impl HireSettleContract {
             panic!("EvidenceWindowClosed");
         }
 
-        let company_side = Self::is_company_disputer(&env, &party, &engagement.company);
+        let company_side =
+            Self::is_company_disputer(&env, &party, &engagement.company, &engagement_id);
         let recruiter_side = Self::is_authorized_recruiter(&env, &party, &engagement.recruiter);
         if !company_side && !recruiter_side {
             panic!("{}", ERR_UNAUTHORIZED);

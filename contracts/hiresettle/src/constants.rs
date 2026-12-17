@@ -104,6 +104,10 @@ pub(crate) const FN_RECOVER_STRAY_TOKENS: u32 = 7;
 /// Maximum size of an open offer's `eligible_recruiters` allowlist
 /// (issue #677). Bounds the scan in `accept_engagement`.
 pub(crate) const MAX_ELIGIBLE_RECRUITERS: u32 = 20;
+/// Maximum number of engagements a scoped company team member may be limited
+/// to (`add_company_member`'s `engagement_ids`). Bounds the scope scan on
+/// every confirm and dispute.
+pub(crate) const MAX_COMPANY_MEMBER_SCOPE: u32 = 20;
 /// Per-function pause ids for `set_function_paused` (issue #589). They share
 /// the same `u32` id scheme as the sensitive setters but live in a disjoint
 /// range so the two features never collide.
