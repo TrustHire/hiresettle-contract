@@ -1072,6 +1072,38 @@ pub struct RecruiterStake {
     pub unbonding_release_ledger: u32,
 }
 
+/// Shares an underwriter queued for withdrawal (issue #761), stored under
+/// `DataKey4::UnderwriterUnbonding(provider, token)`. The shares stay in the
+/// token's total until they are claimed, so they keep absorbing claims.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnderwriterUnbond {
+    /// Shares waiting for the unbonding delay to elapse.
+    pub shares: i128,
+    /// Ledger at or after which the shares can be claimed. Every new
+    /// `withdraw_underwriting` call restarts it.
+    pub release_ledger: u32,
+}
+
+/// Insurance claim filed by a company against an engagement (issue #760),
+/// stored under `DataKey4::EngagementInsuranceClaim(engagement_id)`. A claim
+/// is open while `paid` is false and the ledger is at or before
+/// `voting_deadline_ledger`; after that it has lapsed.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct InsuranceClaim {
+    /// Hash of the off-chain evidence supporting the claim.
+    pub evidence_hash: BytesN<32>,
+    /// Ledger at which the claim was filed.
+    pub filed_at_ledger: u32,
+    /// Last ledger at which arbiters may approve the claim.
+    pub voting_deadline_ledger: u32,
+    /// Arbiters who have approved the claim so far.
+    pub approvals: Vec<Address>,
+    /// Set once quorum approval has paid the claim out.
+    pub paid: bool,
+}
+
 /// Receipt written when the company confirms a milestone through
 /// `confirm_milestone`, `confirm_milestone_with_note` or
 /// `batch_confirm_milestones` (issue #665). A later confirmation of the same

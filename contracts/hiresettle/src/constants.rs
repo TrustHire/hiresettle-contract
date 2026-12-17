@@ -152,6 +152,12 @@ pub(crate) const MAX_RECRUITER_STAKE_TIERS: u32 = 10;
 /// Default ledgers unstaked recruiter stake waits before withdrawal
 /// (issue #663): ~7 days.
 pub(crate) const DEFAULT_STAKE_UNBONDING_DELAY_LEDGERS: u32 = 120_960;
+/// Ledgers an underwriter's withdrawn shares wait before they can be claimed
+/// (issue #761): ~7 days.
+pub(crate) const UNDERWRITING_UNBONDING_DELAY_LEDGERS: u32 = 120_960;
+/// Ledgers an arbiter panel has to approve a filed insurance claim (issue
+/// #760) before it lapses: ~3 days, matching the dispute window.
+pub(crate) const INSURANCE_CLAIM_VOTING_LEDGERS: u32 = 51_840;
 /// FIFO cap on per-milestone proof history entries (issue #666).
 pub(crate) const MAX_PROOF_HISTORY_ENTRIES: u32 = 20;
 /// Maximum number of job-category specialization tags a pool arbiter may

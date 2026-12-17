@@ -271,6 +271,10 @@ pub enum ConfigKey {
     /// Per-token maximum allowed outflow in stroops (issue #690); an absent
     /// entry means unlimited (no breaker).
     TokenOutflowLimits,
+    /// Fraction of the remaining escrow a recruiter bond must keep covering,
+    /// in basis points (issue #763). Bond above this is releasable via
+    /// `release_excess_bond`. Default 10_000 (100 %).
+    BondRatioBps,
 }
 
 /// Role of a company team member (issue #575): which company-gated actions
@@ -752,6 +756,11 @@ pub enum DataKey4 {
     EngagementInsurancePremiums(String, Address),
     /// Issue #662: whether an engagement opted into insurance at creation.
     EngagementInsured(String),
+    /// Issue #762: maximum cumulative insurance payout per company for a
+    /// token. Absent or 0 means unlimited.
+    MaxCoveragePerCompany(Address),
+    /// Issue #762: cumulative insurance claim payouts by (company, token).
+    CompanyInsuranceUsage(Address, Address),
     /// Current owner of `(company, commitment)` (issue #675).
     CandidateOwner(Address, String),
     /// Commitment hash registered by an engagement (issue #675).
@@ -767,6 +776,15 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
+    /// Issue #761: active underwriter shares by (provider, token).
+    UnderwriterShares(Address, Address),
+    /// Issue #761: shares queued for withdrawal by (provider, token).
+    UnderwriterUnbonding(Address, Address),
+    /// Issue #761: total outstanding underwriter shares per token, including
+    /// shares that are unbonding.
+    UnderwriterTotalShares(Address),
+    /// Issue #760: the insurance claim filed against an engagement, if any.
+    EngagementInsuranceClaim(String),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).
