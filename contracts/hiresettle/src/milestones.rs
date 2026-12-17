@@ -784,43 +784,6 @@ impl HireSettleContract {
         );
     }
 
-    /// Return the confirmation receipt for a milestone (issue #665), or
-    /// `None` if it has not been confirmed through `confirm_milestone`,
-    /// `confirm_milestone_with_note` or `batch_confirm_milestones`. Milestones
-    /// settled another way (force confirmation, partial confirmation, dispute
-    /// resolution) have no receipt.
-    pub fn get_milestone_receipt(
-        env: Env,
-        engagement_id: String,
-        milestone_index: u32,
-    ) -> Option<MilestoneReceipt> {
-        env.storage()
-            .persistent()
-            .get(&DataKey3::MilestoneReceipt(engagement_id, milestone_index))
-    }
-
-    /// Store the receipt for a company confirmation (issue #665).
-    fn record_milestone_receipt(
-        env: &Env,
-        engagement_id: &String,
-        milestone_index: u32,
-        confirmed_by: &Address,
-        payment: i128,
-        note_hash: Option<String>,
-    ) {
-        let key = DataKey3::MilestoneReceipt(engagement_id.clone(), milestone_index);
-        let receipt = MilestoneReceipt {
-            confirmed_by: confirmed_by.clone(),
-            confirmed_at_ledger: env.ledger().sequence(),
-            payment,
-            note_hash,
-        };
-        env.storage().persistent().set(&key, &receipt);
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, 100_000, 6_300_000);
-    }
-
     /// Shared body of `confirm_milestone` and `confirm_milestone_with_note`.
     fn confirm_milestone_internal(
         env: Env,
@@ -852,6 +815,7 @@ impl HireSettleContract {
             milestone_index,
             &company,
             false,
+            note_hash,
         );
     }
 
@@ -868,6 +832,7 @@ impl HireSettleContract {
         milestone_index: u32,
         confirmer: &Address,
         by_oracle: bool,
+        note_hash: Option<String>,
     ) {
         let mut milestone = Self::get_milestone_or_panic(&engagement, milestone_index);
 
@@ -913,7 +878,7 @@ impl HireSettleContract {
             let net_payment = payment - fee_amount;
             engagement.released_amount += payment;
             // Issue #578: payout releases escrow.
-            Self::add_token_locked(env, &engagement.token, -payment);
+            Self::adjust_escrow(env, engagement_id, &engagement.token, -payment);
 
             let token_client = token::Client::new(env, &engagement.token);
             if fee_amount > 0 {
@@ -930,6 +895,7 @@ impl HireSettleContract {
                 Some(duration) => Self::start_streamed_payout(
                     env,
                     engagement_id,
+                    &engagement.token,
                     milestone_index,
                     net_payment,
                     duration,
@@ -959,6 +925,7 @@ impl HireSettleContract {
             Self::refund_no_show_forfeit(env, engagement_id, &engagement);
             Self::decrement_company_active_count(env, &engagement.company);
             Self::refund_split_withheld(env, engagement_id, &mut engagement);
+            Self::sweep_dust_on_completion(env, &mut engagement);
         }
         engagement.last_activity_ledger = env.ledger().sequence();
 
@@ -983,11 +950,11 @@ impl HireSettleContract {
         );
 
         Self::record_milestone_receipt(
-            &env,
-            &engagement_id,
+            env,
+            engagement_id,
             milestone_index,
-            &company,
             payment,
+            Some(confirmer.clone()),
             note_hash.clone(),
         );
 
@@ -1002,7 +969,7 @@ impl HireSettleContract {
         if let Some(note) = note_hash {
             env.events().publish(
                 (
-                    Symbol::new(&env, "milestone_confirmed_with_note"),
+                    Symbol::new(env, "milestone_confirmed_with_note"),
                     engagement_id.clone(),
                 ),
                 (milestone_index, payment, note),
@@ -1010,7 +977,7 @@ impl HireSettleContract {
         }
         // Issue #575: identify the team member when the confirmer is not the
         // company itself.
-        if Self::company_member_role(&env, &engagement.company, &company).is_some() {
+        if by_oracle {
             env.events().publish(
                 (
                     Symbol::new(env, "milestone_confirmed_by_oracle"),
@@ -1302,6 +1269,7 @@ impl HireSettleContract {
             milestone_index,
             released,
             Some(recruiter.clone()),
+            None,
         );
         if all_done {
             env.events().publish(
@@ -1477,7 +1445,7 @@ impl HireSettleContract {
 
         if payment > 0 {
             engagement.released_amount += payment;
-            Self::add_token_locked(&env, &engagement.token, -payment);
+            Self::adjust_escrow(&env, &engagement_id, &engagement.token, -payment);
             let token_client = token::Client::new(&env, &engagement.token);
             if earned > 0 {
                 let effective_bps = Self::payout_fee_bps(&env, &engagement_id, &engagement);
@@ -1497,6 +1465,7 @@ impl HireSettleContract {
                     Some(duration) => Self::start_streamed_payout(
                         &env,
                         &engagement_id,
+                        &engagement.token,
                         milestone_index,
                         net_payment,
                         duration,
@@ -1535,7 +1504,7 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .set(&DataKey::Engagement(engagement_id.clone()), &engagement);
-        Self::extend_engagement_ttl(&env, &engagement_id);
+        Self::bump_engagement_ttl(&env, &engagement_id);
         Self::emit_milestone_status_changed(
             &env,
             &engagement_id,
@@ -1771,8 +1740,6 @@ impl HireSettleContract {
                 MilestoneStatus::Confirmed,
             );
 
-            Self::record_milestone_receipt(&env, &engagement_id, idx, &company, payment, None);
-
             env.events().publish(
                 (
                     Symbol::new(&env, "milestone_confirmed"),
@@ -1786,6 +1753,7 @@ impl HireSettleContract {
                 idx,
                 payment,
                 Some(company.clone()),
+                None,
             );
             // Issue #575: identify the team member when the confirmer is not
             // the company itself.

@@ -33,7 +33,7 @@ impl HireSettleContract {
         if milestone.status != MilestoneStatus::Pending {
             panic!("RetainerAlreadyClaimed");
         }
-        if env.storage().persistent().has(&DataKey3::RetainerCancelled(
+        if env.storage().persistent().has(&DataKey4::RetainerCancelled(
             engagement_id.clone(),
             milestone_index,
         )) {
@@ -44,7 +44,7 @@ impl HireSettleContract {
         let unlock_at = if let Some(paused_at) = env
             .storage()
             .persistent()
-            .get::<_, u32>(&DataKey3::RetainerPausedAt(engagement_id.clone(), milestone_index))
+            .get::<_, u32>(&DataKey4::RetainerPausedAt(engagement_id.clone(), milestone_index))
         {
             paused_at.saturating_add(interval)
         } else {
@@ -60,7 +60,7 @@ impl HireSettleContract {
         let fee = Self::platform_fee_amount(&env, &engagement_id, gross, fee_bps);
         let net = gross - fee;
         engagement.released_amount += gross;
-        Self::add_token_locked(&env, &engagement.token, -gross);
+        Self::adjust_escrow(&env, &engagement_id, &engagement.token, -gross);
         let token_client = token::Client::new(&env, &engagement.token);
         if fee > 0 {
             Self::collect_platform_fee(
@@ -82,7 +82,7 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .set(&DataKey::Engagement(engagement_id.clone()), &engagement);
-        Self::extend_engagement_ttl(&env, &engagement_id);
+        Self::bump_engagement_ttl(&env, &engagement_id);
         env.events().publish(
             (
                 Symbol::new(&env, "retainer_instalment_claimed"),
@@ -120,7 +120,7 @@ impl HireSettleContract {
         engagement.milestones.set(milestone_index, milestone);
         env.storage()
             .persistent()
-            .set(&DataKey3::RetainerCancelled(engagement_id.clone(), milestone_index), &cancel_at);
+            .set(&DataKey4::RetainerCancelled(engagement_id.clone(), milestone_index), &cancel_at);
         env.storage()
             .persistent()
             .set(&DataKey::Engagement(engagement_id.clone()), &engagement);
@@ -139,7 +139,7 @@ impl HireSettleContract {
                 && m.status == MilestoneStatus::Pending
             {
                 env.storage().persistent().set(
-                    &DataKey3::RetainerPausedAt(engagement.id.clone(), i),
+                    &DataKey4::RetainerPausedAt(engagement.id.clone(), i),
                     &now,
                 );
             }
@@ -155,12 +155,12 @@ impl HireSettleContract {
             if let Some(paused_at) = env
                 .storage()
                 .persistent()
-                .get::<_, u32>(&DataKey3::RetainerPausedAt(engagement.id.clone(), i))
+                .get::<_, u32>(&DataKey4::RetainerPausedAt(engagement.id.clone(), i))
             {
                 let paused_for = now.saturating_sub(paused_at);
                 env.storage()
                     .persistent()
-                    .remove(&DataKey3::RetainerPausedAt(engagement.id.clone(), i));
+                    .remove(&DataKey4::RetainerPausedAt(engagement.id.clone(), i));
                 if matches!(&m.kind, MilestoneKind::Retainer(_))
                     && m.status == MilestoneStatus::Pending
                 {

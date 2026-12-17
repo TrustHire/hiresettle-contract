@@ -651,6 +651,122 @@ pub enum DataKey3 {
     EngagementStars(String),
     /// The recruiter's public reply to a rating (issue #685).
     RatingResponse(String),
+    /// Escrow currently held for one engagement (issue #671), maintained by
+    /// `adjust_escrow` independently of `total_amount` / `released_amount`
+    /// so `check_escrow_invariants` has two sources to compare.
+    EscrowBalance(String),
+    /// Cumulative escrow refunded to the company on an engagement without
+    /// being added to `released_amount` (issue #671).
+    EngagementRefunded(String),
+    /// Running total of pull-payout credits owed in a token (issue #672).
+    TokenClaimable(Address),
+    /// Running total of unsettled recruiter and co-recruiter bonds held in a
+    /// token (issue #672).
+    TokenBonded(Address),
+    /// Running total of redeemable company fee rebates held in a token
+    /// (issue #672).
+    TokenRebate(Address),
+    /// Running total of vested-but-unclaimed and still-vesting streamed
+    /// payouts held in a token (issue #672).
+    TokenStreamed(Address),
+    /// Issue #659: category assigned to a dispute on a milestone.
+    DisputeCategory(String, u32),
+    /// Issue #659: (engagement id, milestone index) pairs by dispute category.
+    DisputesByCategory(String),
+    /// Issue #668: exact absolute milestone amounts, parallel to milestones.
+    AbsoluteMilestoneAmounts(String),
+    /// Approvals collected for an N-way split renegotiation (issue #574).
+    SplitAmendmentApprovals(String),
+    /// Ledger at which a retention window started, per engagement/milestone
+    /// (issue #655). Absent for legacy engagements.
+    RetentionStartedAt(String, u32),
+    /// Pending company-reported early departure for a retention milestone
+    /// (issue #655), awaiting recruiter acceptance.
+    EarlyDepartureProposal(String, u32),
+    /// Hidden arbiter vote commitment for (engagement, milestone, arbiter)
+    /// (issue #656).
+    VoteCommit(String, u32, Address),
+    /// Evidence hashes attached during a dispute's evidence window
+    /// (issue #657), keyed by engagement and milestone.
+    DisputeEvidence(String, u32),
+    /// Candidate's co-signature on a Placement proof, keyed by
+    /// `(engagement_id, milestone_index)` (issue #654).
+    PlacementAttestation(String, u32),
+    /// Admin-configured window (in ledgers) in which the same candidate
+    /// commitment cannot be placed twice for one company (issue #573).
+    CandidateDuplicateWindow,
+    /// Company-scoped index from `(company, commitment)` to the engagement and
+    /// ledger where the candidate was committed (issue #573).
+    CandidatePlacement(Address, BytesN<32>),
+    /// Commitment submitted for an engagement's Placement milestone, keyed by
+    /// `(engagement_id, milestone_index)` (issue #573).
+    CandidateCommitment(String, u32),
+    /// Written-review hash anchored by `rate_recruiter_with_review`, keyed by
+    /// engagement (issue #595). Value is `(stars, review_hash)`.
+    EngagementReview(String),
+    /// Lifecycle status of an allowlisted token (issue #681).
+    TokenStatus(Address),
+    /// Rolling-window outflow accumulator for the per-token circuit breaker
+    /// (issue #690).
+    TokenCircuitBreaker(Address),
+}
+
+/// Third overflow storage key space: [`DataKey3`] would otherwise exceed the
+/// Soroban 50-variant union limit.
+#[contracttype]
+#[derive(Clone)]
+pub enum DataKey4 {
+    /// Admin-managed placement oracle registry (issue #667).
+    PlacementOracle(Address),
+    /// Placement oracle an engagement opted into at creation (issue #667).
+    EngagementOracle(String),
+    /// Recruiter-supplied invoice reference for (engagement_id,
+    /// milestone_index) (issue #669). Locked once the milestone is confirmed.
+    MilestoneInvoiceRef(String, u32),
+    /// Per-company external reference index: (company, external_ref) →
+    /// engagement_id (issue #572).
+    ExternalRef(Address, String),
+    /// External reference attached to an engagement at creation (issue #572).
+    EngagementExternalRef(String),
+    /// Registered attester and the scope it may verify (issue #661).
+    Attester(Address),
+    /// Who issued a recruiter's verification badge and when (issue #661).
+    RecruiterVerification(Address),
+    /// Who issued a company's verification badge and when (issue #661).
+    CompanyVerification(Address),
+    /// Recruiters an attester has verified (issue #661).
+    AttesterRecruiterBadges(Address),
+    /// Companies an attester has verified (issue #661).
+    AttesterCompanyBadges(Address),
+    /// Issue #660: company verification badge.
+    CompanyVerified(Address),
+    /// Issue #660: ledger at which a company verification badge expires (0 = never).
+    CompanyVerificationExpiry(Address),
+    /// Issue #662: insurance premium in basis points charged on insured payouts.
+    InsurancePremiumBps,
+    /// Issue #662: maximum claim, as a multiple of premiums paid by an engagement.
+    InsuranceClaimMultiplierBps,
+    /// Issue #662: insurance pool balance per token.
+    InsurancePool(Address),
+    /// Issue #662: premiums paid by (engagement, token).
+    EngagementInsurancePremiums(String, Address),
+    /// Issue #662: whether an engagement opted into insurance at creation.
+    EngagementInsured(String),
+    /// Current owner of `(company, commitment)` (issue #675).
+    CandidateOwner(Address, String),
+    /// Commitment hash registered by an engagement (issue #675).
+    CandidateCommitmentIndex(String),
+    /// Escrow dust recorded per completed engagement (issue #673).
+    EscrowDustRefund(String),
+    /// Ledger at which future retainer instalments were cancelled (issue #674).
+    RetainerCancelled(String, u32),
+    /// Ledger at which a retainer clock was paused (issue #674).
+    RetainerPausedAt(String, u32),
+    /// The single pending recruiter counter-offer on an `Offered`
+    /// engagement (issue #676).
+    CounterOffer(String),
+    /// Allowlist of recruiters who may claim an open offer (issue #677).
+    EligibleRecruiters(String),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).
@@ -661,4 +777,24 @@ pub enum ProofAction {
     Submitted,
     /// `withdraw_proof` moved it back to `Pending`.
     Withdrawn,
+}
+
+/// Dispute category code (issue #658). The variant order is part of the
+/// contract's storage and event encoding: append new variants only.
+#[contracttype]
+#[derive(Clone, PartialEq, Debug)]
+pub enum DisputeCategory {
+    ProofInvalid,
+    CandidateNoShow,
+    EarlyDeparture,
+    TermsMismatch,
+    Other,
+}
+
+impl Default for DisputeCategory {
+    /// Legacy dispute history entries (written before issue #658) had no
+    /// category and are read back as `Other`.
+    fn default() -> Self {
+        Self::Other
+    }
 }

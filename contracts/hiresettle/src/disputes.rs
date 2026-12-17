@@ -121,7 +121,14 @@ impl HireSettleContract {
             &DataKey3::DisputeCategory(engagement_id.clone(), milestone_index),
             &category,
         );
-        Self::raise_dispute(env, company, engagement_id, milestone_index, reason);
+        Self::raise_dispute(
+            env,
+            company,
+            engagement_id,
+            milestone_index,
+            reason,
+            DisputeCategory::Other,
+        );
     }
 
     /// Add a newly raised dispute to its category index (idempotent).
@@ -357,6 +364,9 @@ impl HireSettleContract {
 
         // Issue #581: count the newly raised dispute against the company.
         Self::record_dispute_raised_party(env, &engagement.company);
+        // Issue #659: maintain the category index on raise. Resolution paths
+        // deliberately leave this index untouched.
+        Self::record_dispute_category(env, engagement_id, milestone_index);
 
         // Issue #656: a new dispute starts with no hidden votes, even if an
         // earlier dispute on this milestone was never fully revealed.
@@ -623,7 +633,7 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .set(&DataKey::Engagement(engagement_id.clone()), &engagement);
-        Self::extend_engagement_ttl(&env, &engagement_id);
+        Self::bump_engagement_ttl(&env, &engagement_id);
     }
 
     // ----------------------------------------------------------
@@ -2957,6 +2967,7 @@ impl HireSettleContract {
             milestone_index,
             payment,
             Some(caller.clone()),
+            None,
         );
 
         if all_done {

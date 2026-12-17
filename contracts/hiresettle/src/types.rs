@@ -1,8 +1,8 @@
 //! Contract data structs (`#[contracttype]`).
 
-use soroban_sdk::{contracttype, Address, BytesN, String, Symbol, Vec};
+use soroban_sdk::{contracttype, Address, BytesN, Map, String, Symbol, Vec};
 use crate::{
-    ActionKind, ActorRole, EngagementStatus, MilestoneKind, MilestoneStatus, ProofAction,
+    ActionKind, ActorRole, DisputeCategory, EngagementStatus, MilestoneKind, MilestoneStatus, ProofAction,
     TimelineKind,
 };
 
@@ -144,6 +144,11 @@ pub struct Engagement {
     /// Optional candidate that must co-sign a Placement proof before the
     /// company can confirm it (issue #654). `None` preserves existing flow.
     pub candidate: Option<Address>,
+    /// Withholding destination deducted from every recruiter payout after
+    /// platform fees (issue #670). `None` disables withholding.
+    pub withholding_address: Option<Address>,
+    /// Withholding rate in basis points (issue #670).
+    pub withholding_bps: u32,
 }
 /// A lightweight read-only view of an engagement, suitable for list/dashboard APIs.
 ///
@@ -430,6 +435,14 @@ pub struct EngagementConfig {
     /// characters and unique per company. Looked up with
     /// `get_engagement_by_external_ref`.
     pub external_ref: Option<String>,
+    /// Optional candidate address that co-signs Placement proofs via
+    /// `attest_placement` (issue #654). `None` keeps today's behaviour.
+    pub candidate: Option<Address>,
+    /// Withholding destination applied to every recruiter payout on this
+    /// engagement (issue #670). `None` disables withholding.
+    pub withholding_address: Option<Address>,
+    /// Withholding rate in basis points (issue #670).
+    pub withholding_bps: u32,
 }
 /// Vesting record for a streamed milestone payout (issue #466), stored under
 /// `DataKey::StreamedPayout(engagement_id, milestone_index)`.
@@ -1066,14 +1079,21 @@ pub struct RecruiterStake {
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct MilestoneReceipt {
-    /// Address that confirmed: the company, its co-signer or a team member.
-    pub confirmed_by: Address,
+    /// Index of the confirmed milestone (issue #669).
+    pub milestone_index: u32,
+    /// Address that confirmed: the company, a co-signer, a team member, the
+    /// placement oracle, or the `force_confirm_milestone` caller. `None` for
+    /// permissionless auto-confirmation in `close_engagement_at_end`.
+    pub confirmed_by: Option<Address>,
     /// Ledger of the confirmation.
     pub confirmed_at_ledger: u32,
-    /// Gross amount released by the confirmation.
+    /// Gross amount released by the confirmation, before the platform fee.
     pub payment: i128,
+    /// Recruiter-supplied invoice reference, if one was set before
+    /// confirmation (issue #669).
+    pub invoice_ref: Option<String>,
     /// Optional note hash (e.g. an IPFS CID) the company attached, recording
-    /// why or with what caveats it confirmed.
+    /// why or with what caveats it confirmed (issue #665).
     pub note_hash: Option<String>,
 }
 
@@ -1142,4 +1162,40 @@ pub struct FeeQuote {
     pub arbiter_fee: Option<i128>,
     /// Amount left for the recruiter side after platform and arbiter fees.
     pub net_recruiter_amount: i128,
+}
+
+/// Who issued a verification badge (issue #661), returned by
+/// `get_recruiter_verification` / `get_company_verification`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct VerificationRecord {
+    /// The admin or registered attester that issued the badge.
+    pub issuer: Address,
+    /// Ledger at which the badge was issued.
+    pub issued_at_ledger: u32,
+}
+
+/// Owner of a candidate commitment for a company (issue #675).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CandidateOwner {
+    /// Recruiter that registered the commitment first.
+    pub recruiter: Address,
+    /// Engagement the commitment was registered against. Cleared when that
+    /// engagement is cancelled.
+    pub engagement_id: String,
+    /// Ledger at which ownership began; ownership expires
+    /// `ownership_window_ledgers` later.
+    pub registered_at_ledger: u32,
+}
+
+/// Fee quote / payout breakdown for a gross milestone amount (issue #670).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PayoutBreakdown {
+    pub gross: i128,
+    pub platform_fee: i128,
+    pub withholding: i128,
+    pub net: i128,
+    pub total_bps: u32,
 }

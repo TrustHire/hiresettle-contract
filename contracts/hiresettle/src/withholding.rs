@@ -31,12 +31,6 @@ impl HireSettleContract {
         }
     }
 
-    /// Alias used by fee-quote clients: same breakdown as
-    /// `get_payout_breakdown` but for a prospective gross amount.
-    pub fn get_fee_quote(env: Env, engagement_id: String, gross: i128) -> PayoutBreakdown {
-        Self::get_payout_breakdown(env, engagement_id, gross)
-    }
-
     /// Configured withholding `(address, bps)` for an engagement, if any.
     pub fn get_withholding(env: Env, engagement_id: String) -> Option<(soroban_sdk::Address, u32)> {
         let engagement = Self::get_engagement_internal(&env, &engagement_id);

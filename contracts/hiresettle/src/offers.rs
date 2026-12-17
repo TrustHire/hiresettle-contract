@@ -103,7 +103,7 @@ impl HireSettleContract {
             true,
         );
 
-        let key = DataKey3::EligibleRecruiters(id.clone());
+        let key = DataKey4::EligibleRecruiters(id.clone());
         env.storage().persistent().set(&key, &eligible_recruiters);
         env.storage()
             .persistent()
@@ -126,7 +126,7 @@ impl HireSettleContract {
     pub fn is_open_offer(env: Env, engagement_id: String) -> bool {
         env.storage()
             .persistent()
-            .has(&DataKey3::EligibleRecruiters(engagement_id))
+            .has(&DataKey4::EligibleRecruiters(engagement_id))
     }
 
     pub(crate) fn eligible_recruiters_internal(
@@ -135,7 +135,7 @@ impl HireSettleContract {
     ) -> Option<Vec<Address>> {
         env.storage()
             .persistent()
-            .get(&DataKey3::EligibleRecruiters(engagement_id.clone()))
+            .get(&DataKey4::EligibleRecruiters(engagement_id.clone()))
     }
 
     /// The eligible recruiter `caller` acts for: itself, or the eligible
@@ -198,7 +198,7 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .set(&DataKey::Engagement(engagement_id.clone()), engagement);
-        Self::extend_engagement_ttl(env, engagement_id);
+        Self::bump_engagement_ttl(env, engagement_id);
         Self::clear_offer_state(env, engagement_id);
 
         Self::emit_engagement_status_changed(
@@ -215,10 +215,10 @@ impl HireSettleContract {
     pub(crate) fn clear_offer_state(env: &Env, engagement_id: &String) {
         env.storage()
             .persistent()
-            .remove(&DataKey3::CounterOffer(engagement_id.clone()));
+            .remove(&DataKey4::CounterOffer(engagement_id.clone()));
         env.storage()
             .persistent()
-            .remove(&DataKey3::EligibleRecruiters(engagement_id.clone()));
+            .remove(&DataKey4::EligibleRecruiters(engagement_id.clone()));
     }
 
     // ----------------------------------------------------------
@@ -276,7 +276,7 @@ impl HireSettleContract {
             }
         };
 
-        let key = DataKey3::CounterOffer(engagement_id.clone());
+        let key = DataKey4::CounterOffer(engagement_id.clone());
         if env.storage().persistent().has(&key) {
             panic!("CounterOfferPending");
         }
@@ -365,7 +365,7 @@ impl HireSettleContract {
         let counter: CounterOffer = env
             .storage()
             .persistent()
-            .get(&DataKey3::CounterOffer(engagement_id.clone()))
+            .get(&DataKey4::CounterOffer(engagement_id.clone()))
             .unwrap_or_else(|| panic!("NoCounterOffer"));
 
         if Self::eligible_recruiters_internal(&env, &engagement_id).is_some() {
@@ -449,7 +449,7 @@ impl HireSettleContract {
         if !Self::is_authorized_company(&env, &company, &engagement.company) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
-        let key = DataKey3::CounterOffer(engagement_id.clone());
+        let key = DataKey4::CounterOffer(engagement_id.clone());
         let counter: CounterOffer = env
             .storage()
             .persistent()
@@ -475,7 +475,7 @@ impl HireSettleContract {
         Self::assert_not_paused(&env);
         recruiter.require_auth();
 
-        let key = DataKey3::CounterOffer(engagement_id.clone());
+        let key = DataKey4::CounterOffer(engagement_id.clone());
         let counter: CounterOffer = env
             .storage()
             .persistent()
@@ -496,6 +496,6 @@ impl HireSettleContract {
     pub fn get_counter_offer(env: Env, engagement_id: String) -> Option<CounterOffer> {
         env.storage()
             .persistent()
-            .get(&DataKey3::CounterOffer(engagement_id))
+            .get(&DataKey4::CounterOffer(engagement_id))
     }
 }

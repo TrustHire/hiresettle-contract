@@ -162,3 +162,9 @@ pub(crate) const MAX_CANCEL_REASON_LEN: u32 = 128;
 /// Ledgers after the first public rating reply during which the recruiter may
 /// edit it (issue #685). ~1 day.
 pub(crate) const RATING_RESPONSE_EDIT_WINDOW_LEDGERS: u32 = 17_280;
+/// Default rolling window, in ledgers, that a per-token outflow circuit
+/// breaker measures its outflow limit over (issue #690). ~1 day.
+pub(crate) const DEFAULT_CIRCUIT_BREAKER_WINDOW_LEDGERS: u32 = 17_280;
+/// Sensitive-setter function id for `set_token_outflow_limit` (issue #690):
+/// the per-token outflow cap may only be raised via a co-signed config change.
+pub(crate) const FN_SET_TOKEN_OUTFLOW_LIMIT: u32 = 18;

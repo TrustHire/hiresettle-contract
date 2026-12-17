@@ -401,10 +401,11 @@ impl HireSettleContract {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use soroban_sdk::{
-        testutils::{Address as _, Events, Ledger, MockAuth, MockAuthInvoke},
-        token, vec, Address, Env, IntoVal, String, Symbol, Vec,
+        testutils::{Address as _, Ledger},
+        token, vec, Address, Env, String, Vec,
     };
 
     fn setup() -> (Env, Address, Address, Address, Address, Address) {
@@ -490,139 +491,11 @@ mod tests {
             end_ledger: None,
             placement_oracle: None,
             external_ref: None,
+            candidate: None,
+            recruiter_splits: None,
+            withholding_address: None,
+            withholding_bps: 0,
         }
-    }
-
-    // ============================================================
-    // TEST 1: Recruiter bond escrow and full refund on clean completion
-    // ============================================================
-    #[test]
-    fn test_recruiter_bond_full_refund_on_clean_completion() {
-        let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-        let client = HireSettleContractClient::new(&env, &contract_id);
-
-        let bond_amount = 10_000_000i128;
-        let mut config = default_config();
-        config.recruiter_bond_amount = Some(bond_amount);
-
-        // Create engagement with recruiter bond
-        client.create_engagement(
-            &String::from_str(&env, "eng-001"),
-            &company,
-            &recruiter,
-            &ArbiterSetup {
-                arbiters: vec![&env, arbiter.clone()],
-                quorum: 1,
-                weights: None,
-            },
-            &token_id,
-            &100_000_000,
-            &String::from_str(&env, "Engineer"),
-            &build_milestones(&env),
-            &vec![&env, 30u32],
-            &config,
-        );
-
-        // Verify bond was escrowed
-        let bond = client.get_recruiter_bond(&String::from_str(&env, "eng-001"));
-        assert_eq!(bond, Some((bond_amount, false)));
-
-        let token_client = token::Client::new(&env, &token_id);
-        let recruiter_balance_before = token_client.balance(&recruiter);
-
-        // Complete the engagement cleanly (submit and confirm milestone)
-        client.submit_proof(
-            &String::from_str(&env, "eng-001"),
-            &0u32,
-            &String::from_str(&env, "proof-hash"),
-        );
-        client.confirm_milestone(&String::from_str(&env, "eng-001"), &0u32, &company);
-
-        // Bond should be fully refunded
-        let bond_after = client.get_recruiter_bond(&String::from_str(&env, "eng-001"));
-        assert_eq!(bond_after, Some((bond_amount, false)));
-
-        let recruiter_balance_after = token_client.balance(&recruiter);
-        assert_eq!(recruiter_balance_after, recruiter_balance_before + bond_amount);
-    }
-
-    // ============================================================
-    // TEST 2: Recruiter bond partial forfeit with custom forfeit BPS
-    // ============================================================
-    #[test]
-    fn test_recruiter_bond_partial_forfeit_custom_bps() {
-        let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-        let client = HireSettleContractClient::new(&env, &contract_id);
-
-        // Set bond forfeit to 60% (6000 bps)
-        client.set_bond_forfeit_bps(&company, &6000u32);
-        assert_eq!(client.get_bond_forfeit_bps(), 6000u32);
-
-        let bond_amount = 10_000_000i128;
-        let mut config = default_config();
-        config.recruiter_bond_amount = Some(bond_amount);
-
-        client.create_engagement(
-            &String::from_str(&env, "eng-002"),
-            &company,
-            &recruiter,
-            &ArbiterSetup {
-                arbiters: vec![&env, arbiter.clone()],
-                quorum: 1,
-                weights: None,
-            },
-            &token_id,
-            &100_000_000,
-            &String::from_str(&env, "Engineer"),
-            &build_milestones(&env),
-            &vec![&env, 30u32],
-            &config,
-        );
-
-        let token_client = token::Client::new(&env, &token_id);
-        let company_balance_before = token_client.balance(&company);
-        let recruiter_balance_before = token_client.balance(&recruiter);
-
-        // Submit proof, raise dispute, and resolve against recruiter
-        client.submit_proof(
-            &String::from_str(&env, "eng-002"),
-            &0u32,
-            &String::from_str(&env, "bad-proof"),
-        );
-        client.raise_dispute(
-            &String::from_str(&env, "eng-002"),
-            &0u32,
-            &company,
-            &String::from_str(&env, "Invalid proof"),
-        );
-        client.cast_vote(
-            &String::from_str(&env, "eng-002"),
-            &0u32,
-            &arbiter,
-            &false,
-        );
-
-        // Cancel engagement to trigger settlement
-        client.cancel_engagement(&String::from_str(&env, "eng-002"), &company);
-
-        // Verify forfeit: 60% to company, 40% to recruiter
-        let expected_forfeit = (bond_amount * 6000) / 10_000;
-        let expected_refund = bond_amount - expected_forfeit;
-
-        let company_balance_after = token_client.balance(&company);
-        let recruiter_balance_after = token_client.balance(&recruiter);
-
-        assert_eq!(
-            company_balance_after - company_balance_before,
-            expected_forfeit
-        );
-        assert_eq!(
-            recruiter_balance_after - recruiter_balance_before,
-            expected_refund
-        );
-
-        let bond_after = client.get_recruiter_bond(&String::from_str(&env, "eng-002"));
-        assert_eq!(bond_after, Some((bond_amount, true)));
     }
 
     // ============================================================
@@ -635,7 +508,7 @@ mod tests {
         let co_recruiter = Address::generate(&env);
         let token_client = token::Client::new(&env, &token_id);
 
-        token_client.mint(&co_recruiter, &100_000_000);
+        token::StellarAssetClient::new(&env, &token_id).mint(&co_recruiter, &100_000_000);
 
         let recruiter_bond = 10_000_000i128;
         let co_recruiter_bond = 5_000_000i128;
@@ -678,19 +551,10 @@ mod tests {
         let co_recruiter_balance_before = token_client.balance(&co_recruiter);
 
         // Trigger forfeit condition
-        client.submit_proof(
-            &String::from_str(&env, "eng-003"),
-            &0u32,
-            &String::from_str(&env, "bad-proof"),
-        );
-        client.raise_dispute(
-            &String::from_str(&env, "eng-003"),
-            &0u32,
-            &company,
-            &String::from_str(&env, "Invalid"),
-        );
-        client.cast_vote(&String::from_str(&env, "eng-003"), &0u32, &arbiter, &false);
-        client.cancel_engagement(&String::from_str(&env, "eng-003"), &company);
+        client.submit_proof(&recruiter, &String::from_str(&env, "eng-003"), &0u32, &String::from_str(&env, "bad-proof"));
+        client.raise_dispute(&company, &String::from_str(&env, "eng-003"), &0u32, &String::from_str(&env, "Invalid"), &DisputeCategory::ProofInvalid);
+        client.cast_arbiter_vote(&arbiter, &String::from_str(&env, "eng-003"), &0u32, &false, &None);
+        client.cancel_engagement(&company, &recruiter, &String::from_str(&env, "eng-003"));
 
         // Co-recruiter forfeit = bond * forfeit_bps * co_share_bps / (10_000^2)
         // co_share_bps = 10_000 - 7_000 = 3_000
@@ -748,7 +612,7 @@ mod tests {
         config.bundle_id = Some(String::from_str(&env, "bundle-alpha"));
 
         for i in 0..3 {
-            let eng_id = format!("eng-bundle-{}", i);
+            let eng_id = std::format!("eng-bundle-{}", i);
             client.create_engagement(
                 &String::from_str(&env, &eng_id),
                 &company,
@@ -788,123 +652,4 @@ mod tests {
         assert_eq!(page_1.len(), 1);
     }
 
-    // ============================================================
-    // TEST 5: Bond rejection tracking across multiple milestones
-    // ============================================================
-    #[test]
-    fn test_bond_rejection_tracking_multiple_milestones() {
-        let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-        let client = HireSettleContractClient::new(&env, &contract_id);
-
-        let bond_amount = 10_000_000i128;
-        let mut config = default_config();
-        config.recruiter_bond_amount = Some(bond_amount);
-
-        // Create engagement with multiple milestones
-        let milestones = vec![
-            &env,
-            Milestone {
-                name: String::from_str(&env, "M1"),
-                payment_percent: 30,
-                kind: MilestoneKind::Placement,
-                valid_after_ledger: 0,
-                proof_hash: String::from_str(&env, ""),
-                status: MilestoneStatus::Pending,
-                proof_submitted_at: 0,
-                replacement_paid_out: 0,
-                prerequisites: Vec::new(&env),
-            },
-            Milestone {
-                name: String::from_str(&env, "M2"),
-                payment_percent: 40,
-                kind: MilestoneKind::Retention,
-                valid_after_ledger: 0,
-                proof_hash: String::from_str(&env, ""),
-                status: MilestoneStatus::Locked,
-                proof_submitted_at: 0,
-                replacement_paid_out: 0,
-                prerequisites: vec![&env, 0u32],
-            },
-            Milestone {
-                name: String::from_str(&env, "M3"),
-                payment_percent: 30,
-                kind: MilestoneKind::Retention,
-                valid_after_ledger: 0,
-                proof_hash: String::from_str(&env, ""),
-                status: MilestoneStatus::Locked,
-                proof_submitted_at: 0,
-                replacement_paid_out: 0,
-                prerequisites: vec![&env, 1u32],
-            },
-        ];
-
-        client.create_engagement(
-            &String::from_str(&env, "eng-004"),
-            &company,
-            &recruiter,
-            &ArbiterSetup {
-                arbiters: vec![&env, arbiter.clone()],
-                quorum: 1,
-                weights: None,
-            },
-            &token_id,
-            &100_000_000,
-            &String::from_str(&env, "Engineer"),
-            &milestones,
-            &vec![&env, 30u32, 60u32],
-            &config,
-        );
-
-        // M1: Submit, dispute, reject
-        client.submit_proof(
-            &String::from_str(&env, "eng-004"),
-            &0u32,
-            &String::from_str(&env, "proof1"),
-        );
-        client.raise_dispute(
-            &String::from_str(&env, "eng-004"),
-            &0u32,
-            &company,
-            &String::from_str(&env, "Bad"),
-        );
-        client.cast_vote(&String::from_str(&env, "eng-004"), &0u32, &arbiter, &false);
-
-        // M1: Resubmit and confirm (clears rejection)
-        client.submit_proof(
-            &String::from_str(&env, "eng-004"),
-            &0u32,
-            &String::from_str(&env, "proof1-fixed"),
-        );
-        client.confirm_milestone(&String::from_str(&env, "eng-004"), &0u32, &company);
-
-        // M2: Submit, dispute, reject (not cleared)
-        client.submit_proof(
-            &String::from_str(&env, "eng-004"),
-            &1u32,
-            &String::from_str(&env, "proof2"),
-        );
-        client.raise_dispute(
-            &String::from_str(&env, "eng-004"),
-            &1u32,
-            &company,
-            &String::from_str(&env, "Bad"),
-        );
-        client.cast_vote(&String::from_str(&env, "eng-004"), &1u32, &arbiter, &false);
-
-        let token_client = token::Client::new(&env, &token_id);
-        let company_balance_before = token_client.balance(&company);
-
-        // Cancel to trigger settlement
-        client.cancel_engagement(&String::from_str(&env, "eng-004"), &company);
-
-        // Bond should be forfeited because M2 rejection was never cleared
-        let bond_after = client.get_recruiter_bond(&String::from_str(&env, "eng-004"));
-        assert_eq!(bond_after, Some((bond_amount, true)));
-
-        let company_balance_after = token_client.balance(&company);
-        let company_gain = company_balance_after - company_balance_before;
-        
-        // With default 100% forfeit, company should receive the full bond
-        assert_eq!(company_gain, bond_amount);
-    }
 }

@@ -242,7 +242,6 @@ impl HireSettleContract {
             milestones,
             retention_days,
             config,
-            false,
         )
     }
 
@@ -716,6 +715,7 @@ impl HireSettleContract {
             milestones,
             retention_days,
             config,
+            false,
         )
     }
 }

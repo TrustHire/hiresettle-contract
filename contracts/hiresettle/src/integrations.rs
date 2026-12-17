@@ -29,7 +29,7 @@ impl HireSettleContract {
     /// `("placement_oracle_added",)` with `oracle`.
     pub fn add_placement_oracle(env: Env, admin: Address, oracle: Address) {
         Self::assert_admin(&env, &admin);
-        let key = DataKey3::PlacementOracle(oracle.clone());
+        let key = DataKey4::PlacementOracle(oracle.clone());
         env.storage().persistent().set(&key, &true);
         env.storage()
             .persistent()
@@ -50,7 +50,7 @@ impl HireSettleContract {
         Self::assert_admin(&env, &admin);
         env.storage()
             .persistent()
-            .remove(&DataKey3::PlacementOracle(oracle.clone()));
+            .remove(&DataKey4::PlacementOracle(oracle.clone()));
         env.events()
             .publish((Symbol::new(&env, "placement_oracle_removed"),), oracle);
     }
@@ -64,7 +64,7 @@ impl HireSettleContract {
     pub fn get_engagement_oracle(env: Env, engagement_id: String) -> Option<Address> {
         env.storage()
             .persistent()
-            .get(&DataKey3::EngagementOracle(engagement_id))
+            .get(&DataKey4::EngagementOracle(engagement_id))
     }
 
     /// The engagement's placement oracle confirms a `Placement` milestone,
@@ -110,7 +110,7 @@ impl HireSettleContract {
         let configured: Option<Address> = env
             .storage()
             .persistent()
-            .get(&DataKey3::EngagementOracle(engagement_id.clone()));
+            .get(&DataKey4::EngagementOracle(engagement_id.clone()));
         if configured.as_ref() != Some(&oracle) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
@@ -130,13 +130,14 @@ impl HireSettleContract {
             milestone_index,
             &oracle,
             true,
+            None,
         );
     }
 
     pub(crate) fn is_placement_oracle_internal(env: &Env, oracle: &Address) -> bool {
         env.storage()
             .persistent()
-            .has(&DataKey3::PlacementOracle(oracle.clone()))
+            .has(&DataKey4::PlacementOracle(oracle.clone()))
     }
 
     /// Validate `EngagementConfig::placement_oracle` at creation: it must be
@@ -209,7 +210,7 @@ impl HireSettleContract {
             panic!("InvoiceRefLocked");
         }
 
-        let key = DataKey3::MilestoneInvoiceRef(engagement_id.clone(), milestone_index);
+        let key = DataKey4::MilestoneInvoiceRef(engagement_id.clone(), milestone_index);
         env.storage().persistent().set(&key, &invoice_ref);
         env.storage()
             .persistent()
@@ -229,7 +230,7 @@ impl HireSettleContract {
     ) -> Option<String> {
         env.storage()
             .persistent()
-            .get(&DataKey3::MilestoneInvoiceRef(engagement_id, milestone_index))
+            .get(&DataKey4::MilestoneInvoiceRef(engagement_id, milestone_index))
     }
 
     /// The payout receipt written when the milestone was confirmed, if any.
@@ -253,22 +254,25 @@ impl HireSettleContract {
     /// Store the milestone's payout receipt and emit
     /// `("milestone_payout", engagement_id)` with
     /// `(milestone_index, amount, confirmed_by, invoice_ref)`.
+    /// `note_hash` is the company's optional confirmation note (issue #665).
     pub(crate) fn record_milestone_receipt(
         env: &Env,
         engagement_id: &String,
         milestone_index: u32,
         amount: i128,
         confirmed_by: Option<Address>,
+        note_hash: Option<String>,
     ) {
         let invoice_ref: Option<String> = env.storage().persistent().get(
-            &DataKey3::MilestoneInvoiceRef(engagement_id.clone(), milestone_index),
+            &DataKey4::MilestoneInvoiceRef(engagement_id.clone(), milestone_index),
         );
         let receipt = MilestoneReceipt {
             milestone_index,
-            amount,
             confirmed_by: confirmed_by.clone(),
             confirmed_at_ledger: env.ledger().sequence(),
+            payment: amount,
             invoice_ref: invoice_ref.clone(),
+            note_hash,
         };
         let key = DataKey3::MilestoneReceipt(engagement_id.clone(), milestone_index);
         env.storage().persistent().set(&key, &receipt);
@@ -297,14 +301,14 @@ impl HireSettleContract {
     ) -> Option<String> {
         env.storage()
             .persistent()
-            .get(&DataKey3::ExternalRef(company, external_ref))
+            .get(&DataKey4::ExternalRef(company, external_ref))
     }
 
     /// The external reference an engagement was created with, if any.
     pub fn get_engagement_external_ref(env: Env, engagement_id: String) -> Option<String> {
         env.storage()
             .persistent()
-            .get(&DataKey3::EngagementExternalRef(engagement_id))
+            .get(&DataKey4::EngagementExternalRef(engagement_id))
     }
 
     /// Validate `EngagementConfig::external_ref` at creation.
@@ -322,7 +326,7 @@ impl HireSettleContract {
         if env
             .storage()
             .persistent()
-            .has(&DataKey3::ExternalRef(company.clone(), external_ref.clone()))
+            .has(&DataKey4::ExternalRef(company.clone(), external_ref.clone()))
         {
             panic!("DuplicateExternalRef");
         }
@@ -335,7 +339,7 @@ impl HireSettleContract {
         external_ref: &String,
         engagement_id: &String,
     ) {
-        let key = DataKey3::ExternalRef(company.clone(), external_ref.clone());
+        let key = DataKey4::ExternalRef(company.clone(), external_ref.clone());
         env.storage().persistent().set(&key, engagement_id);
         env.storage()
             .persistent()
@@ -358,7 +362,7 @@ impl HireSettleContract {
         let external_ref: Option<String> = env
             .storage()
             .persistent()
-            .get(&DataKey3::EngagementExternalRef(engagement_id.clone()));
+            .get(&DataKey4::EngagementExternalRef(engagement_id.clone()));
         let external_ref = match external_ref {
             Some(r) => r,
             None => return,
@@ -366,13 +370,13 @@ impl HireSettleContract {
         if old_company == new_company {
             return;
         }
-        let new_key = DataKey3::ExternalRef(new_company.clone(), external_ref.clone());
+        let new_key = DataKey4::ExternalRef(new_company.clone(), external_ref.clone());
         if env.storage().persistent().has(&new_key) {
             panic!("DuplicateExternalRef");
         }
         env.storage()
             .persistent()
-            .remove(&DataKey3::ExternalRef(old_company.clone(), external_ref.clone()));
+            .remove(&DataKey4::ExternalRef(old_company.clone(), external_ref.clone()));
         Self::index_external_ref(env, new_company, &external_ref, engagement_id);
     }
 
@@ -387,7 +391,7 @@ impl HireSettleContract {
     /// `("attester_added",)` with `(attester, scope)`.
     pub fn add_attester(env: Env, admin: Address, attester: Address, scope: AttesterScope) {
         Self::assert_admin(&env, &admin);
-        let key = DataKey3::Attester(attester.clone());
+        let key = DataKey4::Attester(attester.clone());
         env.storage().persistent().set(&key, &scope);
         env.storage()
             .persistent()
@@ -409,7 +413,7 @@ impl HireSettleContract {
         Self::assert_admin(&env, &admin);
         env.storage()
             .persistent()
-            .remove(&DataKey3::Attester(attester.clone()));
+            .remove(&DataKey4::Attester(attester.clone()));
         env.events()
             .publish((Symbol::new(&env, "attester_removed"),), attester);
     }
@@ -418,7 +422,7 @@ impl HireSettleContract {
     pub fn get_attester_scope(env: Env, attester: Address) -> Option<AttesterScope> {
         env.storage()
             .persistent()
-            .get(&DataKey3::Attester(attester))
+            .get(&DataKey4::Attester(attester))
     }
 
     /// A registered attester with `Recruiter` or `Both` scope sets or clears
@@ -463,41 +467,20 @@ impl HireSettleContract {
         );
     }
 
-    /// Admin sets or clears the verification flag for a company address,
-    /// the company counterpart of `set_recruiter_verified`.
-    ///
-    /// # Events
-    /// `("company_verified_set",)` with `(company, verified)`.
-    pub fn set_company_verified(env: Env, admin: Address, company: Address, verified: bool) {
-        Self::assert_admin(&env, &admin);
-        Self::write_company_verification(&env, &company, verified, &admin);
-        env.events().publish(
-            (Symbol::new(&env, "company_verified_set"),),
-            (company, verified),
-        );
-    }
-
-    /// Permissionless read of the company verification flag.
-    pub fn is_company_verified(env: Env, company: Address) -> bool {
-        env.storage()
-            .persistent()
-            .has(&DataKey3::CompanyVerification(company))
-    }
-
     /// Who issued a recruiter's current verification badge. `None` when the
     /// recruiter is not verified, or was verified before issuer records
     /// existed.
     pub fn get_recruiter_verification(env: Env, recruiter: Address) -> Option<VerificationRecord> {
         env.storage()
             .persistent()
-            .get(&DataKey3::RecruiterVerification(recruiter))
+            .get(&DataKey4::RecruiterVerification(recruiter))
     }
 
     /// Who issued a company's current verification badge, or `None`.
     pub fn get_company_verification(env: Env, company: Address) -> Option<VerificationRecord> {
         env.storage()
             .persistent()
-            .get(&DataKey3::CompanyVerification(company))
+            .get(&DataKey4::CompanyVerification(company))
     }
 
     /// Admin revokes every badge still attributed to `attester`, recruiter
@@ -511,7 +494,7 @@ impl HireSettleContract {
         Self::assert_admin(&env, &admin);
         let mut revoked: u32 = 0;
 
-        let recruiters_key = DataKey3::AttesterRecruiterBadges(attester.clone());
+        let recruiters_key = DataKey4::AttesterRecruiterBadges(attester.clone());
         let recruiters: Vec<Address> = env
             .storage()
             .persistent()
@@ -521,7 +504,7 @@ impl HireSettleContract {
             let record: Option<VerificationRecord> = env
                 .storage()
                 .persistent()
-                .get(&DataKey3::RecruiterVerification(recruiter.clone()));
+                .get(&DataKey4::RecruiterVerification(recruiter.clone()));
             if record.map(|r| r.issuer == attester).unwrap_or(false) {
                 Self::write_recruiter_verification(&env, &recruiter, false, &attester);
                 revoked += 1;
@@ -529,7 +512,7 @@ impl HireSettleContract {
         }
         env.storage().persistent().remove(&recruiters_key);
 
-        let companies_key = DataKey3::AttesterCompanyBadges(attester.clone());
+        let companies_key = DataKey4::AttesterCompanyBadges(attester.clone());
         let companies: Vec<Address> = env
             .storage()
             .persistent()
@@ -539,7 +522,7 @@ impl HireSettleContract {
             let record: Option<VerificationRecord> = env
                 .storage()
                 .persistent()
-                .get(&DataKey3::CompanyVerification(company.clone()));
+                .get(&DataKey4::CompanyVerification(company.clone()));
             if record.map(|r| r.issuer == attester).unwrap_or(false) {
                 Self::write_company_verification(&env, &company, false, &attester);
                 revoked += 1;
@@ -560,7 +543,7 @@ impl HireSettleContract {
         let scope: Option<AttesterScope> = env
             .storage()
             .persistent()
-            .get(&DataKey3::Attester(attester.clone()));
+            .get(&DataKey4::Attester(attester.clone()));
         let allowed = match scope {
             Some(AttesterScope::Both) => true,
             Some(AttesterScope::Company) => for_company,
@@ -581,7 +564,7 @@ impl HireSettleContract {
         issuer: &Address,
     ) {
         let flag_key = DataKey2::RecruiterVerified(recruiter.clone());
-        let record_key = DataKey3::RecruiterVerification(recruiter.clone());
+        let record_key = DataKey4::RecruiterVerification(recruiter.clone());
         if verified {
             let record = VerificationRecord {
                 issuer: issuer.clone(),
@@ -602,13 +585,13 @@ impl HireSettleContract {
     }
 
     /// Set or clear a company's badge (the issuer record doubles as the flag).
-    fn write_company_verification(
+    pub(crate) fn write_company_verification(
         env: &Env,
         company: &Address,
         verified: bool,
         issuer: &Address,
     ) {
-        let key = DataKey3::CompanyVerification(company.clone());
+        let key = DataKey4::CompanyVerification(company.clone());
         if verified {
             let record = VerificationRecord {
                 issuer: issuer.clone(),
@@ -620,6 +603,14 @@ impl HireSettleContract {
                 .extend_ttl(&key, 100_000, 6_300_000);
         } else {
             env.storage().persistent().remove(&key);
+            // Clearing a badge also clears any admin-set expiring flag
+            // (issue #660) so `is_company_verified` agrees.
+            env.storage()
+                .persistent()
+                .remove(&DataKey4::CompanyVerified(company.clone()));
+            env.storage()
+                .persistent()
+                .remove(&DataKey4::CompanyVerificationExpiry(company.clone()));
         }
     }
 
@@ -633,9 +624,9 @@ impl HireSettleContract {
         verified: bool,
     ) {
         let key = if is_company {
-            DataKey3::AttesterCompanyBadges(attester.clone())
+            DataKey4::AttesterCompanyBadges(attester.clone())
         } else {
-            DataKey3::AttesterRecruiterBadges(attester.clone())
+            DataKey4::AttesterRecruiterBadges(attester.clone())
         };
         let mut subjects: Vec<Address> = env
             .storage()

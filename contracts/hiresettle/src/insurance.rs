@@ -24,9 +24,9 @@ impl HireSettleContract {
         }
         env.storage()
             .instance()
-            .set(&DataKey3::InsurancePremiumBps, &premium_bps);
+            .set(&DataKey4::InsurancePremiumBps, &premium_bps);
         env.storage().instance().set(
-            &DataKey3::InsuranceClaimMultiplierBps,
+            &DataKey4::InsuranceClaimMultiplierBps,
             &claim_multiplier_bps,
         );
         env.events().publish(
@@ -40,12 +40,12 @@ impl HireSettleContract {
         let premium_bps = env
             .storage()
             .instance()
-            .get(&DataKey3::InsurancePremiumBps)
+            .get(&DataKey4::InsurancePremiumBps)
             .unwrap_or(0);
         let multiplier = env
             .storage()
             .instance()
-            .get(&DataKey3::InsuranceClaimMultiplierBps)
+            .get(&DataKey4::InsuranceClaimMultiplierBps)
             .unwrap_or(10_000);
         (premium_bps, multiplier)
     }
@@ -54,7 +54,7 @@ impl HireSettleContract {
     pub fn get_insurance_pool_balance(env: Env, token: Address) -> i128 {
         env.storage()
             .persistent()
-            .get(&DataKey3::InsurancePool(token))
+            .get(&DataKey4::InsurancePool(token))
             .unwrap_or(0)
     }
 
@@ -63,7 +63,7 @@ impl HireSettleContract {
         let engagement = Self::get_engagement_internal(&env, &engagement_id);
         env.storage()
             .persistent()
-            .get(&DataKey3::EngagementInsurancePremiums(
+            .get(&DataKey4::EngagementInsurancePremiums(
                 engagement_id,
                 engagement.token,
             ))
@@ -80,7 +80,7 @@ impl HireSettleContract {
         if !env
             .storage()
             .persistent()
-            .get::<DataKey3, bool>(&DataKey3::EngagementInsured(engagement_id))
+            .get::<DataKey4, bool>(&DataKey4::EngagementInsured(engagement_id))
             .unwrap_or(false)
             || gross_amount <= 0
         {
@@ -89,7 +89,7 @@ impl HireSettleContract {
         let premium_bps: u32 = env
             .storage()
             .instance()
-            .get(&DataKey3::InsurancePremiumBps)
+            .get(&DataKey4::InsurancePremiumBps)
             .unwrap_or(0);
         (gross_amount * premium_bps as i128) / 10_000
     }
@@ -108,12 +108,12 @@ impl HireSettleContract {
             panic!("InvalidAmount");
         }
         let engagement = Self::get_engagement_internal(&env, &engagement_id);
-        let pool_key = DataKey3::InsurancePool(engagement.token.clone());
+        let pool_key = DataKey4::InsurancePool(engagement.token.clone());
         let balance: i128 = env.storage().persistent().get(&pool_key).unwrap_or(0);
         if amount > balance {
             panic!("InsurancePoolInsufficient");
         }
-        let premiums_key = DataKey3::EngagementInsurancePremiums(
+        let premiums_key = DataKey4::EngagementInsurancePremiums(
             engagement_id.clone(),
             engagement.token.clone(),
         );
@@ -121,7 +121,7 @@ impl HireSettleContract {
         let multiplier: u32 = env
             .storage()
             .instance()
-            .get(&DataKey3::InsuranceClaimMultiplierBps)
+            .get(&DataKey4::InsuranceClaimMultiplierBps)
             .unwrap_or(10_000);
         let cap = (premiums * multiplier as i128) / 10_000;
         if amount > cap {
@@ -155,14 +155,14 @@ impl HireSettleContract {
         if premium <= 0 {
             return 0;
         }
-        let pool_key = DataKey3::InsurancePool(engagement.token.clone());
+        let pool_key = DataKey4::InsurancePool(engagement.token.clone());
         let balance: i128 = env.storage().persistent().get(&pool_key).unwrap_or(0);
         env.storage().persistent().set(&pool_key, &(balance + premium));
         env.storage()
             .persistent()
             .extend_ttl(&pool_key, 100_000, 6_300_000);
 
-        let premiums_key = DataKey3::EngagementInsurancePremiums(
+        let premiums_key = DataKey4::EngagementInsurancePremiums(
             engagement_id.clone(),
             engagement.token.clone(),
         );

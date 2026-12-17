@@ -175,6 +175,7 @@ impl HireSettleContract {
             updated,
             retention_days,
             config,
+            false,
         );
         let key = DataKey3::AbsoluteMilestoneAmounts(engagement_id);
         env.storage().persistent().set(&key, &amounts);
@@ -596,7 +597,7 @@ impl HireSettleContract {
         if config.insured {
             env.storage()
                 .persistent()
-                .set(&DataKey3::EngagementInsured(engagement_id.clone()), &true);
+                .set(&DataKey4::EngagementInsured(engagement_id.clone()), &true);
         }
 
         // Issue #461: prerequisite indices must be in range and acyclic.
@@ -760,6 +761,8 @@ impl HireSettleContract {
             stream_duration_ledgers: config.stream_duration_ledgers,
             end_ledger: config.end_ledger,
             candidate: config.candidate,
+            withholding_address: config.withholding_address.clone(),
+            withholding_bps: config.withholding_bps,
         };
 
         env.storage()
@@ -770,7 +773,7 @@ impl HireSettleContract {
 
         // Issue #667: remember the opted-in placement oracle.
         if let Some(ref oracle) = config.placement_oracle {
-            let key = DataKey3::EngagementOracle(engagement_id.clone());
+            let key = DataKey4::EngagementOracle(engagement_id.clone());
             env.storage().persistent().set(&key, oracle);
             env.storage()
                 .persistent()
@@ -780,7 +783,7 @@ impl HireSettleContract {
         // Issue #572: index the external reference under the company.
         if let Some(ref external_ref) = config.external_ref {
             Self::index_external_ref(&env, &company, external_ref, &engagement_id);
-            let key = DataKey3::EngagementExternalRef(engagement_id.clone());
+            let key = DataKey4::EngagementExternalRef(engagement_id.clone());
             env.storage().persistent().set(&key, external_ref);
             env.storage()
                 .persistent()
@@ -1598,7 +1601,7 @@ impl HireSettleContract {
                 ),
                 (i, payment),
             );
-            Self::record_milestone_receipt(&env, &engagement_id, i, payment, None);
+            Self::record_milestone_receipt(&env, &engagement_id, i, payment, None, None);
         }
 
         let refund = engagement.total_amount - engagement.released_amount;
@@ -1950,7 +1953,7 @@ impl HireSettleContract {
 
         engagement.total_amount += amount;
         // Issue #578: top-up locks more escrow.
-        Self::add_token_locked(env, &engagement.token, amount);
+        Self::adjust_escrow(env, engagement_id, &engagement.token, amount);
         engagement.last_activity_ledger = env.ledger().sequence();
 
         env.storage()

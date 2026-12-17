@@ -2434,12 +2434,14 @@ impl HireSettleContract {
         expires_at_ledger: u32,
     ) {
         Self::assert_admin(&env, &admin);
-        let verified_key = DataKey3::CompanyVerified(company.clone());
-        let expiry_key = DataKey3::CompanyVerificationExpiry(company.clone());
+        if verified && expires_at_ledger != 0 && expires_at_ledger <= env.ledger().sequence() {
+            panic!("VerificationExpiryMustBeFuture");
+        }
+        // Record who issued the badge (issue #661).
+        Self::write_company_verification(&env, &company, verified, &admin);
+        let verified_key = DataKey4::CompanyVerified(company.clone());
+        let expiry_key = DataKey4::CompanyVerificationExpiry(company.clone());
         if verified {
-            if expires_at_ledger != 0 && expires_at_ledger <= env.ledger().sequence() {
-                panic!("VerificationExpiryMustBeFuture");
-            }
             env.storage().persistent().set(&verified_key, &true);
             env.storage()
                 .persistent()
@@ -2460,20 +2462,26 @@ impl HireSettleContract {
         );
     }
 
-    /// Whether the company currently carries a valid (unexpired) badge.
+    /// Whether the company currently carries a valid (unexpired) badge: an
+    /// admin badge set by `set_company_verified` (issue #660), honouring its
+    /// expiry, or otherwise a badge issued by a registered attester
+    /// (issue #661), which does not expire.
     pub fn is_company_verified(env: Env, company: Address) -> bool {
         if !env
             .storage()
             .persistent()
-            .get::<DataKey3, bool>(&DataKey3::CompanyVerified(company.clone()))
+            .get::<DataKey4, bool>(&DataKey4::CompanyVerified(company.clone()))
             .unwrap_or(false)
         {
-            return false;
+            return env
+                .storage()
+                .persistent()
+                .has(&DataKey4::CompanyVerification(company));
         }
         let expiry: u32 = env
             .storage()
             .persistent()
-            .get(&DataKey3::CompanyVerificationExpiry(company))
+            .get(&DataKey4::CompanyVerificationExpiry(company))
             .unwrap_or(0);
         expiry == 0 || env.ledger().sequence() < expiry
     }
