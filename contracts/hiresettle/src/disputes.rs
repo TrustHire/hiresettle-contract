@@ -1025,6 +1025,7 @@ impl HireSettleContract {
         if record.approve_weight >= quorum {
             let milestone = engagement.milestones.get(milestone_index).unwrap();
             let payment = (engagement.total_amount * milestone.payment_percent as i128) / 100;
+            Self::score_panel_votes(env, engagement_id, milestone_index, record, true);
             Self::release_dispute_payout(
                 env,
                 engagement,
@@ -1037,6 +1038,7 @@ impl HireSettleContract {
             // Issue #581: approve pays out — recruiter side wins.
             Self::record_dispute_outcome(env, engagement, true);
         } else if record.reject_weight > total_weight - quorum {
+            Self::score_panel_votes(env, engagement_id, milestone_index, record, false);
             Self::finish_dispute_rejected(env, engagement, engagement_id, milestone_index);
             // Issue #581: reject withholds — company wins.
             Self::record_dispute_outcome(env, engagement, false);
@@ -2166,6 +2168,17 @@ impl HireSettleContract {
             &DataKey::EscalatedDispute(engagement_id.clone(), milestone_index),
             &true,
         );
+        // Issue #772: escalated votes are scored against the majority that
+        // stood now, so later votes cannot move the reference. A tie has none.
+        if record.approve_weight != record.reject_weight {
+            let majority_key = DataKey3::EscalatedMajority(engagement_id.clone(), milestone_index);
+            env.storage()
+                .persistent()
+                .set(&majority_key, &(record.approve_weight > record.reject_weight));
+            env.storage()
+                .persistent()
+                .extend_ttl(&majority_key, 100_000, 6_300_000);
+        }
         // Issue #581: count the escalation against every party.
         Self::record_dispute_escalation(&env, &engagement);
         env.storage().persistent().extend_ttl(
@@ -2297,6 +2310,12 @@ impl HireSettleContract {
 
         let vote_key = DataKey::ArbiterVotes(engagement_id.clone(), milestone_index);
         let escalated_at_key = DataKey::EscalatedAt(engagement_id.clone(), milestone_index);
+        let panel_record: ArbiterVoteRecord = env
+            .storage()
+            .persistent()
+            .get(&vote_key)
+            .unwrap_or_else(|| Self::empty_vote_record(&env));
+        Self::score_panel_votes(&env, &engagement_id, milestone_index, &panel_record, approve);
         env.storage()
             .persistent()
             .remove(&DataKey2::ArbiterSplitVotes(engagement_id.clone(), milestone_index));
@@ -2537,6 +2556,14 @@ impl HireSettleContract {
         Self::increment_super_arbiter_resolution_count(&env);
 
         let vote_key = DataKey::ArbiterVotes(engagement_id.clone(), milestone_index);
+        let panel_record: ArbiterVoteRecord = env
+            .storage()
+            .persistent()
+            .get(&vote_key)
+            .unwrap_or_else(|| Self::empty_vote_record(&env));
+        // Issue #772: the timeout's recruiter win is scored against the
+        // majority that stood at escalation, not against the timeout itself.
+        Self::score_panel_votes(&env, &engagement_id, milestone_index, &panel_record, true);
         env.storage()
             .persistent()
             .remove(&DataKey2::ArbiterSplitVotes(engagement_id.clone(), milestone_index));
@@ -3348,6 +3375,13 @@ impl HireSettleContract {
                     if record.approve_weight >= effective_quorum {
                         let payment =
                             (engagement.total_amount * milestone.payment_percent as i128) / 100;
+                        Self::score_panel_votes(
+                            &env,
+                            &engagement_id,
+                            milestone_index,
+                            &record,
+                            true,
+                        );
                         Self::release_dispute_payout(
                             &env,
                             &mut engagement,
@@ -3368,6 +3402,13 @@ impl HireSettleContract {
                         true
                     } else if record.reject_weight > active_weight.saturating_sub(effective_quorum)
                     {
+                        Self::score_panel_votes(
+                            &env,
+                            &engagement_id,
+                            milestone_index,
+                            &record,
+                            false,
+                        );
                         Self::finish_dispute_rejected(
                             &env,
                             &mut engagement,
@@ -3521,6 +3562,12 @@ impl HireSettleContract {
 
         // Same outcome as a rejection by vote: the proof is cleared, the
         // rejection is recorded on the bonds and the company wins the dispute.
+        let panel_record: ArbiterVoteRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ArbiterVotes(engagement_id.clone(), milestone_index))
+            .unwrap_or_else(|| Self::empty_vote_record(&env));
+        Self::score_panel_votes(&env, &engagement_id, milestone_index, &panel_record, false);
         Self::finish_dispute_rejected(&env, &mut engagement, &engagement_id, milestone_index);
         Self::record_dispute_outcome(&env, &engagement, false);
 

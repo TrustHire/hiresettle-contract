@@ -456,7 +456,31 @@ impl HireSettleContract {
                 votes_cast: 0,
                 total_response_ledgers: 0,
                 missed_vote_deadlines: 0,
+                votes_scored: 0,
+                votes_with_majority: 0,
+                votes_overturned: 0,
             })
+    }
+
+    /// Return an arbiter's vote-accuracy summary (issue #772). Zeroed when the
+    /// arbiter has no recorded votes.
+    pub fn get_arbiter_accuracy(env: Env, arbiter: Address) -> ArbiterAccuracy {
+        let stats = Self::load_arbiter_stats(&env, &arbiter);
+        let bps = |count: u32| -> u32 {
+            if stats.votes_scored == 0 {
+                0
+            } else {
+                (count as u64 * 10_000 / stats.votes_scored as u64) as u32
+            }
+        };
+        ArbiterAccuracy {
+            votes_cast: stats.votes_cast,
+            votes_scored: stats.votes_scored,
+            votes_with_majority: stats.votes_with_majority,
+            votes_overturned: stats.votes_overturned,
+            majority_bps: bps(stats.votes_with_majority),
+            overturned_bps: bps(stats.votes_overturned),
+        }
     }
 
     fn store_arbiter_stats(env: &Env, arbiter: &Address, stats: &ArbiterStats) {
@@ -492,6 +516,55 @@ impl HireSettleContract {
         stats.votes_cast += 1;
         stats.total_response_ledgers += now.saturating_sub(raised_at) as u64;
         Self::store_arbiter_stats(env, arbiter, &stats);
+    }
+
+    /// Score every binary panel vote on a dispute against its outcome (issue
+    /// #772). Must run before the dispute's escalation flag and vote record are
+    /// cleared.
+    ///
+    /// The reference majority is `recruiter_won` for a normal resolution. For an
+    /// escalated dispute it is the side the panel backed when it was escalated
+    /// (`EscalatedMajority`); a tie there has no majority, so nothing is scored.
+    /// A vote on the reference side is "with majority", unless escalation
+    /// reversed the outcome, in which case it is "overturned". Every vote on a
+    /// scored dispute counts toward `votes_scored`.
+    pub(crate) fn score_panel_votes(
+        env: &Env,
+        engagement_id: &String,
+        milestone_index: u32,
+        record: &ArbiterVoteRecord,
+        recruiter_won: bool,
+    ) {
+        let majority_key = DataKey3::EscalatedMajority(engagement_id.clone(), milestone_index);
+        let escalated = env
+            .storage()
+            .persistent()
+            .has(&DataKey::EscalatedDispute(engagement_id.clone(), milestone_index));
+        let reference: Option<bool> = if escalated {
+            env.storage().persistent().get(&majority_key)
+        } else {
+            Some(recruiter_won)
+        };
+        env.storage().persistent().remove(&majority_key);
+
+        let Some(majority) = reference else {
+            return;
+        };
+        let overturned = majority != recruiter_won;
+        for i in 0..record.voted.len() {
+            let arbiter = record.voted.get(i).unwrap();
+            let vote = record.approvals.get(i).unwrap();
+            let mut stats = Self::load_arbiter_stats(env, &arbiter);
+            stats.votes_scored += 1;
+            if vote == majority {
+                if overturned {
+                    stats.votes_overturned += 1;
+                } else {
+                    stats.votes_with_majority += 1;
+                }
+            }
+            Self::store_arbiter_stats(env, &arbiter, &stats);
+        }
     }
 
     /// Record that `arbiter` was recused for missing a vote deadline (issue #560).

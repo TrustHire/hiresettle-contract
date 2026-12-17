@@ -498,6 +498,33 @@ pub struct ArbiterStats {
     /// Disputes on which this address was recused by `enforce_vote_deadline`
     /// for not voting before the vote deadline (issue #560).
     pub missed_vote_deadlines: u32,
+    /// Binary votes on settled disputes that were scored for accuracy
+    /// (issue #772). Votes still pending a verdict are not counted.
+    pub votes_scored: u32,
+    /// Scored votes that matched the dispute's majority (issue #772).
+    pub votes_with_majority: u32,
+    /// Scored votes that backed the original majority of an escalated dispute
+    /// which the escalation then overturned (issue #772).
+    pub votes_overturned: u32,
+}
+
+/// An arbiter's vote-accuracy summary (issue #772). Basis points are out of
+/// 10 000 of `votes_scored`, and `0` while nothing has been scored.
+#[contracttype]
+#[derive(Clone)]
+pub struct ArbiterAccuracy {
+    /// Binary votes cast, including those on disputes not yet settled.
+    pub votes_cast: u32,
+    /// Binary votes on settled disputes that were scored.
+    pub votes_scored: u32,
+    /// Scored votes that matched the dispute's majority.
+    pub votes_with_majority: u32,
+    /// Scored votes overturned by escalation.
+    pub votes_overturned: u32,
+    /// `votes_with_majority` as basis points of `votes_scored`.
+    pub majority_bps: u32,
+    /// `votes_overturned` as basis points of `votes_scored`.
+    pub overturned_bps: u32,
 }
 /// A recruiter's public reply to a rating (issue #685).
 #[contracttype]

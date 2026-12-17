@@ -1016,7 +1016,8 @@ nested under `DataKey::Config(ConfigKey)`, and newer features use `DataKey2`.
 | `NoShowForfeited(engagement_id)`                        | Persistent             | Shares forfeited by `trigger_no_show` and not yet refunded (#465)                           |
 | `StreamedPayout(engagement_id, milestone_index)`        | Persistent             | Vesting record for a streamed milestone payout (#466)                                       |
 | `ArbiterPool`                                           | Persistent             | Admin-curated pool for random arbiter panels (#467)                                         |
-| `ArbiterStats(arbiter)`                                 | Persistent             | Arbiter dispute-response history (#468)                                                     |
+| `ArbiterStats(arbiter)`                                 | Persistent             | Arbiter dispute-response and vote-accuracy history (#468, #772)                             |
+| `EscalatedMajority(engagement_id, milestone_index)`     | Persistent             | Panel majority side at escalation, used to score escalated votes (#772)                     |
 | `Ext(ExtKey)`                                           | —                      | Reserved nested key space; `ExtKey` is declared but not currently used                      |
 
 #### `ConfigKey` (20 variants)
