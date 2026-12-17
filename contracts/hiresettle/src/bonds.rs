@@ -495,6 +495,7 @@ mod tests {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            exclusive_until_ledger: None,
         }
     }
 

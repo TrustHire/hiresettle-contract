@@ -767,6 +767,8 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
+    /// Exclusive search mandate on (company, job_title) (issue #750).
+    ExclusiveMandate(Address, String),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

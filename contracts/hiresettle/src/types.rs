@@ -149,6 +149,9 @@ pub struct Engagement {
     pub withholding_address: Option<Address>,
     /// Withholding rate in basis points (issue #670).
     pub withholding_bps: u32,
+    /// ID of the `Completed` engagement this one was renewed from via
+    /// `renew_engagement`. `None` for engagements created from scratch.
+    pub renewed_from: Option<String>,
 }
 /// A lightweight read-only view of an engagement, suitable for list/dashboard APIs.
 ///
@@ -443,6 +446,23 @@ pub struct EngagementConfig {
     pub withholding_address: Option<Address>,
     /// Withholding rate in basis points (issue #670).
     pub withholding_bps: u32,
+    /// Issue #750: optional exclusive search mandate. While the ledger is
+    /// before this value, no other recruiter may open an engagement for the
+    /// same `(company, job_title)`. Ends early when the engagement that set it
+    /// is cancelled. `None` leaves the role open to any recruiter.
+    pub exclusive_until_ledger: Option<u32>,
+}
+/// Issue #750: exclusive search mandate on a `(company, job_title)` pair,
+/// stored under `DataKey4::ExclusiveMandate`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExclusiveMandate {
+    /// Recruiter holding exclusivity on the role.
+    pub recruiter: Address,
+    /// Ledger at which the mandate lapses (exclusive).
+    pub until_ledger: u32,
+    /// Engagement that granted the mandate; cancelling it ends the mandate.
+    pub engagement_id: String,
 }
 /// Vesting record for a streamed milestone payout (issue #466), stored under
 /// `DataKey::StreamedPayout(engagement_id, milestone_index)`.
