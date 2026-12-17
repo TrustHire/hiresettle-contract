@@ -659,4 +659,96 @@ impl HireSettleContract {
         }
         bonus
     }
+
+    // ----------------------------------------------------------
+    // ISSUE #764 — RECRUITER STAKE SLASHING ON LOST DISPUTES
+    // ----------------------------------------------------------
+
+    /// Admin sets the share of a recruiter's own stake, in basis points, that
+    /// is slashed to the company when a dispute resolves against the
+    /// recruiter. Must be ≤ 10 000; `0` (the default) disables slashing.
+    ///
+    /// Covers the recruiter's own active and unbonding stake. Sponsored stake
+    /// is never slashed. Applies to disputes resolved after the change.
+    ///
+    /// # Panics
+    /// - `"InvalidStakeSlashBps"` — `bps` exceeds 10 000.
+    ///
+    /// # Events
+    /// `("stake_slash_bps_set",)` with `bps`.
+    pub fn set_stake_slash_bps(env: Env, admin: Address, bps: u32) {
+        Self::assert_admin(&env, &admin);
+        if bps > FULL_SPLIT_BPS {
+            panic!("InvalidStakeSlashBps");
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey3::StakeSlashBps, &bps);
+        env.events()
+            .publish((Symbol::new(&env, "stake_slash_bps_set"),), bps);
+    }
+
+    /// Stake slash share in basis points; `0` when slashing is disabled.
+    pub fn get_stake_slash_bps(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey3::StakeSlashBps)
+            .unwrap_or(0)
+    }
+
+    /// Slash the configured share of the recruiter's own active and unbonding
+    /// stake to `company`. Reducing active stake lowers the stake tier at
+    /// once. Called when a dispute resolves against the recruiter.
+    ///
+    /// # Events
+    /// `("recruiter_stake_slashed", recruiter)` with
+    /// `(company, token, slashed_active, slashed_unbonding, new_stake)`.
+    pub(crate) fn slash_recruiter_stake(env: &Env, recruiter: &Address, company: &Address) {
+        let bps = Self::get_stake_slash_bps(env.clone()) as i128;
+        if bps == 0 {
+            return;
+        }
+        let key = DataKey3::RecruiterStake(recruiter.clone());
+        let mut stake: RecruiterStake = match env.storage().persistent().get(&key) {
+            Some(stake) => stake,
+            None => return,
+        };
+        let own_active = stake.amount - Self::sponsored_active_total(env, recruiter);
+        let slashed_active = own_active * bps / (FULL_SPLIT_BPS as i128);
+        let slashed_unbonding = stake.unbonding_amount * bps / (FULL_SPLIT_BPS as i128);
+        let total = slashed_active + slashed_unbonding;
+        if total <= 0 {
+            return;
+        }
+
+        stake.amount -= slashed_active;
+        stake.unbonding_amount -= slashed_unbonding;
+        if stake.unbonding_amount == 0 {
+            stake.unbonding_release_ledger = 0;
+        }
+        if stake.amount == 0 && stake.unbonding_amount == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &stake);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
+        }
+
+        token::Client::new(env, &stake.token).transfer(
+            &env.current_contract_address(),
+            company,
+            &total,
+        );
+        env.events().publish(
+            (Symbol::new(env, "recruiter_stake_slashed"), recruiter.clone()),
+            (
+                company.clone(),
+                stake.token.clone(),
+                slashed_active,
+                slashed_unbonding,
+                stake.amount,
+            ),
+        );
+    }
 }

@@ -14651,6 +14651,152 @@ fn test_only_sponsor_can_withdraw_its_stake() {
 }
 
 // ============================================================
+// ISSUE #764 — RECRUITER STAKE SLASHING ON LOST DISPUTES
+// ============================================================
+
+/// Create a standard engagement, submit a proof and raise a dispute on it.
+/// The caller then casts the arbiter vote.
+fn open_disputed_proof(
+    env: &Env,
+    client: &HireSettleContractClient,
+    token_id: &Address,
+    company: &Address,
+    recruiter: &Address,
+    arbiter: &Address,
+    id: &str,
+) {
+    create_standard_engagement(env, client, token_id, company, recruiter, arbiter, id);
+    let eng_id = String::from_str(env, id);
+    client.submit_proof(recruiter, &eng_id, &0, &String::from_str(env, "ipfs://bad"));
+    client.raise_dispute(
+        company,
+        &eng_id,
+        &0,
+        &String::from_str(env, "not_hired"),
+        &DisputeCategory::ProofInvalid,
+    );
+}
+
+#[test]
+fn test_lost_dispute_slashes_stake_to_company() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    let token_client = token::Client::new(&env, &token_id);
+    client.set_stake_slash_bps(&company, &5_000);
+    assert_eq!(client.get_stake_slash_bps(), 5_000);
+
+    client.stake_recruiter(&recruiter, &token_id, &5_000);
+    assert_eq!(client.get_recruiter_stake_bonus(&recruiter), 5);
+    open_disputed_proof(&env, &client, &token_id, &company, &recruiter, &arbiter, "SLASH-1");
+    let company_before = token_client.balance(&company);
+
+    client.cast_arbiter_vote(&arbiter, &String::from_str(&env, "SLASH-1"), &0, &false, &None);
+
+    // 50% of 5_000 slashed to the company; the tier drops from 5 to 2 slots.
+    assert_eq!(token_client.balance(&company), company_before + 2_500);
+    assert_eq!(client.get_recruiter_stake(&recruiter).unwrap().amount, 2_500);
+    assert_eq!(client.get_recruiter_stake_bonus(&recruiter), 2);
+}
+
+#[test]
+fn test_zero_bps_disables_stake_slashing() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    let token_client = token::Client::new(&env, &token_id);
+    assert_eq!(client.get_stake_slash_bps(), 0);
+
+    client.stake_recruiter(&recruiter, &token_id, &5_000);
+    client.set_stake_slash_bps(&company, &10_000);
+    client.set_stake_slash_bps(&company, &0);
+    open_disputed_proof(&env, &client, &token_id, &company, &recruiter, &arbiter, "SLASH-0");
+    let company_before = token_client.balance(&company);
+
+    client.cast_arbiter_vote(&arbiter, &String::from_str(&env, "SLASH-0"), &0, &false, &None);
+
+    assert_eq!(token_client.balance(&company), company_before);
+    assert_eq!(client.get_recruiter_stake(&recruiter).unwrap().amount, 5_000);
+}
+
+#[test]
+fn test_won_dispute_does_not_slash_stake() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    client.set_stake_slash_bps(&company, &10_000);
+    client.stake_recruiter(&recruiter, &token_id, &5_000);
+
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "SLASH-W");
+    let eng_id = String::from_str(&env, "SLASH-W");
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://ok"));
+    client.raise_dispute(
+        &company,
+        &eng_id,
+        &0,
+        &String::from_str(&env, "disagree"),
+        &DisputeCategory::ProofInvalid,
+    );
+    client.cast_arbiter_vote(&arbiter, &eng_id, &0, &true, &None);
+
+    assert_eq!(client.get_recruiter_stake(&recruiter).unwrap().amount, 5_000);
+}
+
+#[test]
+fn test_slash_applies_to_unbonding_stake() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    let token_client = token::Client::new(&env, &token_id);
+    client.set_stake_unbonding_delay(&company, &1_000);
+    client.set_stake_slash_bps(&company, &5_000);
+
+    client.stake_recruiter(&recruiter, &token_id, &5_000);
+    client.unstake_recruiter(&recruiter, &2_000);
+    open_disputed_proof(&env, &client, &token_id, &company, &recruiter, &arbiter, "SLASH-U");
+    let company_before = token_client.balance(&company);
+
+    client.cast_arbiter_vote(&arbiter, &String::from_str(&env, "SLASH-U"), &0, &false, &None);
+
+    // 50% of active 3_000 plus 50% of unbonding 2_000.
+    assert_eq!(token_client.balance(&company), company_before + 2_500);
+    let stake = client.get_recruiter_stake(&recruiter).unwrap();
+    assert_eq!(stake.amount, 1_500);
+    assert_eq!(stake.unbonding_amount, 1_000);
+
+    advance_ledger(&env, 1_000);
+    assert_eq!(client.withdraw_unbonded_stake(&recruiter), 1_000);
+}
+
+#[test]
+fn test_slash_spares_sponsored_stake() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    client.set_stake_slash_bps(&company, &10_000);
+    client.stake_recruiter(&recruiter, &token_id, &1_000);
+    let sponsor = fund_sponsor(&env, &token_id, 10_000);
+    client.sponsor_stake(&sponsor, &recruiter, &token_id, &4_000);
+
+    open_disputed_proof(&env, &client, &token_id, &company, &recruiter, &arbiter, "SLASH-S");
+    client.cast_arbiter_vote(&arbiter, &String::from_str(&env, "SLASH-S"), &0, &false, &None);
+
+    // Only the recruiter's own 1_000 is slashed; the sponsor's 4_000 remains.
+    assert_eq!(client.get_recruiter_stake(&recruiter).unwrap().amount, 4_000);
+    let sponsors = client.get_stake_sponsors(&recruiter);
+    assert_eq!(sponsors.get(0).unwrap().1.amount, 4_000);
+}
+
+#[test]
+#[should_panic(expected = "InvalidStakeSlashBps")]
+fn test_stake_slash_bps_above_full_rejected() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    client.set_stake_slash_bps(&company, &10_001);
+}
+
+// ============================================================
 // ISSUE #664 — PERMISSIONLESS extend_engagement_ttl
 // ============================================================
 

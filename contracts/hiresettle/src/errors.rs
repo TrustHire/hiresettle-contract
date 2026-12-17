@@ -136,6 +136,7 @@
 //! | `InvalidSlippageBps` | — | `payout::set_recruiter_payout_slippage` | 1 |
 //! | `InvalidSplitBps` | — | `engagement::create_engagement_impl`, `engagement::propose_split_amendment` | 2 |
 //! | `InvalidSplitPercent` | — | `disputes::cast_arbiter_split_vote` | 1 |
+//! | `InvalidStakeSlashBps` | — | `staking::set_stake_slash_bps` | 1 |
 //! | `InvalidStakeTier` | — | `staking::set_recruiter_stake_tiers` | 1 |
 //! | `InvalidStreamDuration` | — | `engagement::create_engagement_impl` | 1 |
 //! | `InvalidSuperArbiterPanel` | — | `disputes::set_super_arbiter_panel` | 2 |
