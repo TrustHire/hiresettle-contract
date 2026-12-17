@@ -124,7 +124,7 @@
 //! | `InvalidMaxActivePerCompany` | — | `admin::set_max_active_per_company` | 1 |
 //! | `InvalidMetadataHash` | — | `engagement::create_engagement_impl` | 1 |
 //! | `InvalidMinAmount` | — | `admin::set_token_min_amount` | 1 |
-//! | `InvalidNoteHash` | — | `milestones::confirm_milestone_with_note` | 1 |
+//! | `InvalidNoteHash` | — | `milestones::confirm_milestone_with_note`, `timeline::add_engagement_note` | 2 |
 //! | `InvalidPrerequisiteIndex` | — | `helpers::validate_milestone_prerequisites` | 1 |
 //! | `InvalidProofHash` | — | `milestones::submit_proof` | 1 |
 //! | `InvalidQuorumRatio` | — | `admin::set_min_quorum_ratio_bps` | 1 |
@@ -186,7 +186,7 @@
 //! | `NoShowDisabled` | — | `milestones::trigger_no_show` | 1 |
 //! | `NoStrayTokens` | — | `invariants::execute_stray_token_recovery` | 1 |
 //! | `NoStreamedPayout` | — | `milestones::claim_streamed_payout` | 1 |
-//! | `NoteHashTooLong` | — | `milestones::confirm_milestone_with_note` | 1 |
+//! | `NoteHashTooLong` | — | `milestones::confirm_milestone_with_note`, `timeline::add_engagement_note` | 2 |
 //! | `NotInPool` | — | `arbiter_pool::remove_arbiter_pool_member`, `arbiter_pool::set_arbiter_specializations`, `arbiter_pool::suspend_arbiter_pool_member`, `arbiter_pool::unsuspend_arbiter_pool_member` | 4 |
 //! | `NotRated` | — | `ratings::respond_to_rating` | 1 |
 //! | `NotVoted` | — | `disputes::change_arbiter_vote` | 3 |
@@ -244,7 +244,7 @@
 //! | `TooManyTags` | — | `engagement::create_engagement_impl` | 1 |
 //! | `TooManyTreasuries` | — | `admin::set_fee_treasuries` | 1 |
 //! | `TreasuryWeightsMustSumTo10000` | — | `admin::set_fee_treasuries` | 1 |
-//! | `unauthorized` | `ERR_UNAUTHORIZED` | 47 functions in `admin`, `arbiter_pool`, `disputes`, `engagement`, `features`, `helpers`, `milestones`, `ratings`, `transfers` | 49 |
+//! | `unauthorized` | `ERR_UNAUTHORIZED` | 48 functions in `admin`, `arbiter_pool`, `disputes`, `engagement`, `features`, `helpers`, `milestones`, `ratings`, `timeline`, `transfers` | 50 |
 //! | `UnbondingNotElapsed` | — | `staking::withdraw_unbonded_stake` | 1 |
 //! | `unknown config change fn_id` | — | `features::apply_pending_config_change` | 1 |
 //! | `UnstakeBelowActiveCount` | — | `staking::unstake_recruiter` | 1 |

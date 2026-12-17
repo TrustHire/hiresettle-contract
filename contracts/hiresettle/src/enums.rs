@@ -39,6 +39,8 @@ pub enum TimelineKind {
     Dispute,
     /// An engagement status transition (`get_status_history`).
     StatusChange,
+    /// An engagement note (`get_engagement_notes`, issue #778).
+    Note,
 }
 /// Who must act next on an engagement, as returned in a
 /// [`crate::NextAction`] by `get_next_action` (issue #556).
@@ -256,6 +258,9 @@ pub enum ConfigKey {
     /// Role of a company team member, scoped to `(company, member)`
     /// (issue #575). Absent means the address is not a team member.
     CompanyMember(Address, Address),
+    /// Engagement IDs a scoped company team member may act on (issue #779).
+    /// Absent means the member has company-wide access.
+    CompanyMemberScope(Address, Address),
     /// Per-function pause flag for `fn_id` (issue #589). Present and `true`
     /// means the entry point is paused; absent means it runs normally.
     FunctionPaused(u32),
@@ -767,6 +772,8 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
+    /// FIFO-capped, append-only notes log for an engagement (issue #778).
+    EngagementNotes(String),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

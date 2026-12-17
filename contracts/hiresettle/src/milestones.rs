@@ -804,7 +804,7 @@ impl HireSettleContract {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
 
-        if !Self::is_company_confirmer(&env, &company, &engagement.company) {
+        if !Self::is_company_confirmer(&env, &company, &engagement.company, &engagement_id) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 
@@ -1670,7 +1670,7 @@ impl HireSettleContract {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
 
-        if !Self::is_company_confirmer(&env, &company, &engagement.company) {
+        if !Self::is_company_confirmer(&env, &company, &engagement.company, &engagement_id) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 
