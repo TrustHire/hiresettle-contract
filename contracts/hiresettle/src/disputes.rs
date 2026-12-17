@@ -804,6 +804,10 @@ impl HireSettleContract {
         if let Some(co) = &engagement.co_recruiter {
             Self::record_party_result(env, co, recruiter_won);
         }
+        // Issue #764: a lost dispute slashes the recruiter's stake to the company.
+        if !recruiter_won {
+            Self::slash_recruiter_stake(env, &engagement.recruiter, &engagement.company);
+        }
     }
 
     /// Count a newly raised dispute against the raising company.

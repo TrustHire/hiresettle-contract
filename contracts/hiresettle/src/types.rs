@@ -531,6 +531,28 @@ pub struct RatingSummary {
     /// Number of ratings received; always ≥ 1 once a summary exists.
     pub rating_count: u32,
 }
+
+/// Point-in-time reputation attestation for a recruiter (issue #766).
+/// Built from the same counters as `get_recruiter_rating` and
+/// `get_party_dispute_stats`, plus a count of the recruiter's completed
+/// engagements. `hash` is `sha256` over the canonical encoding of the other
+/// fields (see `snapshot_reputation`), so off-chain consumers can verify it.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReputationSnapshot {
+    /// Engagements the recruiter currently holds that are `Completed`.
+    pub completed_count: u32,
+    /// Number of star ratings received (`RatingSummary::rating_count`).
+    pub rating_count: u32,
+    /// Lifetime average rating as stars × 100 (0 when unrated).
+    pub average_rating_x100: u32,
+    /// Dispute counters for the recruiter address (`get_party_dispute_stats`).
+    pub dispute_stats: DisputeStats,
+    /// Ledger sequence at which the snapshot was taken.
+    pub ledger: u32,
+    /// `sha256` commitment over the fields above and the recruiter address.
+    pub hash: BytesN<32>,
+}
 /// Recency-weighted rating totals (issue #596), in `WEIGHTED_RATING_SCALE`
 /// fixed-point units. Decayed by the configured half-life on every read/write.
 #[contracttype]
@@ -1062,13 +1084,32 @@ pub struct RecruiterStake {
     /// Token the stake is held in. A recruiter holds stake in one token at a
     /// time.
     pub token: Address,
-    /// Active stake: counts toward the tier bonus.
+    /// Active stake: counts toward the tier bonus. Includes sponsored stake
+    /// (issue #765), which is tracked per sponsor in `SponsorStake`.
     pub amount: i128,
     /// Stake queued by `unstake_recruiter`. It no longer counts toward the
-    /// tier bonus and is paid out by `withdraw_unbonded_stake`.
+    /// tier bonus and is paid out by `withdraw_unbonded_stake`. Excludes
+    /// sponsored stake.
     pub unbonding_amount: i128,
     /// Ledger at or after which `unbonding_amount` can be withdrawn. Every
     /// new `unstake_recruiter` call restarts it.
+    pub unbonding_release_ledger: u32,
+}
+
+/// A sponsor's stake behind a recruiter (issue #765), stored under
+/// `DataKey4::SponsorStake(recruiter, sponsor)`. Its `amount` is also counted
+/// in the recruiter's `RecruiterStake::amount`, so it earns the tier bonus.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SponsorStake {
+    /// Token the sponsored stake is held in; always the configured stake token.
+    pub token: Address,
+    /// Active sponsored stake.
+    pub amount: i128,
+    /// Sponsored stake queued by `unstake_sponsor_stake`, paid out only to the
+    /// sponsor by `withdraw_sponsor_stake`.
+    pub unbonding_amount: i128,
+    /// Ledger at or after which `unbonding_amount` can be withdrawn.
     pub unbonding_release_ledger: u32,
 }
 
