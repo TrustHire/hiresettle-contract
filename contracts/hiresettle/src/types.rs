@@ -1072,6 +1072,19 @@ pub struct RecruiterStake {
     pub unbonding_release_ledger: u32,
 }
 
+/// Shares an underwriter queued for withdrawal (issue #761), stored under
+/// `DataKey4::UnderwriterUnbonding(provider, token)`. The shares stay in the
+/// token's total until they are claimed, so they keep absorbing claims.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnderwriterUnbond {
+    /// Shares waiting for the unbonding delay to elapse.
+    pub shares: i128,
+    /// Ledger at or after which the shares can be claimed. Every new
+    /// `withdraw_underwriting` call restarts it.
+    pub release_ledger: u32,
+}
+
 /// Receipt written when the company confirms a milestone through
 /// `confirm_milestone`, `confirm_milestone_with_note` or
 /// `batch_confirm_milestones` (issue #665). A later confirmation of the same

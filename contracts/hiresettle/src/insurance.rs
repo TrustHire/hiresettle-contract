@@ -187,6 +187,226 @@ impl HireSettleContract {
         );
     }
 
+    /// Issue #761: deposit `amount` of `token` into the insurance pool as an
+    /// underwriter. Shares are minted at the current share price, so premiums
+    /// already in the pool accrue to existing underwriters. Returns the shares
+    /// minted.
+    ///
+    /// # Panics
+    /// - `"InvalidAmount"` — `amount <= 0`, or it mints zero shares.
+    pub fn underwrite(env: Env, provider: Address, token: Address, amount: i128) -> i128 {
+        provider.require_auth();
+        if amount <= 0 {
+            panic!("InvalidAmount");
+        }
+        let pool_key = DataKey4::InsurancePool(token.clone());
+        let total_key = DataKey4::UnderwriterTotalShares(token.clone());
+        let pool: i128 = env.storage().persistent().get(&pool_key).unwrap_or(0);
+        let total_shares: i128 = env.storage().persistent().get(&total_key).unwrap_or(0);
+        let shares = Self::underwriter_shares_for_amount(amount, total_shares, pool);
+        if shares <= 0 {
+            panic!("InvalidAmount");
+        }
+
+        token::Client::new(&env, &token).transfer(
+            &provider,
+            &env.current_contract_address(),
+            &amount,
+        );
+        env.storage().persistent().set(&pool_key, &(pool + amount));
+        env.storage()
+            .persistent()
+            .set(&total_key, &(total_shares + shares));
+        let shares_key = DataKey4::UnderwriterShares(provider.clone(), token.clone());
+        let held: i128 = env.storage().persistent().get(&shares_key).unwrap_or(0);
+        env.storage().persistent().set(&shares_key, &(held + shares));
+        for key in [&pool_key, &total_key, &shares_key] {
+            env.storage()
+                .persistent()
+                .extend_ttl(key, 100_000, 6_300_000);
+        }
+        env.events().publish(
+            (Symbol::new(&env, "underwriting_deposited"), provider),
+            (token, amount, shares),
+        );
+        shares
+    }
+
+    /// Issue #761: queue `shares` of an underwriter's active position for
+    /// withdrawal. They stop being active immediately but remain outstanding
+    /// (and keep absorbing claims) until [`Self::claim_underwriting_withdrawal`]
+    /// is called after the unbonding delay. Re-queuing restarts the delay.
+    ///
+    /// # Panics
+    /// - `"InvalidAmount"` — `shares <= 0`.
+    /// - `"InsufficientUnderwriterShares"` — `shares` exceeds active shares.
+    pub fn withdraw_underwriting(env: Env, provider: Address, token: Address, shares: i128) {
+        provider.require_auth();
+        if shares <= 0 {
+            panic!("InvalidAmount");
+        }
+        let shares_key = DataKey4::UnderwriterShares(provider.clone(), token.clone());
+        let held: i128 = env.storage().persistent().get(&shares_key).unwrap_or(0);
+        if shares > held {
+            panic!("InsufficientUnderwriterShares");
+        }
+        env.storage().persistent().set(&shares_key, &(held - shares));
+        env.storage()
+            .persistent()
+            .extend_ttl(&shares_key, 100_000, 6_300_000);
+
+        let unbond_key = DataKey4::UnderwriterUnbonding(provider.clone(), token.clone());
+        let mut unbond: UnderwriterUnbond = env
+            .storage()
+            .persistent()
+            .get(&unbond_key)
+            .unwrap_or(UnderwriterUnbond {
+                shares: 0,
+                release_ledger: 0,
+            });
+        unbond.shares += shares;
+        unbond.release_ledger = env
+            .ledger()
+            .sequence()
+            .saturating_add(UNDERWRITING_UNBONDING_DELAY_LEDGERS);
+        env.storage().persistent().set(&unbond_key, &unbond);
+        env.storage()
+            .persistent()
+            .extend_ttl(&unbond_key, 100_000, 6_300_000);
+
+        env.events().publish(
+            (Symbol::new(&env, "underwriting_withdrawal_queued"), provider),
+            (token, shares, unbond.release_ledger),
+        );
+    }
+
+    /// Issue #761: pay out the queued underwriter shares once the unbonding
+    /// delay has elapsed, at the share price current at claim time. Returns the
+    /// amount transferred. The payout never exceeds the pool, so it cannot
+    /// reach funds held by other underwriters' shares.
+    ///
+    /// # Panics
+    /// - `"NoUnbondingUnderwriting"` — nothing is queued.
+    /// - `"UnbondingNotElapsed"` — the unbonding delay has not elapsed yet.
+    pub fn claim_underwriting_withdrawal(env: Env, provider: Address, token: Address) -> i128 {
+        provider.require_auth();
+        let unbond_key = DataKey4::UnderwriterUnbonding(provider.clone(), token.clone());
+        let unbond: UnderwriterUnbond = env
+            .storage()
+            .persistent()
+            .get(&unbond_key)
+            .unwrap_or_else(|| panic!("NoUnbondingUnderwriting"));
+        if unbond.shares <= 0 {
+            panic!("NoUnbondingUnderwriting");
+        }
+        if env.ledger().sequence() < unbond.release_ledger {
+            panic!("UnbondingNotElapsed");
+        }
+
+        let pool_key = DataKey4::InsurancePool(token.clone());
+        let total_key = DataKey4::UnderwriterTotalShares(token.clone());
+        let pool: i128 = env.storage().persistent().get(&pool_key).unwrap_or(0);
+        let total_shares: i128 = env.storage().persistent().get(&total_key).unwrap_or(0);
+        let amount = Self::underwriter_assets_for_shares(unbond.shares, total_shares, pool);
+
+        env.storage().persistent().set(&pool_key, &(pool - amount));
+        env.storage()
+            .persistent()
+            .set(&total_key, &(total_shares - unbond.shares));
+        env.storage().persistent().remove(&unbond_key);
+        env.storage()
+            .persistent()
+            .extend_ttl(&pool_key, 100_000, 6_300_000);
+        env.storage()
+            .persistent()
+            .extend_ttl(&total_key, 100_000, 6_300_000);
+
+        if amount > 0 {
+            token::Client::new(&env, &token).transfer(
+                &env.current_contract_address(),
+                &provider,
+                &amount,
+            );
+        }
+        env.events().publish(
+            (Symbol::new(&env, "underwriting_withdrawn"), provider),
+            (token, unbond.shares, amount),
+        );
+        amount
+    }
+
+    /// Issue #761: active underwriter shares held by `provider` in `token`.
+    pub fn get_underwriter_shares(env: Env, provider: Address, token: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::UnderwriterShares(provider, token))
+            .unwrap_or(0)
+    }
+
+    /// Issue #761: `(shares, release_ledger)` queued for withdrawal by
+    /// `provider` in `token`, or `(0, 0)`.
+    pub fn get_underwriting_unbond(env: Env, provider: Address, token: Address) -> (i128, u32) {
+        let unbond: Option<UnderwriterUnbond> = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::UnderwriterUnbonding(provider, token));
+        match unbond {
+            Some(u) => (u.shares, u.release_ledger),
+            None => (0, 0),
+        }
+    }
+
+    /// Issue #761: total outstanding underwriter shares for a token.
+    pub fn get_underwriting_total_shares(env: Env, token: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::UnderwriterTotalShares(token))
+            .unwrap_or(0)
+    }
+
+    /// Issue #761: current value, in `token`, of `provider`'s active and
+    /// queued underwriter shares.
+    pub fn get_underwriter_value(env: Env, provider: Address, token: Address) -> i128 {
+        let active = Self::get_underwriter_shares(env.clone(), provider.clone(), token.clone());
+        let (queued, _) = Self::get_underwriting_unbond(env.clone(), provider, token.clone());
+        let pool: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::InsurancePool(token.clone()))
+            .unwrap_or(0);
+        let total = Self::get_underwriting_total_shares(env, token);
+        Self::underwriter_assets_for_shares(active + queued, total, pool)
+    }
+
+    /// Issue #761: shares minted for depositing `amount` into a pool holding
+    /// `pool` with `total_shares` outstanding. Rounds down. The +1 virtual
+    /// share and +1 virtual asset keep the price defined for an empty pool and
+    /// stop the first depositor from capturing a pre-existing balance.
+    pub(crate) fn underwriter_shares_for_amount(
+        amount: i128,
+        total_shares: i128,
+        pool: i128,
+    ) -> i128 {
+        amount
+            .checked_mul(total_shares + 1)
+            .expect("InsuranceMathOverflow")
+            / (pool + 1)
+    }
+
+    /// Issue #761: assets redeemable for `shares` out of `total_shares`
+    /// backed by `pool`. Rounds down, so the sum over all holders never
+    /// exceeds `pool`.
+    pub(crate) fn underwriter_assets_for_shares(
+        shares: i128,
+        total_shares: i128,
+        pool: i128,
+    ) -> i128 {
+        shares
+            .checked_mul(pool + 1)
+            .expect("InsuranceMathOverflow")
+            / (total_shares + 1)
+    }
+
     /// Credit a premium on an insured payout. Funds stay in the contract and
     /// are tracked per token; the premium is excluded from platform fee math.
     pub(crate) fn collect_insurance_premium(

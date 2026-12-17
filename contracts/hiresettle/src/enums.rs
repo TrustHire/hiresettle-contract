@@ -776,6 +776,13 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
+    /// Issue #761: active underwriter shares by (provider, token).
+    UnderwriterShares(Address, Address),
+    /// Issue #761: shares queued for withdrawal by (provider, token).
+    UnderwriterUnbonding(Address, Address),
+    /// Issue #761: total outstanding underwriter shares per token, including
+    /// shares that are unbonding.
+    UnderwriterTotalShares(Address),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).
