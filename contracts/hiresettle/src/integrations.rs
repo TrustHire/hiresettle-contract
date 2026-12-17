@@ -107,16 +107,7 @@ impl HireSettleContract {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
 
-        let configured: Option<Address> = env
-            .storage()
-            .persistent()
-            .get(&DataKey4::EngagementOracle(engagement_id.clone()));
-        if configured.as_ref() != Some(&oracle) {
-            panic!("{}", ERR_UNAUTHORIZED);
-        }
-        if !Self::is_placement_oracle_internal(&env, &oracle) {
-            panic!("OracleNotRegistered");
-        }
+        Self::assert_engagement_oracle(&env, &engagement_id, &oracle);
 
         let milestone = Self::get_milestone_or_panic(&engagement, milestone_index);
         if milestone.kind != MilestoneKind::Placement {
@@ -132,6 +123,78 @@ impl HireSettleContract {
             true,
             None,
         );
+    }
+
+    /// The engagement's placement oracle reports that the candidate left at
+    /// `departure_ledger`, partway through a retention milestone (issue
+    /// #789). Creates the same proposal as `report_early_departure`, with
+    /// `departure_ledger - retention start` as the ledgers served; the
+    /// recruiter must still accept it via `accept_early_departure` before any
+    /// funds move.
+    //
+    // # Panics
+    // - `"ContractPaused"` / `"EngagementPaused"` / `"MilestoneOnHold"`
+    // - `"engagement is not active"` — engagement is not `Active`.
+    // - `"unauthorized"` — `oracle` is not the engagement's placement oracle.
+    // - `"OracleNotRegistered"` — the oracle was removed from the registry.
+    // - `"invalid milestone index"` / `"only retention milestones can be reported early"` /
+    //   `"milestone is not eligible for early departure"` — as `report_early_departure`.
+    // - `"DepartureOutsideRetentionWindow"` — `departure_ledger` is not after
+    //   the retention window started, is after it ends, or is in the future.
+    //
+    // # Events
+    // `("early_departure_reported", engagement_id)` as for the company path,
+    // plus `("departure_reported_by_oracle", engagement_id)` with
+    // `(milestone_index, departure_ledger, oracle)`.
+    pub fn oracle_report_departure(
+        env: Env,
+        oracle: Address,
+        engagement_id: String,
+        milestone_index: u32,
+        departure_ledger: u32,
+    ) {
+        Self::assert_not_paused(&env);
+        Self::assert_engagement_not_paused(&env, &engagement_id);
+        Self::assert_milestone_not_on_hold(&env, &engagement_id, milestone_index);
+        oracle.require_auth();
+
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        if engagement.status != EngagementStatus::Active {
+            panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
+        }
+        Self::assert_engagement_oracle(&env, &engagement_id, &oracle);
+
+        Self::propose_early_departure(
+            &env,
+            &engagement,
+            &engagement_id,
+            milestone_index,
+            oracle.clone(),
+            departure_ledger,
+            true,
+        );
+        env.events().publish(
+            (
+                Symbol::new(&env, "departure_reported_by_oracle"),
+                engagement_id,
+            ),
+            (milestone_index, departure_ledger, oracle),
+        );
+    }
+
+    /// Panics unless `oracle` is the placement oracle `engagement_id` opted
+    /// into and is still registered.
+    fn assert_engagement_oracle(env: &Env, engagement_id: &String, oracle: &Address) {
+        let configured: Option<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::EngagementOracle(engagement_id.clone()));
+        if configured.as_ref() != Some(oracle) {
+            panic!("{}", ERR_UNAUTHORIZED);
+        }
+        if !Self::is_placement_oracle_internal(env, oracle) {
+            panic!("OracleNotRegistered");
+        }
     }
 
     pub(crate) fn is_placement_oracle_internal(env: &Env, oracle: &Address) -> bool {
