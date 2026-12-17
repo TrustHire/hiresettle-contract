@@ -655,6 +655,18 @@ impl HireSettleContract {
                     m.valid_after_ledger = current_ledger.saturating_add(interval_ledgers);
                     m.status = MilestoneStatus::Pending;
                 }
+                // Issue #802: a fixed-count retainer needs a positive count.
+                MilestoneKind::FixedRetainer(ref schedule) => {
+                    if schedule.interval_ledgers == 0 {
+                        panic!("InvalidRetainerInterval");
+                    }
+                    if schedule.max_instalments == 0 {
+                        panic!("InvalidRetainerInstalments");
+                    }
+                    m.valid_after_ledger =
+                        current_ledger.saturating_add(schedule.interval_ledgers);
+                    m.status = MilestoneStatus::Pending;
+                }
                 MilestoneKind::Retention => {
                     let days = retention_days.get(retention_index).unwrap_or(30);
                     retention_index += 1;
@@ -1155,7 +1167,7 @@ impl HireSettleContract {
                         Self::mark_milestone_pending_since(&env, &engagement_id, i);
                     }
                 }
-                MilestoneKind::Retainer(_) => {
+                MilestoneKind::Retainer(_) | MilestoneKind::FixedRetainer(_) => {
                     // Retainer instalments are not tied to a candidate; a
                     // replacement request leaves them untouched.
                 }
