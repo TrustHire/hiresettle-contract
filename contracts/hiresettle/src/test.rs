@@ -16409,5 +16409,77 @@ fn test_department_is_optional() {
 }
 
 // ============================================================
+// ISSUE #777 — PERFORMANCE BONUS ON MILESTONE CONFIRMATION
+// ============================================================
+
+#[test]
+fn test_confirm_milestone_with_bonus_pays_recruiter_and_records_receipt() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    let eng_id = String::from_str(&env, "BONUS-1");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "BONUS-1");
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://proof"));
+
+    let total_before = client.get_engagement(&eng_id).total_amount;
+    let company_before = token_client.balance(&company);
+    let bonus: i128 = 50_000_000;
+
+    client.confirm_milestone_with_bonus(&company, &eng_id, &0, &bonus);
+
+    // Recruiter receives the milestone payment plus the bonus (no fee configured).
+    assert_eq!(token_client.balance(&recruiter), 300_000_000 + bonus);
+    assert_eq!(token_client.balance(&company), company_before - bonus);
+
+    // The bonus does not alter the agreed total or the escrow invariants.
+    let engagement = client.get_engagement(&eng_id);
+    assert_eq!(engagement.total_amount, total_before);
+    assert_eq!(engagement.released_amount, 300_000_000);
+    assert!(client.check_escrow_invariants(&eng_id).ok);
+
+    let receipt = client.get_milestone_receipt(&eng_id, &0).unwrap();
+    assert_eq!(receipt.payment, 300_000_000);
+    assert_eq!(receipt.bonus, bonus);
+    assert_eq!(receipt.confirmed_by, Some(company.clone()));
+
+    let mut found = false;
+    for (_, topics, data) in env.events().all().iter() {
+        let topic: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
+        if topic == Symbol::new(&env, "milestone_bonus_paid") {
+            let (idx, amount, fee): (u32, i128, i128) = data.try_into_val(&env).unwrap();
+            assert_eq!(idx, 0);
+            assert_eq!(amount, bonus);
+            assert_eq!(fee, 0);
+            found = true;
+        }
+    }
+    assert!(found, "milestone_bonus_paid not emitted");
+}
+
+#[test]
+fn test_plain_confirm_records_zero_bonus_and_no_bonus_event() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eng_id = String::from_str(&env, "BONUS-2");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "BONUS-2");
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://proof"));
+    client.confirm_milestone(&company, &eng_id, &0);
+
+    assert!(!has_event(&env, "milestone_bonus_paid"));
+    assert_eq!(client.get_milestone_receipt(&eng_id, &0).unwrap().bonus, 0);
+}
+
+#[test]
+#[should_panic(expected = "bonus must be greater than zero")]
+fn test_confirm_milestone_with_bonus_rejects_non_positive_bonus() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eng_id = String::from_str(&env, "BONUS-3");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "BONUS-3");
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://proof"));
+    client.confirm_milestone_with_bonus(&company, &eng_id, &0, &0);
+}
+
+// ============================================================
 // ADDITIONAL COMPREHENSIVE TESTS (Second Set)
 // ============================================================

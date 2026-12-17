@@ -277,6 +277,7 @@ impl HireSettleContract {
             payment: amount,
             invoice_ref: invoice_ref.clone(),
             note_hash,
+            bonus: 0,
         };
         let key = DataKey3::MilestoneReceipt(engagement_id.clone(), milestone_index);
         env.storage().persistent().set(&key, &receipt);
