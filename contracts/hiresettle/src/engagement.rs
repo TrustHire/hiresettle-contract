@@ -1,5 +1,5 @@
-use soroban_sdk::{contractimpl, token, Address, Env, String, Symbol, Vec};
 use crate::*;
+use soroban_sdk::{contractimpl, token, Address, Env, String, Symbol, Vec};
 
 #[contractimpl]
 impl HireSettleContract {
@@ -290,7 +290,11 @@ impl HireSettleContract {
     }
 
     /// Append `engagement_id` to `recruiter`'s engagement index (issue #36).
-    pub(crate) fn index_recruiter_engagement(env: &Env, recruiter: &Address, engagement_id: &String) {
+    pub(crate) fn index_recruiter_engagement(
+        env: &Env,
+        recruiter: &Address,
+        engagement_id: &String,
+    ) {
         let key = DataKey::RecruiterEngagements(recruiter.clone());
         let mut recruiter_ids: Vec<String> = env
             .storage()
@@ -504,6 +508,19 @@ impl HireSettleContract {
             if a == recruiter {
                 panic!("RecruiterArbiterCollision");
             }
+        }
+        if let Some(mediator) = &config.mediator {
+            if mediator == &company || mediator == &recruiter {
+                panic!("MediatorPartyCollision");
+            }
+            if (0..arbiters.len()).any(|i| arbiters.get(i).unwrap() == *mediator) {
+                panic!("MediatorArbiterCollision");
+            }
+            if config.mediation_ledgers == 0 {
+                panic!("MediatorRequiresMediationPeriod");
+            }
+        } else if config.mediation_ledgers > 0 {
+            panic!("MediationRequiresMediator");
         }
 
         // Reject empty metadata hash — caller must either omit or provide a real CID.
@@ -769,6 +786,16 @@ impl HireSettleContract {
             .persistent()
             .set(&DataKey::Engagement(engagement_id.clone()), &engagement);
 
+        if config.mediator.is_some() {
+            let mediation_key = DataKey4::EngagementMediation(engagement_id.clone());
+            env.storage()
+                .persistent()
+                .set(&mediation_key, &(config.mediator, config.mediation_ledgers));
+            env.storage()
+                .persistent()
+                .extend_ttl(&mediation_key, 100_000, 6_300_000);
+        }
+
         Self::bump_engagement_ttl(&env, &engagement_id);
 
         // Issue #667: remember the opted-in placement oracle.
@@ -1004,10 +1031,7 @@ impl HireSettleContract {
             );
         }
         env.events().publish(
-            (
-                Symbol::new(&env, "engagement_accepted"),
-                engagement_id,
-            ),
+            (Symbol::new(&env, "engagement_accepted"), engagement_id),
             recruiter,
         );
     }
@@ -1044,7 +1068,7 @@ impl HireSettleContract {
         Self::refund_company_escrow(&env, &engagement, &engagement_id, refund);
 
         engagement.status = EngagementStatus::Cancelled;
-            Self::clear_candidate_ownership(&env, &engagement);
+        Self::clear_candidate_ownership(&env, &engagement);
         engagement.last_activity_ledger = env.ledger().sequence();
         env.storage()
             .persistent()
@@ -1062,10 +1086,7 @@ impl HireSettleContract {
         Self::settle_bonds(&env, &engagement);
 
         env.events().publish(
-            (
-                Symbol::new(&env, "offer_withdrawn"),
-                engagement_id,
-            ),
+            (Symbol::new(&env, "offer_withdrawn"), engagement_id),
             refund,
         );
     }
@@ -1073,7 +1094,6 @@ impl HireSettleContract {
     // ----------------------------------------------------------
     // ISSUE #260 — BATCH CREATE ENGAGEMENTS
     // ----------------------------------------------------------
-
 
     // ----------------------------------------------------------
     // REQUEST REPLACEMENT
@@ -1181,9 +1201,9 @@ impl HireSettleContract {
                             &DataKey3::RetentionStartedAt(engagement_id.clone(), i),
                             &current_ledger,
                         );
-                        env.storage().persistent().remove(
-                            &DataKey3::EarlyDepartureProposal(engagement_id.clone(), i),
-                        );
+                        env.storage()
+                            .persistent()
+                            .remove(&DataKey3::EarlyDepartureProposal(engagement_id.clone(), i));
                         let old_status = m.status.clone();
                         m.status = MilestoneStatus::Locked;
                         m.proof_hash = String::from_str(&env, "");
@@ -1469,7 +1489,7 @@ impl HireSettleContract {
 
         let old_engagement_status = engagement.status.clone();
         engagement.status = EngagementStatus::Cancelled;
-            Self::clear_candidate_ownership(&env, &engagement);
+        Self::clear_candidate_ownership(&env, &engagement);
         engagement.last_activity_ledger = env.ledger().sequence();
 
         env.storage()
@@ -1581,7 +1601,13 @@ impl HireSettleContract {
                 if fee_amount > 0 {
                     Self::collect_platform_fee(&env, &engagement, &engagement_id, i, fee_amount);
                 }
-                Self::distribute_recruiter_payout(&env, &engagement, net_payment, &token_client, true);
+                Self::distribute_recruiter_payout(
+                    &env,
+                    &engagement,
+                    net_payment,
+                    &token_client,
+                    true,
+                );
             }
             let mut updated = m.clone();
             updated.status = MilestoneStatus::Confirmed;
@@ -1610,7 +1636,7 @@ impl HireSettleContract {
 
         let old_engagement_status = engagement.status.clone();
         engagement.status = EngagementStatus::Cancelled;
-            Self::clear_candidate_ownership(&env, &engagement);
+        Self::clear_candidate_ownership(&env, &engagement);
         engagement.last_activity_ledger = env.ledger().sequence();
 
         env.storage()
@@ -1702,11 +1728,12 @@ impl HireSettleContract {
             .extend_ttl(&key, 100_000, 6_300_000);
 
         env.events().publish(
+            (Symbol::new(&env, "cancellation_proposed"), engagement_id),
             (
-                Symbol::new(&env, "cancellation_proposed"),
-                engagement_id,
+                proposer,
+                recruiter_bps_of_unreleased,
+                proposal.expires_at_ledger,
             ),
-            (proposer, recruiter_bps_of_unreleased, proposal.expires_at_ledger),
         );
     }
 
@@ -1803,7 +1830,7 @@ impl HireSettleContract {
 
         let old_engagement_status = engagement.status.clone();
         engagement.status = EngagementStatus::Cancelled;
-            Self::clear_candidate_ownership(&env, &engagement);
+        Self::clear_candidate_ownership(&env, &engagement);
         engagement.last_activity_ledger = env.ledger().sequence();
 
         env.storage()
@@ -1971,9 +1998,6 @@ impl HireSettleContract {
     // ISSUE #32 — RECRUITER EARLY-EXIT
     // ----------------------------------------------------------
 
-
-
-
     // ----------------------------------------------------------
     // ENGAGEMENT VISIBILITY (issue #364)
     // ----------------------------------------------------------
@@ -2047,7 +2071,8 @@ impl HireSettleContract {
         // Issue #496: Check amendment reproposal cooldown
         let cooldown = Self::get_amendment_reprop_cooldown(env.clone());
         if cooldown > 0 {
-            let rejection_key = DataKey2::SplitAmendmentRejectedAt(engagement_id.clone(), proposer.clone());
+            let rejection_key =
+                DataKey2::SplitAmendmentRejectedAt(engagement_id.clone(), proposer.clone());
             if let Some(rejected_at) = env.storage().persistent().get::<_, u32>(&rejection_key) {
                 let current_ledger = env.ledger().sequence();
                 if current_ledger < rejected_at.saturating_add(cooldown) {
@@ -2077,10 +2102,7 @@ impl HireSettleContract {
         }
 
         env.events().publish(
-            (
-                Symbol::new(&env, "split_amendment_proposed"),
-                engagement_id,
-            ),
+            (Symbol::new(&env, "split_amendment_proposed"), engagement_id),
             (proposer, new_split_bps, proposal.expires_at_ledger),
         );
     }
@@ -2171,10 +2193,7 @@ impl HireSettleContract {
         env.storage().persistent().remove(&key);
 
         env.events().publish(
-            (
-                Symbol::new(&env, "split_amendment_accepted"),
-                engagement_id,
-            ),
+            (Symbol::new(&env, "split_amendment_accepted"), engagement_id),
             (acceptor, old, proposal.new_split_bps),
         );
     }
@@ -2213,7 +2232,8 @@ impl HireSettleContract {
         env.storage().persistent().remove(&key);
 
         // Issue #496: Record the rejection ledger for the proposer on this engagement
-        let rejection_key = DataKey2::SplitAmendmentRejectedAt(engagement_id.clone(), proposal.proposer.clone());
+        let rejection_key =
+            DataKey2::SplitAmendmentRejectedAt(engagement_id.clone(), proposal.proposer.clone());
         env.storage()
             .persistent()
             .set(&rejection_key, &env.ledger().sequence());
@@ -2222,10 +2242,7 @@ impl HireSettleContract {
             .extend_ttl(&rejection_key, 100_000, 6_300_000);
 
         env.events().publish(
-            (
-                Symbol::new(&env, "split_amendment_rejected"),
-                engagement_id,
-            ),
+            (Symbol::new(&env, "split_amendment_rejected"), engagement_id),
             (rejector, String::from_str(&env, "declined")),
         );
     }
@@ -2246,10 +2263,7 @@ impl HireSettleContract {
     }
 
     /// Return the accepted split-amendment history for an engagement (oldest first).
-    pub fn get_split_amendment_log(
-        env: Env,
-        engagement_id: String,
-    ) -> Vec<SplitAmendmentEntry> {
+    pub fn get_split_amendment_log(env: Env, engagement_id: String) -> Vec<SplitAmendmentEntry> {
         env.storage()
             .persistent()
             .get(&DataKey2::SplitAmendmentLog(engagement_id))
@@ -2261,10 +2275,7 @@ impl HireSettleContract {
     /// if it was omitted from the split list. Deduplicated in insertion order.
     /// Approvals collected so far on a pending N-way split renegotiation
     /// (issue #574).
-    pub fn get_split_amendment_approvals(
-        env: Env,
-        engagement_id: String,
-    ) -> Vec<Address> {
+    pub fn get_split_amendment_approvals(env: Env, engagement_id: String) -> Vec<Address> {
         env.storage()
             .persistent()
             .get(&DataKey3::SplitAmendmentApprovals(engagement_id))
@@ -2304,11 +2315,7 @@ impl HireSettleContract {
     /// Apply an accepted N-way split renegotiation: the primary recruiter takes
     /// `new_split_bps`, the remaining recruiters keep their relative weights
     /// within the remainder, and the total always stays at 10 000 bps.
-    fn apply_nway_split_amendment(
-        env: &Env,
-        engagement: &mut Engagement,
-        new_split_bps: u32,
-    ) {
+    fn apply_nway_split_amendment(env: &Env, engagement: &mut Engagement, new_split_bps: u32) {
         if new_split_bps > FULL_SPLIT_BPS {
             panic!("InvalidSplitBps");
         }
@@ -2385,5 +2392,4 @@ impl HireSettleContract {
             .persistent()
             .extend_ttl(&key, 100_000, 6_300_000);
     }
-
 }

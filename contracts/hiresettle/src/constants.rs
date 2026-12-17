@@ -4,6 +4,8 @@ pub(crate) const MAX_PLATFORM_FEE_BPS: u32 = 500;
 /// Maximum number of weighted fee treasuries (issue #540).
 pub(crate) const MAX_FEE_TREASURIES: u32 = 10;
 pub(crate) const MAX_ARBITER_FEE_BPS: u32 = 200;
+/// Maximum mediator fee deducted from the recruiter's accepted settlement share.
+pub(crate) const MAX_MEDIATOR_FEE_BPS: u32 = 10_000;
 /// Default recruiter swap-slippage tolerance for converted payouts
 /// (issue #549): 100 bps = 1 %.
 pub(crate) const DEFAULT_MAX_SLIPPAGE_BPS: u32 = 100;
