@@ -906,6 +906,11 @@ impl HireSettleContract {
             }
         }
 
+        // Issue #753: pay the candidate's sign-on bonus before `settle_bonds`
+        // below, so a bonus paid here is not refunded when this confirmation
+        // completes the engagement.
+        Self::pay_candidate_bonus(env, &engagement, milestone_index);
+
         let old_status = milestone.status.clone();
         milestone.status = MilestoneStatus::Confirmed;
         engagement
@@ -1209,6 +1214,9 @@ impl HireSettleContract {
                 );
             }
         }
+
+        // Issue #753: partial confirmation of a Placement confirms it too.
+        Self::pay_candidate_bonus(&env, &engagement, milestone_index);
 
         let old_status = milestone.status.clone();
         milestone.status = MilestoneStatus::Confirmed;
@@ -1726,6 +1734,9 @@ impl HireSettleContract {
                 Self::collect_platform_fee(&env, &engagement, &engagement_id, idx, fee_amount);
             }
             Self::distribute_recruiter_payout(&env, &engagement, net_payment, &token_client, true);
+
+            // Issue #753: batch confirmation pays the candidate bonus too.
+            Self::pay_candidate_bonus(&env, &engagement, idx);
 
             let old_status = m.status.clone();
             m.status = MilestoneStatus::Confirmed;

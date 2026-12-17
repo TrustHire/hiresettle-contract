@@ -544,6 +544,8 @@ pub enum DataKey2 {
     FeeTierSnapshot(String),
     /// Co-recruiter collateral bond for an engagement (issue #506).
     CoRecruiterBond(String),
+    /// Candidate sign-on bonus escrowed for an engagement (issue #753).
+    CandidateBonus(String),
     /// Number of disputes raised on (engagement_id, milestone_index) (issue #481).
     DisputeCycles(String, u32),
     /// Recruiter's self-imposed active engagement cap (issue #482).
