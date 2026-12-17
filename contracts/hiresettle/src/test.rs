@@ -16228,6 +16228,97 @@ fn test_recruiter_delegate_revoked_loses_access() {
 }
 
 // ============================================================
+// ISSUE #783 — RECRUITER AGENCY ACCOUNTS
+// ============================================================
+
+#[test]
+fn test_agency_register_add_and_stats() {
+    let (env, contract_id, _token_id, _company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let agency = Address::generate(&env);
+
+    client.register_agency(&agency);
+    assert_eq!(client.get_agency_members(&agency).len(), 0);
+
+    client.add_agency_recruiter(&agency, &recruiter);
+    assert_eq!(client.get_recruiter_agency(&recruiter), Some(agency.clone()));
+    assert_eq!(client.get_agency_members(&agency).get(0), Some(recruiter.clone()));
+
+    let stats = client.get_agency_stats(&agency);
+    assert_eq!(stats.member_count, 1);
+    assert_eq!(stats.total_stars, 0);
+    assert_eq!(stats.rating_count, 0);
+}
+
+#[test]
+#[should_panic(expected = "AgencyAlreadyRegistered")]
+fn test_agency_double_registration_rejected() {
+    let (env, contract_id, _token_id, _company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let agency = Address::generate(&env);
+    client.register_agency(&agency);
+    client.register_agency(&agency);
+}
+
+#[test]
+#[should_panic(expected = "AgencyNotFound")]
+fn test_agency_add_recruiter_requires_registered_agency() {
+    let (env, contract_id, _token_id, _company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let agency = Address::generate(&env);
+    client.add_agency_recruiter(&agency, &recruiter);
+}
+
+#[test]
+#[should_panic(expected = "AlreadyInAgency")]
+fn test_recruiter_cannot_belong_to_two_agencies() {
+    let (env, contract_id, _token_id, _company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let agency_a = Address::generate(&env);
+    let agency_b = Address::generate(&env);
+    client.register_agency(&agency_a);
+    client.register_agency(&agency_b);
+    client.add_agency_recruiter(&agency_a, &recruiter);
+    client.add_agency_recruiter(&agency_b, &recruiter);
+}
+
+#[test]
+fn test_leave_agency_keeps_in_flight_engagement() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eng_id = String::from_str(&env, "AGY-LEAVE");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "AGY-LEAVE");
+
+    let agency = Address::generate(&env);
+    client.register_agency(&agency);
+    client.add_agency_recruiter(&agency, &recruiter);
+    client.leave_agency(&recruiter);
+
+    assert_eq!(client.get_recruiter_agency(&recruiter), None);
+    assert_eq!(client.get_agency_members(&agency).len(), 0);
+    assert_eq!(client.get_agency_stats(&agency).member_count, 0);
+
+    // The engagement is untouched: same recruiter, still active, and the
+    // recruiter can still submit proof on it.
+    let eng = client.get_engagement(&eng_id);
+    assert_eq!(eng.recruiter, recruiter);
+    assert_eq!(eng.status, EngagementStatus::Active);
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://agy"));
+    assert_eq!(
+        client.get_milestone(&eng_id, &0).status,
+        MilestoneStatus::ProofSubmitted
+    );
+}
+
+#[test]
+#[should_panic(expected = "NotInAgency")]
+fn test_leave_agency_without_membership_rejected() {
+    let (env, contract_id, _token_id, _company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.leave_agency(&recruiter);
+}
+
+// ============================================================
 
 // ============================================================
 // ADDITIONAL COMPREHENSIVE TESTS (Second Set)

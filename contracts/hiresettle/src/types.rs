@@ -537,6 +537,17 @@ pub struct RatingSummary {
     /// Number of ratings received; always ≥ 1 once a summary exists.
     pub rating_count: u32,
 }
+/// Aggregate reputation of an agency's current members (issue #783).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgencyStats {
+    /// Number of recruiters currently in the agency.
+    pub member_count: u32,
+    /// Sum of `total_stars` over every member's rating summary.
+    pub total_stars: u64,
+    /// Sum of `rating_count` over every member's rating summary.
+    pub rating_count: u32,
+}
 /// Recency-weighted rating totals (issue #596), in `WEIGHTED_RATING_SCALE`
 /// fixed-point units. Decayed by the configured half-life on every read/write.
 #[contracttype]

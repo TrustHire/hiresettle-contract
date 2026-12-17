@@ -470,6 +470,10 @@ pub enum ExtKey {
     ArbiterVoteDelegate(String, Address),
     /// Temporary proof-submission delegate for a recruiter: `(delegate, until_ledger)`.
     RecruiterDelegate(Address),
+    /// Recruiters belonging to a registered agency account (issue #783).
+    AgencyMembers(Address),
+    /// The single agency a recruiter belongs to, if any (issue #783).
+    RecruiterAgency(Address),
     /// Address authorized to pause/unpause the contract (role-based admin).
     Pauser,
     /// Address authorized to manage platform fees and treasuries (role-based admin).
