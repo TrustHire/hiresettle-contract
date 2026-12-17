@@ -58,6 +58,35 @@ impl HireSettleContract {
             .unwrap_or(0)
     }
 
+    /// Issue #762: admin sets the maximum cumulative insurance payout a single
+    /// company may draw from a token's pool. `0` means unlimited.
+    pub fn set_max_coverage_per_company(
+        env: Env,
+        admin: Address,
+        token: Address,
+        max_coverage: i128,
+    ) {
+        Self::assert_admin(&env, &admin);
+        if max_coverage < 0 {
+            panic!("InvalidCoverageCap");
+        }
+        let key = DataKey4::MaxCoveragePerCompany(token.clone());
+        env.storage().persistent().set(&key, &max_coverage);
+        env.storage().persistent().extend_ttl(&key, 100_000, 6_300_000);
+        env.events().publish(
+            (Symbol::new(&env, "max_coverage_per_company_set"),),
+            (token, max_coverage),
+        );
+    }
+
+    /// Issue #762: cumulative insurance claim payouts made to a company in a token.
+    pub fn get_company_insurance_usage(env: Env, company: Address, token: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::CompanyInsuranceUsage(company, token))
+            .unwrap_or(0)
+    }
+
     /// Premiums paid by one engagement in its own token.
     pub fn get_engagement_insurance_premium(env: Env, engagement_id: String) -> i128 {
         let engagement = Self::get_engagement_internal(&env, &engagement_id);
@@ -127,6 +156,25 @@ impl HireSettleContract {
         if amount > cap {
             panic!("InsuranceClaimCapExceeded");
         }
+        // Issue #762: per-company cumulative cap per token. Usage is tracked
+        // unconditionally; the cap is only enforced when non-zero.
+        let usage_key = DataKey4::CompanyInsuranceUsage(
+            engagement.company.clone(),
+            engagement.token.clone(),
+        );
+        let used: i128 = env.storage().persistent().get(&usage_key).unwrap_or(0);
+        let max_coverage: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::MaxCoveragePerCompany(engagement.token.clone()))
+            .unwrap_or(0);
+        if max_coverage > 0 && used + amount > max_coverage {
+            panic!("CompanyCoverageCapExceeded");
+        }
+        env.storage().persistent().set(&usage_key, &(used + amount));
+        env.storage()
+            .persistent()
+            .extend_ttl(&usage_key, 100_000, 6_300_000);
         env.storage().persistent().set(&pool_key, &(balance - amount));
         token::Client::new(&env, &engagement.token).transfer(
             &env.current_contract_address(),
