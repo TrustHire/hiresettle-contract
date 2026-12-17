@@ -291,6 +291,7 @@ rate_recruiter ◄── Completed ◄── confirm_milestone(1) ◄── subm
 - **A call panicked?** Find the message in [Errors](#errors).
 - **Building an indexer or UI?** See [Events](#events) and [Which query do I call?](#which-query-do-i-call).
 - **Pausing one entry point, or requiring cosigner approval for admin setters?** See [Per-Function Pause and Sensitive Functions](#per-function-pause-and-sensitive-functions).
+- **Letting another address pause, set fees, or manage the arbiter pool?** See [Role-Based Admin](#role-based-admin-pauser-fee-manager-arbiter-pool-manager).
 - **Paying a recruiter in another token?** See [Recruiter Payout Tokens and the Swap Adapter (#458)](#recruiter-payout-tokens-and-the-swap-adapter-458).
 - **Vesting payouts over time?** See [Streamed Milestone Payouts (#466)](#streamed-milestone-payouts-466).
 - **Capping how many engagements a recruiter holds?** See [Recruiter Active-Engagement Caps (#482)](#recruiter-active-engagement-caps-482).
@@ -1806,6 +1807,9 @@ holds, so a keeper or either party can run them.
 | Hand over the admin role                      | `nominate_admin`, then the nominee calls `claim_admin`                                                                                                                                                           |
 | Halt, or resume, every state-changing call    | `pause` / `unpause`                                                                                                                                                                                              |
 | Freeze, or unfreeze, a single engagement      | `pause_engagement` / `unpause_engagement`                                                                                                                                                                        |
+| Delegate pause / unpause to another address   | `set_pauser` ([details](#role-based-admin-pauser-fee-manager-arbiter-pool-manager))                                                                                                                              |
+| Delegate fee changes to another address       | `set_fee_manager` ([details](#role-based-admin-pauser-fee-manager-arbiter-pool-manager))                                                                                                                        |
+| Delegate arbiter pool management to another address | `set_arbiter_pool_manager` ([details](#role-based-admin-pauser-fee-manager-arbiter-pool-manager)); no entry point uses it yet                                                                 |
 | Set up the emergency M-of-N pause             | `set_emergency_signers`, `set_emergency_vote_window`; signers then vote with `cast_emergency_pause_vote`                                                                                                         |
 | Require a second signer on sensitive setters  | `set_config_cosigner`, `set_sensitive_functions` ([details](#per-function-pause-and-sensitive-functions)); the cosigner approves each change with `accept_config_change`                                                                                                  |
 | Pause, or resume, one state-changing entry point | `set_function_paused` ([details](#per-function-pause-and-sensitive-functions))                                                                                                                                  |
@@ -1860,6 +1864,77 @@ Functions that manage contract-wide settings, admin succession, and operational 
 | `get_amendment_reprop_cooldown()` → `u32`           | Anyone  | Return the split-amendment re-proposal cooldown in ledgers.                                                                                                                  | —                 |
 
 Additional admin functions (documented elsewhere): `init`, `renounce_admin`, `set_ledgers_per_day`, `set_max_retention_days`, `set_max_milestones`, `set_inactivity_timeout_ledgers`, `set_storage_ttl_extend_to`, `set_confirm_window`, `set_dispute_window`, `set_max_proof_hash_length`, `set_arbiter_fee`, `set_amendment_ttl`, `set_upgrade_lock_duration`, `propose_upgrade`, `add_allowed_token`, `remove_allowed_token`, `set_token_allowlist_enabled`.
+
+### Role-Based Admin (Pauser, Fee Manager, Arbiter Pool Manager)
+
+The admin can delegate three narrow powers to separate addresses, so those
+operations do not need the admin key. Each role holds one optional address.
+Roles are stored apart from the admin address, and only the main admin can set
+or clear them. A role holder cannot change roles or pass them on.
+
+| Role                 | Setter / getter                                                                 | Role holder may call                                                                                          |
+| -------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Pauser               | `set_pauser` / `get_pauser`                                                     | `pause`, `unpause`, `pause_engagement`, `unpause_engagement`                                                  |
+| Fee manager          | `set_fee_manager` / `get_fee_manager`                                           | `set_platform_fee`, `schedule_platform_fee`, `cancel_scheduled_fee`                                           |
+| Arbiter pool manager | `set_arbiter_pool_manager` / `get_arbiter_pool_manager`                         | Nothing yet. No entry point checks this role (see [note below](#role-based-admin-pauser-fee-manager-arbiter-pool-manager)). |
+
+Every other admin function stays admin-only. Examples: `set_function_paused`,
+`set_fee_tiers`, `waive_platform_fee`, `set_fee_treasuries`,
+`add_arbiter_pool_member`, `remove_arbiter_pool_member`,
+`unsuspend_arbiter_pool_member`.
+
+#### Role setters and getters
+
+| Function                                                    | Caller  | Purpose                                                                                                                                                                                  | Panics                       |
+| ----------------------------------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
+| `set_pauser(admin, pauser: Option<Address>)`                | Admin   | Set the pauser, or pass `None` to clear it. Emits `pauser_set` with the address, or `pauser_cleared`. Works while paused.                                                               | `NoAdmin`, `unauthorized`    |
+| `get_pauser()` → `Option<Address>`                          | Anyone  | Return the dedicated pauser, or `None` if the admin is the only authority.                                                                                                              | —                            |
+| `set_fee_manager(admin, fee_manager: Option<Address>)`      | Admin   | Set the fee manager, or pass `None` to clear it. Emits `fee_manager_set` with the address, or `fee_manager_cleared`. Works while paused.                                                | `NoAdmin`, `unauthorized`    |
+| `get_fee_manager()` → `Option<Address>`                     | Anyone  | Return the dedicated fee manager, or `None` if the admin is the only authority.                                                                                                          | —                            |
+| `set_arbiter_pool_manager(admin, manager: Option<Address>)` | Admin   | Set the arbiter pool manager, or pass `None` to clear it. Emits `arbiter_pool_manager_set` with the address, or `arbiter_pool_manager_cleared`. Works while paused.                     | `NoAdmin`, `unauthorized`    |
+| `get_arbiter_pool_manager()` → `Option<Address>`            | Anyone  | Return the dedicated arbiter pool manager, or `None` if none is set.                                                                                                                    | —                            |
+
+#### Role-gated functions
+
+| Role                 | Function                                                  | Caller                 | Panics                                                                                          |
+| -------------------- | --------------------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------- |
+| Pauser               | `pause(caller)`                                           | Pauser or admin        | `NoAdmin`, `unauthorized`                                                                       |
+| Pauser               | `unpause(caller)`                                         | Pauser or admin        | `NoAdmin`, `unauthorized`                                                                       |
+| Pauser               | `pause_engagement(caller, engagement_id, reason)`         | Pauser or admin        | `NoAdmin`, `unauthorized`, `engagement not found`, `EmptyPauseReason`, `PauseReasonTooLong`      |
+| Pauser               | `unpause_engagement(caller, engagement_id)`               | Pauser or admin        | `NoAdmin`, `unauthorized`, `engagement not found`                                               |
+| Fee manager          | `set_platform_fee(caller, bps, treasury)`                 | Fee manager or admin   | `ContractPaused`, `NoAdmin`, `unauthorized`, `FeeTooHigh`                                       |
+| Fee manager          | `schedule_platform_fee(caller, bps, treasury)`            | Fee manager or admin   | `ContractPaused`, `NoAdmin`, `unauthorized`, `FeeTooHigh`                                       |
+| Fee manager          | `cancel_scheduled_fee(caller)`                            | Fee manager or admin   | `NoAdmin`, `unauthorized`, `NoScheduledFee`                                                     |
+
+#### How the roles behave
+
+- **The admin keeps access.** A role adds an authorized signer. The main admin
+  can still call every role-gated function, whether or not a role is set.
+- **Callers must sign.** The role check runs after `require_auth()`. An unsigned
+  call fails at the host level, not with `unauthorized`.
+- **Setting a role replaces it.** Each role holds one address. Setting a new
+  one removes the previous holder's access immediately.
+- **`None` clears a role.** After clearing, only the main admin passes the role
+  check.
+- **Global pause.** The three setters, `pause`, `unpause`, `pause_engagement`,
+  `unpause_engagement` and `cancel_scheduled_fee` still work while the contract
+  is paused. `set_platform_fee` and `schedule_platform_fee` fail with
+  `ContractPaused`.
+- **Admin transfer.** Roles are stored separately from the admin address.
+  `nominate_admin` and `claim_admin` do not change them, so existing role
+  holders keep their access after a handover. The new admin can replace or clear
+  them. The previous admin loses the ability to change roles when `claim_admin`
+  completes. See [Admin & Configuration](#admin--configuration).
+- **`renounce_admin` is not in the current source.** The README mentions it in
+  several places, but no such function exists in `contracts/hiresettle`, and
+  nothing sets the `AdminRenounced` flag. The `NoAdmin` branch in the role
+  guards is therefore unreachable today. If the admin were renounced, a
+  dedicated pauser or fee manager would keep working, while the admin and all
+  other callers would get `NoAdmin`.
+- **The arbiter pool manager has no effect yet.** No entry point calls the
+  arbiter-pool-manager guard. Pool membership functions still require the admin.
+  Setting this role stores the address and emits its events, but grants no
+  authority.
 
 ### Versioning & Backwards Compatibility
 
@@ -3029,6 +3104,7 @@ argument and return-type details.
 | Show a pending dispute settlement for a milestone | `get_pending_dispute_settlement` |
 | Show a company team member's role | `get_company_member_role` |
 | Show open dispute count on an engagement                               | `get_active_dispute_count`                                                    |
+| Show who holds the pauser / fee manager / arbiter pool manager role    | `get_pauser` / `get_fee_manager` / `get_arbiter_pool_manager` ([details](#role-based-admin-pauser-fee-manager-arbiter-pool-manager)) |
 
 #### Engagement Queries
 
