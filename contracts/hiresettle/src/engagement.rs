@@ -648,6 +648,13 @@ impl HireSettleContract {
                     m.valid_after_ledger = 0;
                     m.status = MilestoneStatus::Pending;
                 }
+                MilestoneKind::Shortlist(required) => {
+                    if required == 0 {
+                        panic!("InvalidShortlistSize");
+                    }
+                    m.valid_after_ledger = 0;
+                    m.status = MilestoneStatus::Pending;
+                }
                 MilestoneKind::Retainer(interval_ledgers) => {
                     if interval_ledgers == 0 {
                         panic!("InvalidRetainerInterval");
@@ -1211,9 +1218,9 @@ impl HireSettleContract {
                         Self::mark_milestone_pending_since(&env, &engagement_id, i);
                     }
                 }
-                MilestoneKind::Retainer(_) => {
-                    // Retainer instalments are not tied to a candidate; a
-                    // replacement request leaves them untouched.
+                MilestoneKind::Retainer(_) | MilestoneKind::Shortlist(_) => {
+                    // Retainer instalments and shortlists are not tied to a
+                    // placed candidate; a replacement request leaves them untouched.
                 }
                 MilestoneKind::Retention => {
                     if m.status != MilestoneStatus::Confirmed

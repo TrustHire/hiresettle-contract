@@ -16297,5 +16297,82 @@ fn test_fee_promotion_can_be_rescheduled_after_it_ends() {
 }
 
 // ============================================================
+// ISSUE #754 — SHORTLIST MILESTONE KIND
+// ============================================================
+
+/// One Shortlist milestone requiring `required` candidates, paying 100 %.
+fn create_shortlist_engagement(
+    env: &Env,
+    client: &HireSettleContractClient,
+    token_id: &Address,
+    company: &Address,
+    recruiter: &Address,
+    arbiter: &Address,
+    id: &str,
+    required: u32,
+) {
+    client.create_engagement(
+        &String::from_str(env, id),
+        company,
+        recruiter,
+        &ArbiterSetup {
+            arbiters: vec![env, arbiter.clone()],
+            quorum: 1,
+            weights: None,
+        },
+        token_id,
+        &1_000_000_000,
+        &String::from_str(env, "Shortlist"),
+        &vec![
+            env,
+            Milestone {
+                name: String::from_str(env, "Shortlist"),
+                payment_percent: 100,
+                kind: MilestoneKind::Shortlist(required),
+                valid_after_ledger: 0,
+                proof_hash: String::from_str(env, ""),
+                status: MilestoneStatus::Pending,
+                proof_submitted_at: 0,
+                replacement_paid_out: 0,
+                prerequisites: Vec::new(env),
+            },
+        ],
+        &Vec::new(env),
+        &default_config(),
+    );
+}
+
+#[test]
+#[should_panic(expected = "ShortlistTooFewCandidates")]
+fn test_shortlist_root_with_too_few_leaves_panics() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eng_id = String::from_str(&env, "ENG-SHORTLIST-FEW");
+    create_shortlist_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SHORTLIST-FEW", 3,
+    );
+
+    let root = soroban_sdk::BytesN::from_array(&env, &[7u8; 32]);
+    client.submit_proof_root(&recruiter, &eng_id, &0, &root, &2);
+}
+
+#[test]
+fn test_shortlist_root_with_enough_leaves_is_accepted() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eng_id = String::from_str(&env, "ENG-SHORTLIST-OK");
+    create_shortlist_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SHORTLIST-OK", 3,
+    );
+
+    let root = soroban_sdk::BytesN::from_array(&env, &[7u8; 32]);
+    client.submit_proof_root(&recruiter, &eng_id, &0, &root, &3);
+    assert_eq!(
+        client.get_milestone(&eng_id, &0).status,
+        MilestoneStatus::ProofSubmitted
+    );
+}
+
+// ============================================================
 // ADDITIONAL COMPREHENSIVE TESTS (Second Set)
 // ============================================================

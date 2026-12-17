@@ -1842,8 +1842,11 @@ upgrade procedures will be documented in `DEPLOYMENT.md` when that guide exists.
 
 `submit_proof` records one proof hash per milestone. When a milestone is backed
 by several documents, the recruiter can instead call
-`submit_proof_root(recruiter, engagement_id, milestone_index, merkle_root)` with
+`submit_proof_root(recruiter, engagement_id, milestone_index, merkle_root, leaf_count)` with
 the root of a Merkle tree built off-chain over those documents (issue #486).
+`leaf_count` is the number of documents the tree commits to; a `Shortlist`
+milestone (issue #754) panics with `ShortlistTooFewCandidates` unless it is at
+least the milestone's required count.
 
 - **Tree format.** Each leaf is the 32-byte `sha256` of one evidence item. Each
   parent is `sha256(min(a, b) || max(a, b))`: the two children are sorted

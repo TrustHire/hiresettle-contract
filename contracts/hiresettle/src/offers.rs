@@ -188,7 +188,9 @@ impl HireSettleContract {
     ) {
         for i in 0..engagement.milestones.len() {
             let m = engagement.milestones.get(i).unwrap();
-            if m.kind == MilestoneKind::Placement && m.status == MilestoneStatus::Pending {
+            if matches!(m.kind, MilestoneKind::Placement | MilestoneKind::Shortlist(_))
+                && m.status == MilestoneStatus::Pending
+            {
                 Self::mark_milestone_pending_since(env, engagement_id, i);
             }
         }

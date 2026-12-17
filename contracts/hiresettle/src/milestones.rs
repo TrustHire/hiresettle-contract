@@ -161,7 +161,15 @@ impl HireSettleContract {
             panic!("ProofHashTooLong");
         }
 
-        Self::submit_proof_internal(env, recruiter, engagement_id, milestone_index, proof_hash, None);
+        Self::submit_proof_internal(
+            env,
+            recruiter,
+            engagement_id,
+            milestone_index,
+            proof_hash,
+            None,
+            0,
+        );
     }
 
     /// Submit a Placement proof together with a salted hash of the candidate's
@@ -222,6 +230,7 @@ impl HireSettleContract {
             milestone_index,
             proof_hash,
             None,
+            0,
         );
 
         let commitment_key =
@@ -355,9 +364,15 @@ impl HireSettleContract {
     /// Resubmitting with plain `submit_proof` replaces the root; resubmitting
     /// with another root replaces it too.
     ///
+    /// `leaf_count` is the number of leaves the root commits to. On a
+    /// `Shortlist` milestone it must be at least the milestone's required
+    /// candidate count (issue #754); other milestone kinds ignore it.
+    ///
     /// # Panics
     /// Same as [`Self::submit_proof`], except `"InvalidProofHash"` and
-    /// `"ProofHashTooLong"`, which cannot occur for a fixed-size root.
+    /// `"ProofHashTooLong"`, which cannot occur for a fixed-size root. A
+    /// `Shortlist` milestone also panics with `"ShortlistTooFewCandidates"`
+    /// when `leaf_count` is below the required count.
     ///
     /// # Events
     /// Emits the same `proof_submitted` / `proof_resubmitted` event as
@@ -369,6 +384,7 @@ impl HireSettleContract {
         engagement_id: String,
         milestone_index: u32,
         merkle_root: BytesN<32>,
+        leaf_count: u32,
     ) {
         Self::assert_not_paused(&env);
         Self::assert_engagement_not_paused(&env, &engagement_id);
@@ -381,6 +397,7 @@ impl HireSettleContract {
             milestone_index,
             proof_hash,
             Some(merkle_root.clone()),
+            leaf_count,
         );
 
         env.events().publish(
@@ -404,6 +421,7 @@ impl HireSettleContract {
         milestone_index: u32,
         proof_hash: String,
         merkle_root: Option<BytesN<32>>,
+        leaf_count: u32,
     ) {
         recruiter.require_auth();
 
@@ -423,6 +441,17 @@ impl HireSettleContract {
 
         if milestone.status != MilestoneStatus::Pending {
             panic!("milestone is not pending");
+        }
+
+        // Issue #754: a shortlist is proven only by a Merkle root committing
+        // to at least the required number of candidates.
+        if let MilestoneKind::Shortlist(required) = &milestone.kind {
+            if merkle_root.is_none() {
+                panic!("ShortlistRequiresMerkleRoot");
+            }
+            if leaf_count < *required {
+                panic!("ShortlistTooFewCandidates");
+            }
         }
 
         // Rate-limit resubmissions — first submission (no stored ledger) is always allowed.

@@ -1190,7 +1190,7 @@ impl HireSettleContract {
         milestone.proof_submitted_at = 0;
         // Issue #465: a rejected proof reopens the milestone, so the
         // recruiter's no-show clock restarts from here.
-        if milestone.kind == MilestoneKind::Placement {
+        if matches!(milestone.kind, MilestoneKind::Placement | MilestoneKind::Shortlist(_)) {
             Self::mark_milestone_pending_since(env, engagement_id, milestone_index);
         }
         engagement.milestones.set(milestone_index, milestone);
@@ -2342,7 +2342,7 @@ impl HireSettleContract {
             milestone.proof_submitted_at = 0;
             // Issue #465: a rejected proof reopens the milestone, so the
             // recruiter's no-show clock restarts from here.
-            if milestone.kind == MilestoneKind::Placement {
+            if matches!(milestone.kind, MilestoneKind::Placement | MilestoneKind::Shortlist(_)) {
                 Self::mark_milestone_pending_since(&env, &engagement_id, milestone_index);
             }
             engagement.milestones.set(milestone_index, milestone);
