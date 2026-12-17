@@ -271,6 +271,10 @@ pub enum ConfigKey {
     /// Per-token maximum allowed outflow in stroops (issue #690); an absent
     /// entry means unlimited (no breaker).
     TokenOutflowLimits,
+    /// Penalty, in basis points of the milestone gross, that the company pays
+    /// the recruiter when a `ProofSubmitted` milestone is confirmed after the
+    /// confirm window (issue #747). `0` (the default) disables it.
+    LateConfirmPenaltyBps,
 }
 
 /// Role of a company team member (issue #575): which company-gated actions
@@ -544,6 +548,8 @@ pub enum DataKey2 {
     FeeTierSnapshot(String),
     /// Co-recruiter collateral bond for an engagement (issue #506).
     CoRecruiterBond(String),
+    /// Candidate sign-on bonus escrowed for an engagement (issue #753).
+    CandidateBonus(String),
     /// Number of disputes raised on (engagement_id, milestone_index) (issue #481).
     DisputeCycles(String, u32),
     /// Recruiter's self-imposed active engagement cap (issue #482).
@@ -767,6 +773,8 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
+    /// Company's pre-approved arbiter list for random panel draws (issue #751).
+    PreferredArbiters(Address),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

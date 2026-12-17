@@ -157,6 +157,8 @@ pub(crate) const MAX_PROOF_HISTORY_ENTRIES: u32 = 20;
 /// Maximum number of job-category specialization tags a pool arbiter may
 /// carry (issue #683).
 pub(crate) const MAX_ARBITER_SPECIALIZATIONS: u32 = 8;
+/// Maximum number of pre-approved arbiters a company may list (issue #751).
+pub(crate) const MAX_PREFERRED_ARBITERS: u32 = 10;
 /// Maximum length, in bytes, of a cancellation reason (issue #700).
 pub(crate) const MAX_CANCEL_REASON_LEN: u32 = 128;
 /// Ledgers after the first public rating reply during which the recruiter may

@@ -443,6 +443,10 @@ pub struct EngagementConfig {
     pub withholding_address: Option<Address>,
     /// Withholding rate in basis points (issue #670).
     pub withholding_bps: u32,
+    /// Optional candidate sign-on bonus (issue #753), escrowed from the company
+    /// at creation on top of `total_amount` and paid to `candidate` once the
+    /// Placement milestone is confirmed. Requires `candidate` to be set.
+    pub candidate_bonus: Option<i128>,
 }
 /// Vesting record for a streamed milestone payout (issue #466), stored under
 /// `DataKey::StreamedPayout(engagement_id, milestone_index)`.
@@ -579,6 +583,15 @@ pub struct RecruiterBond {
     /// Milestone indices whose dispute resolved against the recruiter and
     /// have not yet been re-confirmed/resolved.
     pub rejected_milestones: Vec<u32>,
+}
+/// Candidate sign-on bonus escrowed at engagement creation (issue #753).
+#[contracttype]
+#[derive(Clone)]
+pub struct CandidateBonus {
+    /// Bonus amount locked in escrow.
+    pub amount: i128,
+    /// Whether the bonus was paid to the candidate or refunded to the company.
+    pub settled: bool,
 }
 /// Shared arbiter panel registered under a bundle id (issue #464).
 #[contracttype]

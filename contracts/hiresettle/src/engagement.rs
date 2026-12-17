@@ -585,6 +585,17 @@ impl HireSettleContract {
             }
         }
 
+        // Issue #753: a candidate sign-on bonus is paid to the configured
+        // candidate, so one must be named and the amount must be positive.
+        if let Some(bonus) = config.candidate_bonus {
+            if config.candidate.is_none() {
+                panic!("NoCandidateConfigured");
+            }
+            if bonus <= 0 {
+                panic!("InvalidCandidateBonus");
+            }
+        }
+
         let mut total_percent: u32 = 0;
         for i in 0..milestones.len() {
             total_percent += milestones.get(i).unwrap().payment_percent;
@@ -728,6 +739,11 @@ impl HireSettleContract {
             (&config.co_recruiter, config.co_recruiter_bond_amount)
         {
             Self::escrow_co_recruiter_bond(&env, &engagement_id, co_recruiter, &token, bond_amount);
+        }
+        // Issue #753: the company funds the candidate's sign-on bonus on top of
+        // `total_amount`, so it is never part of the fee or payout base.
+        if let Some(bonus_amount) = config.candidate_bonus {
+            Self::escrow_candidate_bonus(&env, &engagement_id, &company, &token, bonus_amount);
         }
 
         let engagement = Engagement {
@@ -1583,6 +1599,9 @@ impl HireSettleContract {
                 }
                 Self::distribute_recruiter_payout(&env, &engagement, net_payment, &token_client, true);
             }
+            // Issue #753: closing at the deadline confirms this proof and pays the bonus.
+            Self::pay_candidate_bonus(&env, &engagement, i);
+
             let mut updated = m.clone();
             updated.status = MilestoneStatus::Confirmed;
             engagement.milestones.set(i, updated);

@@ -126,6 +126,7 @@ impl HireSettleContract {
     pub(crate) fn settle_bonds(env: &Env, engagement: &Engagement) {
         Self::settle_recruiter_bond(env, engagement);
         Self::settle_co_recruiter_bond(env, engagement);
+        Self::settle_candidate_bonus(env, engagement);
     }
 
     /// Pay out the bond when the engagement reaches a terminal state
@@ -166,6 +167,135 @@ impl HireSettleContract {
         env.events().publish(
             (Symbol::new(env, "recruiter_bond_settled"), engagement.id.clone()),
             (forfeit, refund),
+        );
+    }
+
+    // ----------------------------------------------------------
+    // ISSUE #753 — CANDIDATE SIGN-ON BONUS
+    // ----------------------------------------------------------
+
+    /// Return `(amount, settled)` for the engagement's candidate sign-on
+    /// bonus, or `None` if the engagement was created without one. `settled`
+    /// is `true` once the bonus was paid to the candidate or refunded to the
+    /// company.
+    pub fn get_candidate_bonus(env: Env, engagement_id: String) -> Option<(i128, bool)> {
+        env.storage()
+            .persistent()
+            .get::<DataKey2, CandidateBonus>(&DataKey2::CandidateBonus(engagement_id))
+            .map(|b| (b.amount, b.settled))
+    }
+
+    /// Escrow the company's candidate sign-on bonus at engagement creation.
+    /// The amount was validated by `create_engagement_impl`.
+    pub(crate) fn escrow_candidate_bonus(
+        env: &Env,
+        engagement_id: &String,
+        company: &Address,
+        token: &Address,
+        amount: i128,
+    ) {
+        company.require_auth();
+        token::Client::new(env, token).transfer(company, &env.current_contract_address(), &amount);
+        Self::add_token_aggregate(env, DataKey3::TokenBonded(token.clone()), amount);
+        let key = DataKey2::CandidateBonus(engagement_id.clone());
+        env.storage().persistent().set(
+            &key,
+            &CandidateBonus {
+                amount,
+                settled: false,
+            },
+        );
+        env.storage().persistent().extend_ttl(&key, 100_000, 6_300_000);
+        env.events().publish(
+            (Symbol::new(env, "candidate_bonus_posted"), engagement_id.clone()),
+            amount,
+        );
+    }
+
+    /// Pay the candidate sign-on bonus when milestone `milestone_index` is
+    /// confirmed, provided it is a Placement the configured candidate has
+    /// attested. Every path that sets a milestone to `Confirmed` calls this.
+    /// Settles at most once; no-op otherwise, leaving the bonus for
+    /// `settle_candidate_bonus` to refund at a terminal state.
+    pub(crate) fn pay_candidate_bonus(env: &Env, engagement: &Engagement, milestone_index: u32) {
+        let key = DataKey2::CandidateBonus(engagement.id.clone());
+        let mut bonus = match env.storage().persistent().get::<DataKey2, CandidateBonus>(&key) {
+            Some(b) if !b.settled => b,
+            _ => return,
+        };
+        let candidate = match &engagement.candidate {
+            Some(candidate) => candidate,
+            None => return,
+        };
+        let is_placement = engagement
+            .milestones
+            .get(milestone_index)
+            .is_some_and(|m| m.kind == MilestoneKind::Placement);
+        let attested: Option<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::PlacementAttestation(engagement.id.clone(), milestone_index));
+        if !is_placement || attested.as_ref() != Some(candidate) {
+            return;
+        }
+
+        // Issue #547: credited rather than pushed on pull-payout engagements,
+        // so a candidate that cannot receive tokens never blocks a confirmation.
+        if Self::is_pull_payouts_internal(env, &engagement.id) {
+            Self::credit_claimable_payout(
+                env,
+                &engagement.id,
+                candidate,
+                &engagement.token,
+                bonus.amount,
+            );
+        } else {
+            token::Client::new(env, &engagement.token).transfer(
+                &env.current_contract_address(),
+                candidate,
+                &bonus.amount,
+            );
+        }
+
+        bonus.settled = true;
+        env.storage().persistent().set(&key, &bonus);
+        Self::add_token_aggregate(
+            env,
+            DataKey3::TokenBonded(engagement.token.clone()),
+            -bonus.amount,
+        );
+        env.events().publish(
+            (Symbol::new(env, "candidate_bonus_paid"), engagement.id.clone()),
+            (candidate.clone(), bonus.amount),
+        );
+    }
+
+    /// Refund an unpaid candidate sign-on bonus to the company when the
+    /// engagement reaches a terminal state (`Completed`, `Cancelled` or
+    /// `Expired`). A bonus that was paid is already settled. No-op otherwise.
+    pub(crate) fn settle_candidate_bonus(env: &Env, engagement: &Engagement) {
+        let key = DataKey2::CandidateBonus(engagement.id.clone());
+        let mut bonus = match env.storage().persistent().get::<DataKey2, CandidateBonus>(&key) {
+            Some(b) if !b.settled => b,
+            _ => return,
+        };
+
+        token::Client::new(env, &engagement.token).transfer(
+            &env.current_contract_address(),
+            &engagement.company,
+            &bonus.amount,
+        );
+
+        bonus.settled = true;
+        env.storage().persistent().set(&key, &bonus);
+        Self::add_token_aggregate(
+            env,
+            DataKey3::TokenBonded(engagement.token.clone()),
+            -bonus.amount,
+        );
+        env.events().publish(
+            (Symbol::new(env, "candidate_bonus_refunded"), engagement.id.clone()),
+            bonus.amount,
         );
     }
 
@@ -495,6 +625,7 @@ mod tests {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            candidate_bonus: None,
         }
     }
 

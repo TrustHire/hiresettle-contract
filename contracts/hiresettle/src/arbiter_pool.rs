@@ -254,6 +254,10 @@ impl HireSettleContract {
     /// When `job_category` is set (issue #683), eligible members tagged with
     /// it are drawn first and the general pool only fills the seats they
     /// cannot. With `None` the draw is the single general-pool draw above.
+    ///
+    /// When `company` has a non-empty preferred list (issue #751), the draw
+    /// is restricted to eligible members on that list, provided there are at
+    /// least `panel_size` of them; otherwise the full eligible pool is used.
     pub(crate) fn draw_arbiter_panel(
         env: &Env,
         pool: &Vec<Address>,
@@ -266,8 +270,7 @@ impl HireSettleContract {
             panic!("ArbiterPoolTooSmall");
         }
 
-        let mut matching: Vec<Address> = Vec::new(env);
-        let mut general: Vec<Address> = Vec::new(env);
+        let mut eligible: Vec<Address> = Vec::new(env);
         for member in pool.iter() {
             // Issue #562: suspended members sit out future draws but keep
             // their stats (and stay seated on already-drawn panels).
@@ -275,17 +278,38 @@ impl HireSettleContract {
                 && member != *recruiter
                 && !Self::is_arbiter_suspended(env, &member)
             {
-                let is_match = job_category
-                    .is_some_and(|cat| Self::arbiter_has_specialization(env, &member, cat));
-                if is_match {
-                    matching.push_back(member);
-                } else {
-                    general.push_back(member);
-                }
+                eligible.push_back(member);
             }
         }
-        if matching.len() + general.len() < panel_size {
+
+        // Issue #751: narrow to the company's preferred arbiters, unless that
+        // leaves too few to fill the panel.
+        let preferred = Self::get_preferred_arbiters(env.clone(), company.clone());
+        if !preferred.is_empty() {
+            let mut preferred_eligible: Vec<Address> = Vec::new(env);
+            for member in eligible.iter() {
+                if preferred.contains(&member) {
+                    preferred_eligible.push_back(member);
+                }
+            }
+            if preferred_eligible.len() >= panel_size {
+                eligible = preferred_eligible;
+            }
+        }
+        if eligible.len() < panel_size {
             panic!("ArbiterPoolTooSmall");
+        }
+
+        let mut matching: Vec<Address> = Vec::new(env);
+        let mut general: Vec<Address> = Vec::new(env);
+        for member in eligible.iter() {
+            let is_match = job_category
+                .is_some_and(|cat| Self::arbiter_has_specialization(env, &member, cat));
+            if is_match {
+                matching.push_back(member);
+            } else {
+                general.push_back(member);
+            }
         }
 
         let mut panel: Vec<Address> = Vec::new(env);
@@ -392,6 +416,59 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .get(&DataKey3::ArbiterSpecializations(arbiter))
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    // ----------------------------------------------------------
+    // ISSUE #751 — COMPANY PREFERRED-ARBITER LIST
+    // ----------------------------------------------------------
+
+    /// Company replaces its pre-approved arbiter list. Random panel draws for
+    /// this company narrow to the list's intersection with the pool, when that
+    /// intersection is large enough to fill the panel (see
+    /// [`Self::draw_arbiter_panel`]). An empty `arbiters` vector clears it.
+    ///
+    /// # Panics
+    /// - `"TooManyPreferredArbiters"` — more than `MAX_PREFERRED_ARBITERS` addresses.
+    /// - `"DuplicatePreferredArbiter"` — the same address appears more than once.
+    ///
+    /// # Events
+    /// Emits `("preferred_arbiters_set",)` with `(company, arbiters)`.
+    pub fn set_preferred_arbiters(env: Env, company: Address, arbiters: Vec<Address>) {
+        company.require_auth();
+        if arbiters.len() > MAX_PREFERRED_ARBITERS {
+            panic!("TooManyPreferredArbiters");
+        }
+        for i in 0..arbiters.len() {
+            let arbiter = arbiters.get(i).unwrap();
+            for j in (i + 1)..arbiters.len() {
+                if arbiters.get(j).unwrap() == arbiter {
+                    panic!("DuplicatePreferredArbiter");
+                }
+            }
+        }
+
+        let key = DataKey4::PreferredArbiters(company.clone());
+        if arbiters.is_empty() {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &arbiters);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
+        }
+        env.events().publish(
+            (Symbol::new(&env, "preferred_arbiters_set"),),
+            (company, arbiters),
+        );
+    }
+
+    /// Return a company's pre-approved arbiter list, or an empty vector when
+    /// none is set.
+    pub fn get_preferred_arbiters(env: Env, company: Address) -> Vec<Address> {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::PreferredArbiters(company))
             .unwrap_or_else(|| Vec::new(&env))
     }
 
