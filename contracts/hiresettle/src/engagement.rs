@@ -45,8 +45,12 @@ impl HireSettleContract {
     ///   [`Self::set_min_quorum_ratio_bps`] (issue #502). Never raised at the default ratio of 0.
     /// - `"InvalidPrerequisiteIndex"` / `"PrerequisiteCycle"` — a milestone's `prerequisites`
     ///   reference an out-of-range index or form a cycle (issue #461).
-    /// - `"OracleNotRegistered"` / `"OracleRecruiterCollision"` — `config.placement_oracle`
-    ///   is not in the oracle registry, or is the recruiter or co-recruiter (issue #667).
+    /// - `"OracleNotRegistered"` / `"OracleRecruiterCollision"` — an entry of
+    ///   `config.placement_oracles` is not in the oracle registry, or is the recruiter or
+    ///   co-recruiter (issue #667).
+    /// - `"InvalidOracleQuorum"` / `"DuplicatePlacementOracle"` / `"TooManyPlacementOracles"` —
+    ///   `config.oracle_quorum` does not fit `config.placement_oracles`, an oracle is listed
+    ///   twice, or the list is longer than the maximum (issue #787).
     /// - `"ExternalRefEmpty"` / `"ExternalRefTooLong"` / `"DuplicateExternalRef"` —
     ///   `config.external_ref` is empty, longer than 64 characters, or already used by
     ///   this company (issue #572).
@@ -520,11 +524,15 @@ impl HireSettleContract {
             }
         }
 
-        // Issue #667: an opted-in placement oracle must be registered and
-        // must not sit on the recruiter side.
-        if let Some(ref oracle) = config.placement_oracle {
-            Self::validate_placement_oracle(&env, oracle, &recruiter, &config.co_recruiter);
-        }
+        // Issue #667 / #787: opted-in placement oracles must be registered,
+        // distinct, and off the recruiter side; the quorum must fit the list.
+        Self::validate_placement_oracles(
+            &env,
+            &config.placement_oracles,
+            config.oracle_quorum,
+            &recruiter,
+            &config.co_recruiter,
+        );
 
         // Issue #572: bounded external reference, unique per company.
         if let Some(ref external_ref) = config.external_ref {
@@ -771,10 +779,12 @@ impl HireSettleContract {
 
         Self::bump_engagement_ttl(&env, &engagement_id);
 
-        // Issue #667: remember the opted-in placement oracle.
-        if let Some(ref oracle) = config.placement_oracle {
-            let key = DataKey4::EngagementOracle(engagement_id.clone());
-            env.storage().persistent().set(&key, oracle);
+        // Issue #667 / #787: remember the opted-in placement oracles and quorum.
+        if !config.placement_oracles.is_empty() {
+            let key = DataKey4::EngagementOracles(engagement_id.clone());
+            env.storage()
+                .persistent()
+                .set(&key, &(config.placement_oracles.clone(), config.oracle_quorum));
             env.storage()
                 .persistent()
                 .extend_ttl(&key, 100_000, 6_300_000);
@@ -1113,8 +1123,13 @@ impl HireSettleContract {
             let m0 = engagement.milestones.get(0).unwrap();
             m0.status == MilestoneStatus::Confirmed || m0.status == MilestoneStatus::Resolved
         };
+        // Issue #786: a candidate decline also allows a replacement, without a dispute.
+        let placement_declined = env
+            .storage()
+            .persistent()
+            .has(&DataKey4::PlacementDeclined(engagement_id.clone(), 0));
 
-        if !placement_confirmed {
+        if !placement_confirmed && !placement_declined {
             panic!("placement not yet confirmed — use cancel_engagement instead");
         }
 
@@ -1134,9 +1149,24 @@ impl HireSettleContract {
             let mut m = engagement.milestones.get(i).unwrap();
             match m.kind {
                 MilestoneKind::Placement => {
-                    if m.status == MilestoneStatus::Confirmed
+                    let declined = env
+                        .storage()
+                        .persistent()
+                        .has(&DataKey4::PlacementDeclined(engagement_id.clone(), i));
+                    if declined
+                        || m.status == MilestoneStatus::Confirmed
                         || m.status == MilestoneStatus::Resolved
                     {
+                        if declined {
+                            // Issue #786: the declined candidate's decline and
+                            // co-signature do not carry over to the replacement.
+                            env.storage()
+                                .persistent()
+                                .remove(&DataKey4::PlacementDeclined(engagement_id.clone(), i));
+                            env.storage()
+                                .persistent()
+                                .remove(&DataKey3::PlacementAttestation(engagement_id.clone(), i));
+                        }
                         let old_status = m.status.clone();
                         m.status = MilestoneStatus::Pending;
                         m.proof_hash = String::from_str(&env, "");

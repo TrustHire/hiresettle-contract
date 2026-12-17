@@ -425,12 +425,18 @@ pub struct EngagementConfig {
     /// retention milestone's earliest unlock when set. `None` keeps today's
     /// behaviour.
     pub end_ledger: Option<u32>,
-    /// Optional registered placement oracle (issue #667), e.g. an HRIS
-    /// integration, allowed to confirm this engagement's `Placement`
-    /// milestones via `oracle_confirm_milestone`. Must be in the admin
-    /// registry at creation. The company keeps its manual confirm and
-    /// dispute rights. `None` keeps manual-only confirmation.
-    pub placement_oracle: Option<Address>,
+    /// Registered placement oracles (issue #667, #787), e.g. HRIS
+    /// integrations, allowed to confirm this engagement's `Placement`
+    /// milestones via `oracle_confirm_milestone`. All must be in the admin
+    /// registry at creation, be distinct, and sit off the recruiter side.
+    /// The company keeps its manual confirm and dispute rights. Empty keeps
+    /// manual-only confirmation.
+    pub placement_oracles: Vec<Address>,
+    /// Distinct oracle votes needed to confirm a `Placement` milestone
+    /// (issue #787). Must be `0` when `placement_oracles` is empty, otherwise
+    /// between `1` and `placement_oracles.len()`. A quorum of `1` confirms on
+    /// the first vote.
+    pub oracle_quorum: u32,
     /// Optional ATS / job-board identifier (issue #572), at most 64
     /// characters and unique per company. Looked up with
     /// `get_engagement_by_external_ref`.
@@ -529,6 +535,17 @@ pub struct RatingSummary {
     /// Sum of every star rating (1–5) received.
     pub total_stars: u64,
     /// Number of ratings received; always ≥ 1 once a summary exists.
+    pub rating_count: u32,
+}
+/// Aggregate reputation of an agency's current members (issue #783).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgencyStats {
+    /// Number of recruiters currently in the agency.
+    pub member_count: u32,
+    /// Sum of `total_stars` over every member's rating summary.
+    pub total_stars: u64,
+    /// Sum of `rating_count` over every member's rating summary.
     pub rating_count: u32,
 }
 /// Recency-weighted rating totals (issue #596), in `WEIGHTED_RATING_SCALE`
