@@ -168,3 +168,6 @@ pub(crate) const DEFAULT_CIRCUIT_BREAKER_WINDOW_LEDGERS: u32 = 17_280;
 /// Sensitive-setter function id for `set_token_outflow_limit` (issue #690):
 /// the per-token outflow cap may only be raised via a co-signed config change.
 pub(crate) const FN_SET_TOKEN_OUTFLOW_LIMIT: u32 = 18;
+/// Largest `page_size` accepted by `get_open_offers` and
+/// `get_open_offers_for_recruiter` (issue #795). Larger values are clamped.
+pub(crate) const MAX_OPEN_OFFERS_PAGE_SIZE: u32 = 50;

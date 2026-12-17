@@ -108,6 +108,8 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .extend_ttl(&key, 100_000, 6_300_000);
+        // Issue #795: list it for discovery until claimed, withdrawn or expired.
+        Self::index_open_offer(&env, &id);
 
         env.events().publish(
             (Symbol::new(&env, "open_offer_created"), id.clone()),
@@ -211,7 +213,8 @@ impl HireSettleContract {
     }
 
     /// Remove the pending counter-offer and the open-offer allowlist, if
-    /// any. Called whenever an engagement leaves `Offered`.
+    /// any. Called whenever an engagement leaves `Offered`. Also drops the
+    /// engagement from the open-offer index (issue #795).
     pub(crate) fn clear_offer_state(env: &Env, engagement_id: &String) {
         env.storage()
             .persistent()
@@ -219,6 +222,8 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .remove(&DataKey4::EligibleRecruiters(engagement_id.clone()));
+        // Issue #795: an engagement that leaves `Offered` is no longer listed.
+        Self::unindex_open_offer(env, engagement_id);
     }
 
     // ----------------------------------------------------------
@@ -378,9 +383,25 @@ impl HireSettleContract {
         }
 
         // Nothing is released or refunded while `Offered`, so the escrow is
-        // exactly `total_amount`.
+        // exactly `total_amount` less any auto-funded retainer share carved
+        // out at creation (issue #801), which is held in `released_amount`.
+        // An auto-funded engagement re-carves that share on the new terms.
         let old_total = engagement.total_amount;
-        let delta = counter.total_amount - old_total;
+        let auto_funded = Self::is_retainer_auto_funded_internal(&env, &engagement_id);
+        let mut new_milestones = engagement.milestones.clone();
+        for i in 0..new_milestones.len() {
+            let mut m = new_milestones.get(i).unwrap();
+            m.payment_percent = counter.milestone_percents.get(i).unwrap();
+            new_milestones.set(i, m);
+        }
+        let new_carve_out = if auto_funded {
+            Self::retainer_share(counter.total_amount, &new_milestones)
+        } else {
+            0
+        };
+        let old_escrow = old_total - engagement.released_amount;
+        let new_escrow = counter.total_amount - new_carve_out;
+        let delta = new_escrow - old_escrow;
         if delta > 0 {
             if Self::is_pool_funded(&env, &engagement_id) {
                 Self::debit_company_pool(&env, &engagement.company, &engagement.token, delta);
@@ -399,10 +420,14 @@ impl HireSettleContract {
         }
 
         engagement.total_amount = counter.total_amount;
-        for i in 0..engagement.milestones.len() {
-            let mut m = engagement.milestones.get(i).unwrap();
-            m.payment_percent = counter.milestone_percents.get(i).unwrap();
-            engagement.milestones.set(i, m);
+        engagement.milestones = new_milestones;
+        if auto_funded {
+            engagement.released_amount = new_carve_out;
+            let key = DataKey4::RetainerAutoFund(engagement_id.clone());
+            env.storage().persistent().set(&key, &new_carve_out);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
         }
 
         let snapshot_key = DataKey2::FeeTierSnapshot(engagement_id.clone());

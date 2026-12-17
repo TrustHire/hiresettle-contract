@@ -767,6 +767,24 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
+    // The keys below are documented with plain comments: `///` docs on a
+    // `contracttype` are embedded in the contract spec and count against
+    // the wasm size budget.
+    //
+    // Issue #801: retainer share carved out of an auto-funded engagement's
+    // escrow at creation (held in `released_amount`). Present = auto-funded.
+    RetainerAutoFund(String),
+    // Issue #801: cumulative amount pulled from the company pool for an
+    // engagement's auto-funded retainer instalments.
+    RetainerAutoFunded(String),
+    // Issue #795: number of unclaimed open offers in the discovery index.
+    OpenOfferCount,
+    // Issue #795: open offer at a dense index position.
+    OpenOfferAt(u32),
+    // Issue #795: index position of an unclaimed open offer.
+    OpenOfferPos(String),
+    // Issue #797: permanently frozen config-parameter setter ids.
+    FrozenParameters,
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

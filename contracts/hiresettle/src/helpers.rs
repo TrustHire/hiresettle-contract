@@ -730,7 +730,7 @@ impl HireSettleContract {
             state.tripped = true;
             Self::save_circuit_state_internal(env, token, &state);
             env.events().publish(
-                (Symbol::new(&env, "circuit_breaker_tripped"), token.clone()),
+                (Symbol::new(env, "circuit_breaker_tripped"), token.clone()),
                 (limit, projected),
             );
             panic!("{}", ERR_CIRCUIT_BREAKER);
