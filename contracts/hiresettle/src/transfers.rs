@@ -79,6 +79,10 @@ impl HireSettleContract {
     /// Cancellation, top-ups, transfers and amendments stay company-only.
     /// Only the company address itself may manage its members.
     ///
+    /// `expires_at_ledger` is the first ledger at which the membership no
+    /// longer applies (issue #781); `0` means no expiry. Re-adding a member
+    /// overwrites both the role and the expiry.
+    ///
     /// # Events
     /// `("company_member_added", company)` with `(member, role)`.
     pub fn add_company_member(
@@ -86,10 +90,13 @@ impl HireSettleContract {
         company: Address,
         member: Address,
         role: CompanyMemberRole,
+        expires_at_ledger: u32,
     ) {
         company.require_auth();
         let key = DataKey::Config(ConfigKey::CompanyMember(company.clone(), member.clone()));
-        env.storage().persistent().set(&key, &role);
+        env.storage()
+            .persistent()
+            .set(&key, &(role.clone(), expires_at_ledger));
         env.storage()
             .persistent()
             .extend_ttl(&key, 100_000, 6_300_000);
@@ -117,7 +124,7 @@ impl HireSettleContract {
     }
 
     /// Return the team role of `member` under `company`, or `None` if the
-    /// address is not a member.
+    /// address is not a member or its membership has expired.
     pub fn get_company_member_role(
         env: Env,
         company: Address,
@@ -126,15 +133,23 @@ impl HireSettleContract {
         Self::company_member_role(&env, &company, &member)
     }
 
-    /// Internal helper: the team role of `member` under `company`, if any.
+    /// Internal helper: the active team role of `member` under `company`.
+    /// An expired membership (`env.ledger().sequence() >= expires_at_ledger`,
+    /// with `0` meaning no expiry) is treated as absent.
     pub(crate) fn company_member_role(
         env: &Env,
         company: &Address,
         member: &Address,
     ) -> Option<CompanyMemberRole> {
-        env.storage().persistent().get(&DataKey::Config(
-            ConfigKey::CompanyMember(company.clone(), member.clone()),
-        ))
+        let (role, expires_at_ledger): (CompanyMemberRole, u32) =
+            env.storage().persistent().get(&DataKey::Config(
+                ConfigKey::CompanyMember(company.clone(), member.clone()),
+            ))?;
+        if expires_at_ledger == 0 || env.ledger().sequence() < expires_at_ledger {
+            Some(role)
+        } else {
+            None
+        }
     }
 
     /// Whether `caller` may confirm milestones: the company itself, its

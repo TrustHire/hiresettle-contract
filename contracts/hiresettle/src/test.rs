@@ -14239,7 +14239,7 @@ fn test_company_confirmer_member_can_confirm_until_removed() {
         &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-TEAM", default_config(),
     );
 
-    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer);
+    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer, &0);
     assert_eq!(
         client.get_company_member_role(&company, &member),
         Some(CompanyMemberRole::Confirmer)
@@ -14250,6 +14250,38 @@ fn test_company_confirmer_member_can_confirm_until_removed() {
 
     client.remove_company_member(&company, &member);
     assert_eq!(client.get_company_member_role(&company, &member), None);
+}
+
+/// Issue #781: a membership with `expires_at_ledger` stops applying at that
+/// ledger, `0` never expires, and re-adding a member resets the expiry.
+#[test]
+fn test_company_member_role_expires_and_readd_resets() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let member = Address::generate(&env);
+    let forever = Address::generate(&env);
+
+    let now = env.ledger().sequence();
+    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer, &(now + 100));
+    client.add_company_member(&company, &forever, &CompanyMemberRole::Disputer, &0);
+
+    assert_eq!(
+        client.get_company_member_role(&company, &member),
+        Some(CompanyMemberRole::Confirmer)
+    );
+    advance_ledger(&env, 100);
+    assert_eq!(client.get_company_member_role(&company, &member), None);
+    assert_eq!(
+        client.get_company_member_role(&company, &forever),
+        Some(CompanyMemberRole::Disputer)
+    );
+
+    // Re-adding resets the expiry.
+    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer, &0);
+    assert_eq!(
+        client.get_company_member_role(&company, &member),
+        Some(CompanyMemberRole::Confirmer)
+    );
 }
 
 /// A `Disputer` cannot confirm milestones.
@@ -14263,7 +14295,7 @@ fn test_company_disputer_member_cannot_confirm() {
         &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-TEAM-D", default_config(),
     );
 
-    client.add_company_member(&company, &member, &CompanyMemberRole::Disputer);
+    client.add_company_member(&company, &member, &CompanyMemberRole::Disputer, &0);
     client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://p"));
     client.raise_dispute(&member, &eng_id, &0, &String::from_str(&env, "dispute") , &DisputeCategory::ProofInvalid);
     assert!(has_event(&env, "dispute_raised_by_member"));

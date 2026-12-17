@@ -2791,13 +2791,16 @@ cannot propose or accept a cancellation, change amendments, or top up escrow.
 
 The company's own key must sign each of these. A cosigner cannot manage members.
 
-- `add_company_member(company, member, role)` registers the member, or overwrites
-  the member's existing role. It emits `company_member_added`.
+- `add_company_member(company, member, role, expires_at_ledger)` registers the member,
+  or overwrites the member's existing role and expiry. `expires_at_ledger` is the first
+  ledger at which the membership no longer applies; `0` means no expiry. It emits
+  `company_member_added`.
 - `remove_company_member(company, member)` takes effect immediately, so the
   member's next call fails. Removing an address that is not a member is allowed.
   It still emits `company_member_removed`.
 - `get_company_member_role(company, member)` returns `Option<CompanyMemberRole>`,
-  or `None` if the address is not a member.
+  or `None` if the address is not a member or the membership has expired. Expired
+  members fail every company-member permission check.
 
 **Team members and cosigners**
 
