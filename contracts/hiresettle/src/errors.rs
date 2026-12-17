@@ -62,6 +62,7 @@
 //! | `CounterOfferMilestoneMismatch` | — | `offers::counter_offer` | 1 |
 //! | `CounterOfferPending` | — | `offers::counter_offer` | 1 |
 //! | `CounterOfferUnchanged` | — | `offers::counter_offer` | 1 |
+//! | `DefaultJudgmentDisabled` | — | `disputes::claim_default_judgment` | 1 |
 //! | `DelegateAlreadyAssigned` | — | `disputes::set_arbiter_vote_delegate` | 1 |
 //! | `discount too high` | — | `admin::set_referral_discount_bps` | 1 |
 //! | `dispute already resolvable without escalation` | — | `disputes::escalate_dispute` | 1 |
@@ -88,7 +89,7 @@
 //! | `EndLedgerNotReached` | — | `engagement::close_engagement_at_end` | 1 |
 //! | `engagement already exists` | — | `engagement::create_engagement_impl` | 1 |
 //! | `engagement is in a terminal state` | — | 5 functions in `admin`, `disputes`, `transfers` | 5 |
-//! | `engagement is not active` | `ERR_ENGAGEMENT_NOT_ACTIVE` | 34 functions in `admin`, `disputes`, `engagement`, `milestones`, `transfers` | 34 |
+//! | `engagement is not active` | `ERR_ENGAGEMENT_NOT_ACTIVE` | 35 functions in `admin`, `disputes`, `engagement`, `milestones`, `transfers` | 35 |
 //! | `engagement not found` | — | `helpers::get_engagement_internal` | 1 |
 //! | `EngagementNotCompleted` | — | `ratings::rate_recruiter` | 1 |
 //! | `EngagementNotOffered` | — | `engagement::accept_engagement`, `engagement::withdraw_offer` | 2 |
@@ -145,7 +146,7 @@
 //! | `JobTitleEmpty` | — | `engagement::create_engagement_impl` | 1 |
 //! | `JobTitleTooLong` | — | `engagement::create_engagement_impl` | 1 |
 //! | `MaxDisputeCyclesReached` | — | `disputes::apply_dispute_raised` | 1 |
-//! | `milestone is not in disputed status` | — | 9 functions in `disputes` | 9 |
+//! | `milestone is not in disputed status` | — | 10 functions in `disputes` | 10 |
 //! | `milestone is not in ProofSubmitted status` | — | `disputes::force_confirm_milestone` | 1 |
 //! | `milestone is not locked` | — | `milestones::unlock_milestone` | 1 |
 //! | `milestone is not pending` | — | `milestones::submit_proof_internal`, `milestones::trigger_no_show` | 2 |
@@ -162,7 +163,7 @@
 //! | `new signer already in emergency signer set` | — | `admin::propose_signer_rotation` | 1 |
 //! | `no active signer rotation vote` | — | `admin::cancel_signer_rotation`, `admin::expire_signer_rotation`, `admin::vote_signer_rotation` | 3 |
 //! | `no co_recruiter` | — | `engagement::assert_split_amendment_counterparty`, `engagement::propose_split_amendment` | 2 |
-//! | `no dispute in progress` | — | `disputes::enforce_vote_deadline`, `disputes::escalate_dispute` | 2 |
+//! | `no dispute in progress` | — | `disputes::claim_default_judgment`, `disputes::enforce_vote_deadline`, `disputes::escalate_dispute` | 3 |
 //! | `no emergency signers` | — | `features::cast_emergency_pause_vote`, `features::rotate_emergency_signer` | 2 |
 //! | `no escalation timestamp recorded` | — | `disputes::resolve_escalation_timeout` | 1 |
 //! | `no pending admin nomination` | — | `admin::claim_admin` | 1 |
@@ -211,12 +212,14 @@
 //! | `ReasonTooLong` | — | `disputes::batch_raise_dispute`, `disputes::raise_dispute` | 2 |
 //! | `RecruiterActiveLimitReached` | — | `engagement::assert_recruiter_below_cap` | 1 |
 //! | `RecruiterArbiterCollision` | — | `engagement::create_engagement_impl`, `offers::bind_open_offer_recruiter`, `offers::create_open_engagement`, `transfers::admin_add_arbiter` | 4 |
+//! | `RecruiterEvidenceAttached` | — | `disputes::claim_default_judgment` | 1 |
 //! | `RecruiterNotEligible` | — | `offers::resolve_eligible_recruiter` | 1 |
 //! | `referrer already exists` | — | `admin::add_referrer` | 1 |
 //! | `referrer not found` | — | `admin::remove_referrer` | 1 |
 //! | `replacement reason too long` | — | `engagement::request_replacement` | 1 |
 //! | `ReplacementLimitReached` | — | `engagement::request_replacement` | 1 |
 //! | `ResponseHashTooLong` | — | `ratings::respond_to_rating` | 1 |
+//! | `ResponseWindowOpen` | — | `disputes::claim_default_judgment` | 1 |
 //! | `ResubmitTooSoon` | — | `milestones::submit_proof_internal` | 1 |
 //! | `retention window has not elapsed yet` | — | `milestones::unlock_milestone` | 1 |
 //! | `retention window has not elapsed — cannot confirm yet` | — | `milestones::accept_partial_confirmation`, `milestones::batch_confirm_milestones`, `milestones::confirm_milestone_internal` | 3 |
@@ -244,7 +247,7 @@
 //! | `TooManyTags` | — | `engagement::create_engagement_impl` | 1 |
 //! | `TooManyTreasuries` | — | `admin::set_fee_treasuries` | 1 |
 //! | `TreasuryWeightsMustSumTo10000` | — | `admin::set_fee_treasuries` | 1 |
-//! | `unauthorized` | `ERR_UNAUTHORIZED` | 47 functions in `admin`, `arbiter_pool`, `disputes`, `engagement`, `features`, `helpers`, `milestones`, `ratings`, `transfers` | 49 |
+//! | `unauthorized` | `ERR_UNAUTHORIZED` | 48 functions in `admin`, `arbiter_pool`, `disputes`, `engagement`, `features`, `helpers`, `milestones`, `ratings`, `transfers` | 50 |
 //! | `UnbondingNotElapsed` | — | `staking::withdraw_unbonded_stake` | 1 |
 //! | `unknown config change fn_id` | — | `features::apply_pending_config_change` | 1 |
 //! | `UnstakeBelowActiveCount` | — | `staking::unstake_recruiter` | 1 |
