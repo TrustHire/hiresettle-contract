@@ -202,6 +202,7 @@ fn default_config() -> EngagementConfig {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        department: None,
     }
 }
 
@@ -1434,6 +1435,7 @@ fn test_metadata_hash_present() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            department: None,
         },
     );
 
@@ -1504,6 +1506,7 @@ fn test_metadata_hash_empty_string_rejected() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            department: None,
         },
     );
 }
@@ -1543,6 +1546,7 @@ fn test_co_recruiter_60_40_split() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        department: None,
     };
 
     client.create_engagement(
@@ -1647,6 +1651,7 @@ fn test_split_bps_over_10000_rejected() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        department: None,
     };
 
     client.create_engagement(
@@ -1699,6 +1704,7 @@ fn test_co_recruiter_gets_remainder() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        department: None,
     };
 
     client.create_engagement(
@@ -1766,6 +1772,7 @@ fn test_co_recruiter_summary_fields() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        department: None,
     };
 
     client.create_engagement(
@@ -1822,6 +1829,7 @@ fn test_split_bps_10000_accepted() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        department: None,
     };
 
     client.create_engagement(
@@ -7794,6 +7802,7 @@ fn test_co_recruiter_split_with_platform_fee() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        department: None,
     };
 
     client.create_engagement(
@@ -8219,6 +8228,7 @@ fn test_co_recruiter_split_with_odd_percentage_remainder() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        department: None,
     };
 
     client.create_engagement(
@@ -9643,6 +9653,7 @@ fn test_split_amendment_applies_to_future_not_past() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            department: None,
         },
     );
 
@@ -9707,6 +9718,7 @@ fn test_split_amendment_proposer_cannot_accept() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            department: None,
         },
     );
     client.propose_split_amendment(&recruiter, &eng_id, &5_000);
@@ -9742,6 +9754,7 @@ fn test_split_amendment_expires() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            department: None,
         },
     );
     client.set_amendment_ttl(&company, &100);
@@ -15665,6 +15678,7 @@ fn test_fees_with_co_recruiter_split_distribution() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        department: None,
     };
 
     let eng_id = String::from_str(&env, "ENG-FEE-CO");
@@ -16206,6 +16220,138 @@ fn test_recruiter_specializations_limits_rejected() {
         client.get_recruiters_by_specialization(&eng, &false, &0, &10).len(),
         0
     );
+}
+
+// ============================================================
+// ISSUE #782 — COMPANY DEPARTMENT BUDGETS
+// ============================================================
+
+fn dept_config(env: &Env, department: Option<&str>) -> EngagementConfig {
+    let mut cfg = default_config();
+    cfg.department = department.map(|d| String::from_str(env, d));
+    cfg
+}
+
+#[test]
+fn test_department_budget_tracks_usage_and_caps_topups() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let dept = String::from_str(&env, "Engineering");
+    client.set_department_budget(&company, &dept, &token_id, &1_500_000_000);
+
+    let eng_id = create_standard_engagement_with_config(
+        &env,
+        &client,
+        &token_id,
+        &company,
+        &recruiter,
+        &arbiter,
+        "ENG-DEPT-1",
+        dept_config(&env, Some("Engineering")),
+    );
+    assert_eq!(client.get_engagement(&eng_id).department, Some(dept.clone()));
+    assert_eq!(client.get_department_usage(&company, &dept, &token_id), 1_000_000_000);
+
+    client.top_up_escrow(&company, &eng_id, &500_000_000);
+    assert_eq!(client.get_department_usage(&company, &dept, &token_id), 1_500_000_000);
+
+    // Anything beyond the cap is rejected and leaves usage untouched.
+    assert!(client.try_top_up_escrow(&company, &eng_id, &1).is_err());
+    assert_eq!(client.get_department_usage(&company, &dept, &token_id), 1_500_000_000);
+}
+
+#[test]
+#[should_panic(expected = "DepartmentBudgetExceeded")]
+fn test_department_budget_rejects_creation_over_cap() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_department_budget(
+        &company,
+        &String::from_str(&env, "Sales"),
+        &token_id,
+        &1_500_000_000,
+    );
+    create_standard_engagement_with_config(
+        &env,
+        &client,
+        &token_id,
+        &company,
+        &recruiter,
+        &arbiter,
+        "ENG-SALES-1",
+        dept_config(&env, Some("Sales")),
+    );
+    // A second 1_000_000_000 engagement would push the department to 2_000_000_000.
+    create_standard_engagement_with_config(
+        &env,
+        &client,
+        &token_id,
+        &company,
+        &recruiter,
+        &arbiter,
+        "ENG-SALES-2",
+        dept_config(&env, Some("Sales")),
+    );
+}
+
+#[test]
+fn test_department_budget_freed_by_release() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let dept = String::from_str(&env, "Ops");
+    client.set_department_budget(&company, &dept, &token_id, &1_000_000_000);
+
+    let eng_id = create_standard_engagement_with_config(
+        &env,
+        &client,
+        &token_id,
+        &company,
+        &recruiter,
+        &arbiter,
+        "ENG-OPS-1",
+        dept_config(&env, Some("Ops")),
+    );
+    assert_eq!(client.get_department_usage(&company, &dept, &token_id), 1_000_000_000);
+    // Cap is full, so further funding fails.
+    assert!(client.try_top_up_escrow(&company, &eng_id, &1).is_err());
+
+    // Releasing a milestone pays out escrow, which frees department budget.
+    client.submit_proof(
+        &recruiter,
+        &eng_id,
+        &0,
+        &String::from_str(&env, "ipfs://QmOfferLetter123"),
+    );
+    client.confirm_milestone(&company, &eng_id, &0);
+    let usage = client.get_department_usage(&company, &dept, &token_id);
+    assert!(usage < 1_000_000_000);
+    assert_eq!(usage, client.get_escrow_balance(&eng_id));
+
+    client.top_up_escrow(&company, &eng_id, &(1_000_000_000 - usage));
+    assert_eq!(client.get_department_usage(&company, &dept, &token_id), 1_000_000_000);
+}
+
+#[test]
+fn test_department_is_optional() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let dept = String::from_str(&env, "Finance");
+    // A zero cap blocks department-tagged funding, but untagged engagements ignore it.
+    client.set_department_budget(&company, &dept, &token_id, &0);
+
+    let eng_id = create_standard_engagement_with_config(
+        &env,
+        &client,
+        &token_id,
+        &company,
+        &recruiter,
+        &arbiter,
+        "ENG-NODEPT",
+        dept_config(&env, None),
+    );
+    assert_eq!(client.get_engagement(&eng_id).department, None);
+    assert_eq!(client.get_escrow_balance(&eng_id), 1_000_000_000);
+    assert_eq!(client.get_department_usage(&company, &dept, &token_id), 0);
 }
 
 // ============================================================

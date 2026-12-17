@@ -767,6 +767,15 @@ impl HireSettleContract {
             // Issue #690: outflows are bounded by the per-token circuit breaker.
             Self::enforce_outflow_limit(env, token, delta.abs());
         }
+        // Issue #782: keep the engagement's department usage in step with its
+        // escrow, enforcing the department budget on funding.
+        if let Some((company, department)) = env
+            .storage()
+            .persistent()
+            .get::<_, (Address, String)>(&DataKey4::EngagementDepartment(engagement_id.clone()))
+        {
+            Self::apply_department_usage(env, &company, &department, token, delta);
+        }
         let key = DataKey3::EscrowBalance(engagement_id.clone());
         let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
         env.storage()
@@ -776,6 +785,36 @@ impl HireSettleContract {
             .persistent()
             .extend_ttl(&key, 100_000, 6_300_000);
         Self::add_token_aggregate(env, DataKey3::TokenLocked(token.clone()), delta);
+    }
+
+    /// Issue #782: apply `delta` of escrow to a company department's live
+    /// usage for `token`. Funding that would take usage above the department's
+    /// budget cap panics. Usage is tracked even when no cap is set, so a cap
+    /// added later reflects the escrow already held.
+    pub(crate) fn apply_department_usage(
+        env: &Env,
+        company: &Address,
+        department: &String,
+        token: &Address,
+        delta: i128,
+    ) {
+        let usage_key =
+            DataKey4::DepartmentUsage(company.clone(), department.clone(), token.clone());
+        let usage: i128 = env.storage().persistent().get(&usage_key).unwrap_or(0);
+        let updated = usage.saturating_add(delta).max(0);
+        if delta > 0 {
+            let budget_key =
+                DataKey4::DepartmentBudget(company.clone(), department.clone(), token.clone());
+            if let Some(cap) = env.storage().persistent().get::<_, i128>(&budget_key) {
+                if updated > cap {
+                    panic!("{}", ERR_DEPARTMENT_BUDGET_EXCEEDED);
+                }
+            }
+        }
+        env.storage().persistent().set(&usage_key, &updated);
+        env.storage()
+            .persistent()
+            .extend_ttl(&usage_key, 100_000, 6_300_000);
     }
 
     /// Record `amount` of escrow refunded to the company without being added

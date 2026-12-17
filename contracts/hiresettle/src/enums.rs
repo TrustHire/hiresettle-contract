@@ -772,6 +772,15 @@ pub enum DataKey4 {
     /// Recruiters currently tagged with a specialization, in first-tagged
     /// order (issue #784).
     SpecializationIndex(Symbol),
+    /// Escrow cap for (company, department, token) set by
+    /// `set_department_budget` (issue #782). Absent ⇒ uncapped.
+    DepartmentBudget(Address, String, Address),
+    /// Live escrow currently held for (company, department, token) (issue #782),
+    /// maintained by `adjust_escrow` so releases and refunds free budget.
+    DepartmentUsage(Address, String, Address),
+    /// The (company, department) an engagement was charged against (issue #782).
+    /// Absent ⇒ the engagement has no department.
+    EngagementDepartment(String),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

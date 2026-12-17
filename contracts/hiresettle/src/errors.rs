@@ -290,3 +290,6 @@ pub(crate) const ERR_AMOUNT_ABOVE_MAXIMUM: &str = "AmountAboveMaximum";
 /// Raised when an operation targets a delisted (deprecated) token
 /// (issue #681).
 pub(crate) const ERR_TOKEN_DEPRECATED: &str = "TokenDeprecated";
+/// Raised when escrow funding would push a company department's live escrow
+/// above its budget cap for the token (issue #782).
+pub(crate) const ERR_DEPARTMENT_BUDGET_EXCEEDED: &str = "DepartmentBudgetExceeded";
