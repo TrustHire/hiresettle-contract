@@ -82,6 +82,112 @@ impl HireSettleContract {
             retention_days,
             config,
             false,
+            None,
+        )
+    }
+
+    /// Renew a `Completed` engagement as a new engagement with the same
+    /// recruiter, arbiters, milestone structure and config. Milestones restart
+    /// from their initial status, and each retention window keeps its original
+    /// length, restarting from now. Funds for `total_amount` are escrowed as in
+    /// `create_engagement`, and all creation-time validation applies.
+    ///
+    /// # Panics
+    /// - `"unauthorized"` — `company` is not the source engagement's company.
+    /// - `"engagement is not completed"` — the source is not `Completed`.
+    /// - Any panic that `create_engagement` can raise for the new engagement.
+    pub fn renew_engagement(
+        env: Env,
+        company: Address,
+        source_id: String,
+        new_id: String,
+        total_amount: i128,
+    ) -> String {
+        Self::assert_not_paused(&env);
+        company.require_auth();
+
+        let source = Self::get_engagement_internal(&env, &source_id);
+        if company != source.company {
+            panic!("{}", ERR_UNAUTHORIZED);
+        }
+        if source.status != EngagementStatus::Completed {
+            panic!("{}", ERR_ENGAGEMENT_NOT_COMPLETED);
+        }
+
+        // Retention windows are stored as days in `create_engagement`, so
+        // recover each one from the gap between its start and unlock ledgers.
+        let ledgers_per_day = Self::get_ledgers_per_day_internal(&env);
+        let mut retention_days: Vec<u32> = Vec::new(&env);
+        let mut milestones: Vec<Milestone> = Vec::new(&env);
+        for i in 0..source.milestones.len() {
+            let m = source.milestones.get(i).unwrap();
+            if matches!(m.kind, MilestoneKind::Retention) {
+                let started_at: u32 = env
+                    .storage()
+                    .persistent()
+                    .get(&DataKey3::RetentionStartedAt(source_id.clone(), i))
+                    .unwrap_or(source.created_at_ledger);
+                let window = m.valid_after_ledger.saturating_sub(started_at);
+                retention_days.push_back(window / ledgers_per_day);
+            }
+            milestones.push_back(Milestone {
+                name: m.name,
+                payment_percent: m.payment_percent,
+                kind: m.kind,
+                valid_after_ledger: 0,
+                proof_hash: String::from_str(&env, ""),
+                status: MilestoneStatus::Pending,
+                proof_submitted_at: 0,
+                replacement_paid_out: 0,
+                prerequisites: m.prerequisites,
+            });
+        }
+
+        let config = EngagementConfig {
+            metadata_hash: source.metadata_hash,
+            co_recruiter: source.co_recruiter,
+            recruiter_splits: source.recruiter_splits,
+            recruiter_split_bps: source.recruiter_split_bps,
+            contract_pdf_hash: source.contract_pdf_hash,
+            referrer: source.referrer,
+            tags: source.tags,
+            is_public: source.is_public,
+            stream_duration_ledgers: source.stream_duration_ledgers,
+            recruiter_bond_amount: None,
+            bundle_id: None,
+            fund_from_pool: false,
+            insured: false,
+            snapshot_fee_tier: false,
+            co_recruiter_bond_amount: None,
+            pull_payouts: false,
+            require_recruiter_acceptance: false,
+            end_ledger: None,
+            placement_oracle: None,
+            external_ref: None,
+            candidate: source.candidate,
+            withholding_address: source.withholding_address,
+            withholding_bps: source.withholding_bps,
+            exclusive_until_ledger: None,
+        };
+
+        Self::create_engagement_impl(
+            env,
+            new_id,
+            company,
+            source.recruiter,
+            ArbiterSetup {
+                arbiters: source.arbiters,
+                quorum: source.quorum,
+                weights: source.arbiter_weights,
+            },
+            source.token,
+            total_amount,
+            source.job_title,
+            milestones,
+            retention_days,
+            config,
+            false,
+            Some(source_id),
         )
     }
 
@@ -176,6 +282,7 @@ impl HireSettleContract {
             retention_days,
             config,
             false,
+            None,
         );
         let key = DataKey3::AbsoluteMilestoneAmounts(engagement_id);
         env.storage().persistent().set(&key, &amounts);
@@ -320,6 +427,7 @@ impl HireSettleContract {
         retention_days: Vec<u32>,
         config: EngagementConfig,
         open_offer: bool,
+        renewed_from: Option<String>,
     ) -> String {
         Self::assert_function_not_paused(&env, FN_CREATE_ENGAGEMENT);
         // Validate engagement_id format: non-empty, ≤ 64 chars, [A-Za-z0-9-] only.
@@ -775,6 +883,7 @@ impl HireSettleContract {
             candidate: config.candidate,
             withholding_address: config.withholding_address.clone(),
             withholding_bps: config.withholding_bps,
+            renewed_from,
         };
 
         env.storage()

@@ -716,6 +716,7 @@ impl HireSettleContract {
             retention_days,
             config,
             false,
+            None,
         )
     }
 }

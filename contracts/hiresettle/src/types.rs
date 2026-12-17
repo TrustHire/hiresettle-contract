@@ -149,6 +149,9 @@ pub struct Engagement {
     pub withholding_address: Option<Address>,
     /// Withholding rate in basis points (issue #670).
     pub withholding_bps: u32,
+    /// ID of the `Completed` engagement this one was renewed from via
+    /// `renew_engagement`. `None` for engagements created from scratch.
+    pub renewed_from: Option<String>,
 }
 /// A lightweight read-only view of an engagement, suitable for list/dashboard APIs.
 ///
