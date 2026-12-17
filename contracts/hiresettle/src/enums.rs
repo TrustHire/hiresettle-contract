@@ -783,6 +783,8 @@ pub enum DataKey4 {
     /// Issue #761: total outstanding underwriter shares per token, including
     /// shares that are unbonding.
     UnderwriterTotalShares(Address),
+    /// Issue #760: the insurance claim filed against an engagement, if any.
+    EngagementInsuranceClaim(String),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

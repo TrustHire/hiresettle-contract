@@ -4,8 +4,10 @@
 //! of the platform-fee base and are credited to a per-token pool held by the
 //! contract. Claims are admin-controlled and capped by the premiums an
 //! engagement has actually paid, multiplied by the configured multiplier.
+//! Companies may also file a claim (issue #760) that the engagement's arbiter
+//! panel approves by quorum; admin `pay_insurance_claim` remains as an override.
 
-use soroban_sdk::{contractimpl, token, Address, Env, String, Symbol};
+use soroban_sdk::{contractimpl, token, Address, BytesN, Env, String, Symbol, Vec};
 use crate::*;
 
 #[contractimpl]
@@ -124,7 +126,8 @@ impl HireSettleContract {
     }
 
     /// Pay a claim from a token's insurance pool. Capped by the premiums paid
-    /// on that engagement times the configured multiplier; admin-only.
+    /// on that engagement times the configured multiplier; admin-only. This is
+    /// the override path: it does not require a filed claim or an arbiter vote.
     pub fn pay_insurance_claim(
         env: Env,
         admin: Address,
@@ -133,26 +136,227 @@ impl HireSettleContract {
         recipient: Address,
     ) {
         Self::assert_admin(&env, &admin);
-        if amount <= 0 {
-            panic!("InvalidAmount");
-        }
         let engagement = Self::get_engagement_internal(&env, &engagement_id);
-        let pool_key = DataKey4::InsurancePool(engagement.token.clone());
-        let balance: i128 = env.storage().persistent().get(&pool_key).unwrap_or(0);
-        if amount > balance {
-            panic!("InsurancePoolInsufficient");
+        Self::settle_insurance_payout(&env, &engagement, &engagement_id, amount, &recipient, &admin);
+    }
+
+    /// Issue #760: company opens an insurance claim on an insured engagement,
+    /// backed by `evidence_hash`. The engagement's arbiter panel then votes via
+    /// [`Self::vote_insurance_claim`]; the claim lapses if quorum is not reached
+    /// within `INSURANCE_CLAIM_VOTING_LEDGERS`. A new claim may be filed only
+    /// after the previous one has lapsed, and never after one has been paid.
+    ///
+    /// # Panics
+    /// - `"unauthorized"` — the caller is not the engagement's company.
+    /// - `"NoInsuranceCoverage"` — the engagement has no premiums to claim against.
+    /// - `"ClaimAlreadyOpen"` — an unlapsed claim is already filed.
+    /// - `"ClaimAlreadyPaid"` — a claim on this engagement has already been paid.
+    ///
+    /// # Events
+    /// Emits `("insurance_claim_filed", engagement_id)` with `(company, evidence_hash)`.
+    pub fn file_insurance_claim(
+        env: Env,
+        company: Address,
+        engagement_id: String,
+        evidence_hash: BytesN<32>,
+    ) {
+        company.require_auth();
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        if engagement.company != company {
+            panic!("{}", ERR_UNAUTHORIZED);
         }
-        let premiums_key = DataKey4::EngagementInsurancePremiums(
-            engagement_id.clone(),
-            engagement.token.clone(),
+        if Self::insurance_claim_cap(&env, &engagement, &engagement_id) <= 0 {
+            panic!("NoInsuranceCoverage");
+        }
+        let key = DataKey4::EngagementInsuranceClaim(engagement_id.clone());
+        let now = env.ledger().sequence();
+        if let Some(existing) = env.storage().persistent().get::<_, InsuranceClaim>(&key) {
+            if existing.paid {
+                panic!("ClaimAlreadyPaid");
+            }
+            if now <= existing.voting_deadline_ledger {
+                panic!("ClaimAlreadyOpen");
+            }
+        }
+        let claim = InsuranceClaim {
+            evidence_hash: evidence_hash.clone(),
+            filed_at_ledger: now,
+            voting_deadline_ledger: now.saturating_add(INSURANCE_CLAIM_VOTING_LEDGERS),
+            approvals: Vec::new(&env),
+            paid: false,
+        };
+        env.storage().persistent().set(&key, &claim);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+        env.events().publish(
+            (Symbol::new(&env, "insurance_claim_filed"), engagement_id),
+            (company, evidence_hash),
         );
-        let premiums: i128 = env.storage().persistent().get(&premiums_key).unwrap_or(0);
+    }
+
+    /// Issue #760: an arbiter on the engagement's panel approves the open
+    /// insurance claim. Approvals are weighted like dispute votes. Once the
+    /// approving weight reaches the engagement's quorum, the claim is paid out
+    /// to the company for the amount [`Self::insurance_claim_payout`] allows,
+    /// through the same checks as `pay_insurance_claim`. If the pool or the
+    /// company's coverage cap has nothing to pay, the approval is recorded and
+    /// the claim stays open.
+    ///
+    /// # Panics
+    /// - `"unauthorized"` — the caller is not on the engagement's arbiter panel.
+    /// - `"NoInsuranceClaim"` — no claim has been filed for the engagement.
+    /// - `"ClaimAlreadyPaid"` — the claim has already been paid.
+    /// - `"ClaimLapsed"` — the voting deadline has passed.
+    /// - `"AlreadyVoted"` — this arbiter has already approved the claim.
+    ///
+    /// # Events
+    /// Emits `("insurance_claim_voted", engagement_id)` with `(arbiter, approved_weight)`
+    /// when quorum is not yet reached. Quorum emits `insurance_claim_paid` instead.
+    pub fn vote_insurance_claim(env: Env, arbiter: Address, engagement_id: String) {
+        arbiter.require_auth();
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        if !engagement.arbiters.contains(&arbiter) {
+            panic!("{}", ERR_UNAUTHORIZED);
+        }
+        let key = DataKey4::EngagementInsuranceClaim(engagement_id.clone());
+        let mut claim: InsuranceClaim = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| panic!("NoInsuranceClaim"));
+        if claim.paid {
+            panic!("ClaimAlreadyPaid");
+        }
+        if env.ledger().sequence() > claim.voting_deadline_ledger {
+            panic!("ClaimLapsed");
+        }
+        if claim.approvals.contains(&arbiter) {
+            panic!("AlreadyVoted");
+        }
+        claim.approvals.push_back(arbiter.clone());
+
+        let mut approved_weight: u32 = 0;
+        for (slot, member) in engagement.arbiters.iter().enumerate() {
+            if claim.approvals.contains(&member) {
+                approved_weight += Self::arbiter_weight(&engagement, slot as u32);
+            }
+        }
+
+        if approved_weight < engagement.quorum {
+            env.storage().persistent().set(&key, &claim);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
+            env.events().publish(
+                (Symbol::new(&env, "insurance_claim_voted"), engagement_id),
+                (arbiter, approved_weight),
+            );
+            return;
+        }
+
+        let amount = Self::insurance_claim_payout(&env, &engagement, &engagement_id);
+        if amount <= 0 {
+            env.storage().persistent().set(&key, &claim);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
+            return;
+        }
+        claim.paid = true;
+        env.storage().persistent().set(&key, &claim);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+        let recipient = engagement.company.clone();
+        Self::settle_insurance_payout(&env, &engagement, &engagement_id, amount, &recipient, &arbiter);
+    }
+
+    /// Issue #760: the insurance claim filed on an engagement, if any. A claim
+    /// is lapsed when it is unpaid and `env.ledger().sequence()` is past its
+    /// `voting_deadline_ledger`.
+    pub fn get_insurance_claim(env: Env, engagement_id: String) -> Option<InsuranceClaim> {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::EngagementInsuranceClaim(engagement_id))
+    }
+
+    /// Maximum amount an engagement's premiums allow in claims: premiums paid
+    /// times the claim multiplier. Shared by both payout paths.
+    pub(crate) fn insurance_claim_cap(
+        env: &Env,
+        engagement: &Engagement,
+        engagement_id: &String,
+    ) -> i128 {
+        let premiums: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::EngagementInsurancePremiums(
+                engagement_id.clone(),
+                engagement.token.clone(),
+            ))
+            .unwrap_or(0);
         let multiplier: u32 = env
             .storage()
             .instance()
             .get(&DataKey4::InsuranceClaimMultiplierBps)
             .unwrap_or(10_000);
-        let cap = (premiums * multiplier as i128) / 10_000;
+        (premiums * multiplier as i128) / 10_000
+    }
+
+    /// Issue #760: the largest payout a quorum-approved claim can take now:
+    /// the claim cap, the pool balance, and the company's remaining per-token
+    /// coverage (issue #762) when that cap is set.
+    pub(crate) fn insurance_claim_payout(
+        env: &Env,
+        engagement: &Engagement,
+        engagement_id: &String,
+    ) -> i128 {
+        let balance: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::InsurancePool(engagement.token.clone()))
+            .unwrap_or(0);
+        let mut amount = Self::insurance_claim_cap(env, engagement, engagement_id).min(balance);
+        let max_coverage: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::MaxCoveragePerCompany(engagement.token.clone()))
+            .unwrap_or(0);
+        if max_coverage > 0 {
+            let used: i128 = env
+                .storage()
+                .persistent()
+                .get(&DataKey4::CompanyInsuranceUsage(
+                    engagement.company.clone(),
+                    engagement.token.clone(),
+                ))
+                .unwrap_or(0);
+            amount = amount.min((max_coverage - used).max(0));
+        }
+        amount.max(0)
+    }
+
+    /// Shared payout path for `pay_insurance_claim` and quorum-approved claims.
+    /// Enforces the pool balance, the claim multiplier cap, and the per-company
+    /// coverage cap (issue #762) before transferring `amount` to `recipient`.
+    pub(crate) fn settle_insurance_payout(
+        env: &Env,
+        engagement: &Engagement,
+        engagement_id: &String,
+        amount: i128,
+        recipient: &Address,
+        actor: &Address,
+    ) {
+        if amount <= 0 {
+            panic!("InvalidAmount");
+        }
+        let pool_key = DataKey4::InsurancePool(engagement.token.clone());
+        let balance: i128 = env.storage().persistent().get(&pool_key).unwrap_or(0);
+        if amount > balance {
+            panic!("InsurancePoolInsufficient");
+        }
+        let cap = Self::insurance_claim_cap(env, engagement, engagement_id);
         if amount > cap {
             panic!("InsuranceClaimCapExceeded");
         }
@@ -176,14 +380,17 @@ impl HireSettleContract {
             .persistent()
             .extend_ttl(&usage_key, 100_000, 6_300_000);
         env.storage().persistent().set(&pool_key, &(balance - amount));
-        token::Client::new(&env, &engagement.token).transfer(
+        token::Client::new(env, &engagement.token).transfer(
             &env.current_contract_address(),
-            &recipient,
+            recipient,
             &amount,
         );
         env.events().publish(
-            (Symbol::new(&env, "insurance_claim_paid"), engagement_id),
-            (admin, amount, recipient),
+            (
+                Symbol::new(env, "insurance_claim_paid"),
+                engagement_id.clone(),
+            ),
+            (actor.clone(), amount, recipient.clone()),
         );
     }
 

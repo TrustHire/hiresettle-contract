@@ -16191,3 +16191,189 @@ fn test_claim_without_queued_underwriting_panics() {
         .try_claim_underwriting_withdrawal(&provider, &token_id)
         .is_err());
 }
+
+// ============================================================
+// ISSUE #760 — INSURANCE CLAIM ADJUDICATION BY ARBITER PANEL
+// ============================================================
+
+/// Records premiums paid by one engagement, as `collect_insurance_premium` does.
+fn credit_engagement_premium(
+    env: &Env,
+    contract_id: &Address,
+    engagement_id: &str,
+    token_id: &Address,
+    amount: i128,
+) {
+    env.as_contract(contract_id, || {
+        let key = DataKey4::EngagementInsurancePremiums(
+            String::from_str(env, engagement_id),
+            token_id.clone(),
+        );
+        env.storage().persistent().set(&key, &amount);
+    });
+}
+
+fn claim_evidence(env: &Env) -> soroban_sdk::BytesN<32> {
+    soroban_sdk::BytesN::from_array(env, &[7u8; 32])
+}
+
+#[test]
+fn test_insurance_claim_pays_company_once_arbiter_quorum_approves() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    client.set_insurance_config(&company, &1_000, &10_000);
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "INS-760-A");
+    credit_insurance_premium(&env, &contract_id, &token_id, 1_000);
+    credit_engagement_premium(&env, &contract_id, "INS-760-A", &token_id, 500);
+    let eid = String::from_str(&env, "INS-760-A");
+    let before = token_client.balance(&company);
+
+    client.file_insurance_claim(&company, &eid, &claim_evidence(&env));
+    client.vote_insurance_claim(&arbiter, &eid);
+
+    assert_eq!(token_client.balance(&company), before + 500);
+    assert_eq!(client.get_insurance_pool_balance(&token_id), 500);
+    assert!(client.get_insurance_claim(&eid).unwrap().paid);
+}
+
+#[test]
+fn test_insurance_claim_payout_never_exceeds_multiplier_cap() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    // 0.5x multiplier: 500 of premiums caps the claim at 250.
+    client.set_insurance_config(&company, &1_000, &5_000);
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "INS-760-B");
+    credit_insurance_premium(&env, &contract_id, &token_id, 1_000);
+    credit_engagement_premium(&env, &contract_id, "INS-760-B", &token_id, 500);
+    let eid = String::from_str(&env, "INS-760-B");
+    let before = token_client.balance(&company);
+
+    client.file_insurance_claim(&company, &eid, &claim_evidence(&env));
+    client.vote_insurance_claim(&arbiter, &eid);
+    assert_eq!(token_client.balance(&company), before + 250);
+    assert_eq!(client.get_insurance_pool_balance(&token_id), 750);
+
+    // The admin override enforces the same cap.
+    assert!(client
+        .try_pay_insurance_claim(&company, &eid, &251, &company)
+        .is_err());
+}
+
+#[test]
+fn test_insurance_claim_payout_respects_company_coverage_cap() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    client.set_insurance_config(&company, &1_000, &10_000);
+    client.set_max_coverage_per_company(&company, &token_id, &100);
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "INS-760-C");
+    credit_insurance_premium(&env, &contract_id, &token_id, 1_000);
+    credit_engagement_premium(&env, &contract_id, "INS-760-C", &token_id, 500);
+    let eid = String::from_str(&env, "INS-760-C");
+    let before = token_client.balance(&company);
+
+    client.file_insurance_claim(&company, &eid, &claim_evidence(&env));
+    client.vote_insurance_claim(&arbiter, &eid);
+
+    assert_eq!(token_client.balance(&company), before + 100);
+    assert_eq!(client.get_company_insurance_usage(&company, &token_id), 100);
+}
+
+#[test]
+fn test_insurance_claim_waits_for_full_quorum_and_rejects_double_votes() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    let arbiter_two = Address::generate(&env);
+    client.set_insurance_config(&company, &1_000, &10_000);
+    let eid = String::from_str(&env, "INS-760-D");
+    client.create_engagement(
+        &eid,
+        &company,
+        &recruiter,
+        &ArbiterSetup {
+            arbiters: vec![&env, arbiter.clone(), arbiter_two.clone()],
+            quorum: 2,
+            weights: None,
+        },
+        &token_id,
+        &1_000_000_000,
+        &String::from_str(&env, "Senior Engineer"),
+        &build_milestones(&env),
+        &vec![&env, 30u32, 90u32],
+        &default_config(),
+    );
+    credit_insurance_premium(&env, &contract_id, &token_id, 1_000);
+    credit_engagement_premium(&env, &contract_id, "INS-760-D", &token_id, 500);
+    let before = token_client.balance(&company);
+
+    client.file_insurance_claim(&company, &eid, &claim_evidence(&env));
+    client.vote_insurance_claim(&arbiter, &eid);
+    assert!(!client.get_insurance_claim(&eid).unwrap().paid);
+    assert_eq!(token_client.balance(&company), before);
+    assert!(client.try_vote_insurance_claim(&arbiter, &eid).is_err());
+
+    client.vote_insurance_claim(&arbiter_two, &eid);
+    assert_eq!(token_client.balance(&company), before + 500);
+}
+
+#[test]
+fn test_insurance_claim_lapses_after_voting_deadline_and_can_be_refiled() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_insurance_config(&company, &1_000, &10_000);
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "INS-760-E");
+    credit_insurance_premium(&env, &contract_id, &token_id, 1_000);
+    credit_engagement_premium(&env, &contract_id, "INS-760-E", &token_id, 500);
+    let eid = String::from_str(&env, "INS-760-E");
+
+    client.file_insurance_claim(&company, &eid, &claim_evidence(&env));
+    advance_ledger(&env, INSURANCE_CLAIM_VOTING_LEDGERS + 1);
+
+    assert!(client.try_vote_insurance_claim(&arbiter, &eid).is_err());
+    assert!(!client.get_insurance_claim(&eid).unwrap().paid);
+    assert_eq!(client.get_insurance_pool_balance(&token_id), 1_000);
+    // A lapsed claim no longer blocks a fresh filing.
+    assert!(client
+        .try_file_insurance_claim(&company, &eid, &claim_evidence(&env))
+        .is_ok());
+}
+
+#[test]
+fn test_insurance_claim_requires_company_to_file_and_panel_to_vote() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_insurance_config(&company, &1_000, &10_000);
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "INS-760-F");
+    credit_insurance_premium(&env, &contract_id, &token_id, 1_000);
+    credit_engagement_premium(&env, &contract_id, "INS-760-F", &token_id, 500);
+    let eid = String::from_str(&env, "INS-760-F");
+    let outsider = Address::generate(&env);
+
+    assert!(client
+        .try_file_insurance_claim(&recruiter, &eid, &claim_evidence(&env))
+        .is_err());
+    client.file_insurance_claim(&company, &eid, &claim_evidence(&env));
+    assert!(client.try_vote_insurance_claim(&outsider, &eid).is_err());
+    assert!(client.try_vote_insurance_claim(&company, &eid).is_err());
+    assert_eq!(client.get_insurance_pool_balance(&token_id), 1_000);
+}
+
+#[test]
+fn test_insurance_claim_cannot_be_refiled_after_payment() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_insurance_config(&company, &1_000, &10_000);
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "INS-760-G");
+    credit_insurance_premium(&env, &contract_id, &token_id, 1_000);
+    credit_engagement_premium(&env, &contract_id, "INS-760-G", &token_id, 500);
+    let eid = String::from_str(&env, "INS-760-G");
+
+    client.file_insurance_claim(&company, &eid, &claim_evidence(&env));
+    client.vote_insurance_claim(&arbiter, &eid);
+    assert!(client
+        .try_file_insurance_claim(&company, &eid, &claim_evidence(&env))
+        .is_err());
+}
