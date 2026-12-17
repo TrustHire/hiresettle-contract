@@ -956,6 +956,8 @@ impl HireSettleContract {
     /// - `"ContractPaused"` / `"EngagementPaused"`
     /// - `"EngagementNotOffered"` — the engagement is not in `Offered` status.
     /// - `"unauthorized"` — caller is not the recruiter or their co-signer.
+    /// - `"OpenOfferApplicationModeEnabled"` — open offer while application
+    ///   mode is on (issue #757); the company claims it with `select_applicant`.
     /// - `"RecruiterNotEligible"` — open offer, and the caller is not an
     ///   eligible recruiter or the co-signer of one.
     /// - `"RecruiterActiveLimitReached"` — open offer, and the recruiter is at
@@ -977,6 +979,10 @@ impl HireSettleContract {
         let open_offer = Self::eligible_recruiters_internal(&env, &engagement_id);
         match &open_offer {
             Some(eligible) => {
+                // Issue #757: in application mode the company picks the claimant.
+                if Self::is_open_offer_application_mode(&env) {
+                    panic!("OpenOfferApplicationModeEnabled");
+                }
                 let bound = Self::resolve_eligible_recruiter(&env, eligible, &recruiter);
                 Self::bind_open_offer_recruiter(&env, &mut engagement, &engagement_id, &bound);
             }

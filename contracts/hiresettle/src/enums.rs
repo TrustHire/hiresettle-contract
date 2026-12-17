@@ -767,6 +767,13 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
+    /// Admin flag (instance storage): when `true`, open offers are claimed by
+    /// `select_applicant` from recruiters' applications instead of the
+    /// first-come `accept_engagement` (issue #757). Absent means first-come.
+    OpenOfferApplicationMode,
+    /// Applications an open offer has received, in arrival order, bounded by
+    /// `MAX_OPEN_OFFER_APPLICATIONS` (issue #757).
+    OpenOfferApplications(String),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

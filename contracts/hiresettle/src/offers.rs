@@ -210,8 +210,9 @@ impl HireSettleContract {
         );
     }
 
-    /// Remove the pending counter-offer and the open-offer allowlist, if
-    /// any. Called whenever an engagement leaves `Offered`.
+    /// Remove the pending counter-offer, the open-offer allowlist and any
+    /// open-offer applications, if any. Called whenever an engagement leaves
+    /// `Offered`.
     pub(crate) fn clear_offer_state(env: &Env, engagement_id: &String) {
         env.storage()
             .persistent()
@@ -219,6 +220,195 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .remove(&DataKey4::EligibleRecruiters(engagement_id.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey4::OpenOfferApplications(engagement_id.clone()));
+    }
+
+    // ----------------------------------------------------------
+    // ISSUE #757 — OPEN OFFER APPLICATIONS
+    // ----------------------------------------------------------
+
+    /// Admin: choose how open offers are claimed. `false` (the default) keeps
+    /// first-come `accept_engagement`; `true` switches to application mode,
+    /// where eligible recruiters call `apply_to_open_offer` and the company
+    /// picks one with `select_applicant`. Admin only.
+    pub fn set_open_offer_application_mode(env: Env, admin: Address, enabled: bool) {
+        Self::assert_admin(&env, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey4::OpenOfferApplicationMode, &enabled);
+        env.events().publish(
+            (Symbol::new(&env, "open_offer_application_mode_set"),),
+            enabled,
+        );
+    }
+
+    /// Whether open offers are claimed by application (issue #757).
+    pub fn get_open_offer_application_mode(env: Env) -> bool {
+        Self::is_open_offer_application_mode(&env)
+    }
+
+    pub(crate) fn is_open_offer_application_mode(env: &Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey4::OpenOfferApplicationMode)
+            .unwrap_or(false)
+    }
+
+    /// Apply to an open offer as an eligible recruiter (or the co-signer of
+    /// one). Only available in application mode, and only while the
+    /// engagement is `Offered` and still open. Recording an application does
+    /// not bind the recruiter; the company does that with `select_applicant`.
+    ///
+    /// # Panics
+    /// - `"ContractPaused"` / `"EngagementPaused"`
+    /// - `"OpenOfferApplicationModeDisabled"` — application mode is off.
+    /// - `"EngagementNotOffered"` — the engagement is not in `Offered` status.
+    /// - `"NotOpenOffer"` — the engagement is not an open offer.
+    /// - `"RecruiterNotEligible"` — caller is not on the allowlist (nor the
+    ///   co-signer of one who is).
+    /// - `"InvalidPitchHash"` / `"PitchHashTooLong"`
+    /// - `"AlreadyApplied"` — this recruiter has already applied.
+    /// - `"TooManyApplications"` — the application list is full.
+    ///
+    /// # Events
+    /// `("open_offer_applied", engagement_id)` with `(recruiter, pitch_hash)`.
+    pub fn apply_to_open_offer(
+        env: Env,
+        recruiter: Address,
+        engagement_id: String,
+        pitch_hash: String,
+    ) {
+        Self::assert_not_paused(&env);
+        Self::assert_engagement_not_paused(&env, &engagement_id);
+        recruiter.require_auth();
+
+        if !Self::is_open_offer_application_mode(&env) {
+            panic!("OpenOfferApplicationModeDisabled");
+        }
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        if engagement.status != EngagementStatus::Offered {
+            panic!("EngagementNotOffered");
+        }
+        let eligible = Self::eligible_recruiters_internal(&env, &engagement_id)
+            .unwrap_or_else(|| panic!("NotOpenOffer"));
+        let applicant = Self::resolve_eligible_recruiter(&env, &eligible, &recruiter);
+
+        if pitch_hash.is_empty() {
+            panic!("InvalidPitchHash");
+        }
+        if pitch_hash.len() > Self::get_max_proof_hash_length_internal(&env) {
+            panic!("PitchHashTooLong");
+        }
+
+        let key = DataKey4::OpenOfferApplications(engagement_id.clone());
+        let mut applications: Vec<OpenOfferApplication> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        for i in 0..applications.len() {
+            if applications.get(i).unwrap().applicant == applicant {
+                panic!("AlreadyApplied");
+            }
+        }
+        if applications.len() >= MAX_OPEN_OFFER_APPLICATIONS {
+            panic!("TooManyApplications");
+        }
+
+        applications.push_back(OpenOfferApplication {
+            applicant: applicant.clone(),
+            pitch_hash: pitch_hash.clone(),
+            applied_at_ledger: env.ledger().sequence(),
+        });
+        env.storage().persistent().set(&key, &applications);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+
+        env.events().publish(
+            (Symbol::new(&env, "open_offer_applied"), engagement_id),
+            (applicant, pitch_hash),
+        );
+    }
+
+    /// Company (or its co-signer) picks the applicant that claims an open
+    /// offer in application mode. The chosen recruiter is bound and the
+    /// engagement becomes `Active`, as `accept_engagement` does today; the
+    /// other applications and the allowlist are discarded.
+    ///
+    /// # Panics
+    /// - `"ContractPaused"` / `"EngagementPaused"`
+    /// - `"OpenOfferApplicationModeDisabled"` — application mode is off.
+    /// - `"EngagementNotOffered"` — the engagement is not in `Offered` status.
+    /// - `"NotOpenOffer"` — the engagement is not an open offer.
+    /// - `"unauthorized"` — caller is not the company or its co-signer.
+    /// - `"NoApplication"` — `recruiter` has not applied.
+    /// - `"RecruiterActiveLimitReached"` and the collision panics, as for
+    ///   `accept_engagement`.
+    ///
+    /// # Events
+    /// `("open_offer_claimed", engagement_id)` with the bound recruiter, then
+    /// `("engagement_accepted", engagement_id)` with the recruiter, plus the
+    /// `Offered → Active` status-change event.
+    pub fn select_applicant(env: Env, company: Address, engagement_id: String, recruiter: Address) {
+        Self::assert_not_paused(&env);
+        Self::assert_engagement_not_paused(&env, &engagement_id);
+        company.require_auth();
+
+        if !Self::is_open_offer_application_mode(&env) {
+            panic!("OpenOfferApplicationModeDisabled");
+        }
+        let mut engagement = Self::get_engagement_internal(&env, &engagement_id);
+        if engagement.status != EngagementStatus::Offered {
+            panic!("EngagementNotOffered");
+        }
+        if !Self::is_authorized_company(&env, &company, &engagement.company) {
+            panic!("{}", ERR_UNAUTHORIZED);
+        }
+        if Self::eligible_recruiters_internal(&env, &engagement_id).is_none() {
+            panic!("NotOpenOffer");
+        }
+        let applications = Self::get_open_offer_applications(env.clone(), engagement_id.clone());
+        let mut applied = false;
+        for i in 0..applications.len() {
+            if applications.get(i).unwrap().applicant == recruiter {
+                applied = true;
+                break;
+            }
+        }
+        if !applied {
+            panic!("NoApplication");
+        }
+
+        Self::bind_open_offer_recruiter(&env, &mut engagement, &engagement_id, &recruiter);
+        Self::activate_offered_engagement(&env, &mut engagement, &engagement_id, &company);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "open_offer_claimed"),
+                engagement_id.clone(),
+            ),
+            recruiter.clone(),
+        );
+        env.events().publish(
+            (Symbol::new(&env, "engagement_accepted"), engagement_id),
+            recruiter,
+        );
+    }
+
+    /// The applications an open offer has received, in arrival order. Empty
+    /// for an ordinary engagement, or once the offer has been claimed,
+    /// withdrawn or expired.
+    pub fn get_open_offer_applications(
+        env: Env,
+        engagement_id: String,
+    ) -> Vec<OpenOfferApplication> {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::OpenOfferApplications(engagement_id))
+            .unwrap_or_else(|| Vec::new(&env))
     }
 
     // ----------------------------------------------------------

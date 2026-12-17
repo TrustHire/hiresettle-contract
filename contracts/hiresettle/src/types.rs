@@ -1022,6 +1022,20 @@ pub struct CounterOffer {
     pub proposed_at_ledger: u32,
 }
 
+/// A recruiter's application to an open offer (issue #757), returned by
+/// `get_open_offer_applications`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenOfferApplication {
+    /// Eligible recruiter the application is for (the co-signer's recruiter
+    /// when the co-signer applied).
+    pub applicant: Address,
+    /// Hash of the recruiter's pitch, stored off-chain.
+    pub pitch_hash: String,
+    /// Ledger at which the application was made.
+    pub applied_at_ledger: u32,
+}
+
 /// Pending mutual settlement of a disputed milestone (issue #564), stored
 /// under `DataKey2::DisputeSettlementProposal`.
 #[contracttype]

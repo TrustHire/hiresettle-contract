@@ -16066,3 +16066,159 @@ fn test_self_referencing_milestone_rejected() {
 // ============================================================
 // ADDITIONAL COMPREHENSIVE TESTS (Second Set)
 // ============================================================
+
+// ============================================================
+// ISSUE #757 — OPEN OFFER APPLICATIONS
+// ============================================================
+
+fn create_open_offer(
+    env: &Env,
+    client: &HireSettleContractClient,
+    token_id: &Address,
+    company: &Address,
+    eligible: &Vec<Address>,
+    arbiter: &Address,
+    id: &str,
+) {
+    client.create_open_engagement(
+        &String::from_str(env, id),
+        company,
+        eligible,
+        &ArbiterSetup {
+            arbiters: vec![env, arbiter.clone()],
+            quorum: 1,
+            weights: None,
+        },
+        token_id,
+        &1_000_000_000,
+        &String::from_str(env, "Senior Engineer"),
+        &build_milestones(env),
+        &vec![env, 30u32, 90u32],
+        &default_config(),
+    );
+}
+
+#[test]
+fn test_open_offer_first_come_default_unchanged() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let other = Address::generate(&env);
+    let eligible = vec![&env, recruiter.clone(), other];
+    let id = String::from_str(&env, "OPEN-FCFS");
+
+    assert!(!client.get_open_offer_application_mode());
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-FCFS");
+    client.accept_engagement(&recruiter, &id);
+
+    let eng = client.get_engagement(&id);
+    assert_eq!(eng.status, EngagementStatus::Active);
+    assert_eq!(eng.recruiter, recruiter);
+}
+
+#[test]
+fn test_open_offer_application_mode_select_applicant_binds_choice() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let other = Address::generate(&env);
+    let eligible = vec![&env, recruiter.clone(), other.clone()];
+    let id = String::from_str(&env, "OPEN-APPLY");
+
+    client.set_open_offer_application_mode(&company, &true);
+    assert!(client.get_open_offer_application_mode());
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-APPLY");
+
+    client.apply_to_open_offer(&recruiter, &id, &String::from_str(&env, "pitch-1"));
+    client.apply_to_open_offer(&other, &id, &String::from_str(&env, "pitch-2"));
+    let applications = client.get_open_offer_applications(&id);
+    assert_eq!(applications.len(), 2);
+    assert_eq!(applications.get(0).unwrap().applicant, recruiter);
+
+    client.select_applicant(&company, &id, &other);
+
+    let eng = client.get_engagement(&id);
+    assert_eq!(eng.status, EngagementStatus::Active);
+    assert_eq!(eng.recruiter, other);
+    assert!(!client.is_open_offer(&id));
+    assert_eq!(client.get_open_offer_applications(&id).len(), 0);
+}
+
+#[test]
+#[should_panic(expected = "OpenOfferApplicationModeEnabled")]
+fn test_open_offer_accept_engagement_blocked_in_application_mode() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eligible = vec![&env, recruiter.clone()];
+    let id = String::from_str(&env, "OPEN-BLOCK");
+
+    client.set_open_offer_application_mode(&company, &true);
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-BLOCK");
+    client.accept_engagement(&recruiter, &id);
+}
+
+#[test]
+#[should_panic(expected = "OpenOfferApplicationModeDisabled")]
+fn test_open_offer_apply_rejected_when_mode_off() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eligible = vec![&env, recruiter.clone()];
+    let id = String::from_str(&env, "OPEN-OFF");
+
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-OFF");
+    client.apply_to_open_offer(&recruiter, &id, &String::from_str(&env, "pitch"));
+}
+
+#[test]
+#[should_panic(expected = "RecruiterNotEligible")]
+fn test_open_offer_apply_rejected_for_non_allowlisted_recruiter() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let outsider = Address::generate(&env);
+    let eligible = vec![&env, recruiter.clone()];
+    let id = String::from_str(&env, "OPEN-OUT");
+
+    client.set_open_offer_application_mode(&company, &true);
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-OUT");
+    client.apply_to_open_offer(&outsider, &id, &String::from_str(&env, "pitch"));
+}
+
+#[test]
+#[should_panic(expected = "AlreadyApplied")]
+fn test_open_offer_duplicate_application_rejected() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eligible = vec![&env, recruiter.clone()];
+    let id = String::from_str(&env, "OPEN-DUP");
+
+    client.set_open_offer_application_mode(&company, &true);
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-DUP");
+    client.apply_to_open_offer(&recruiter, &id, &String::from_str(&env, "pitch"));
+    client.apply_to_open_offer(&recruiter, &id, &String::from_str(&env, "pitch"));
+}
+
+#[test]
+#[should_panic(expected = "NoApplication")]
+fn test_open_offer_select_without_application_rejected() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eligible = vec![&env, recruiter.clone()];
+    let id = String::from_str(&env, "OPEN-NOAPP");
+
+    client.set_open_offer_application_mode(&company, &true);
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-NOAPP");
+    client.select_applicant(&company, &id, &recruiter);
+}
+
+#[test]
+#[should_panic(expected = "unauthorized")]
+fn test_open_offer_select_by_non_company_rejected() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let stranger = Address::generate(&env);
+    let eligible = vec![&env, recruiter.clone()];
+    let id = String::from_str(&env, "OPEN-STRANGER");
+
+    client.set_open_offer_application_mode(&company, &true);
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-STRANGER");
+    client.apply_to_open_offer(&recruiter, &id, &String::from_str(&env, "pitch"));
+    client.select_applicant(&stranger, &id, &recruiter);
+}
