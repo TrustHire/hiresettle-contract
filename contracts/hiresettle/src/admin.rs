@@ -1459,7 +1459,13 @@ impl HireSettleContract {
             panic!("EscapeNotReady");
         }
 
-        let refund = engagement.total_amount - engagement.released_amount;
+        // Issue #755: an offer still awaiting its `fund_on_accept` escrow has
+        // nothing to refund.
+        let refund = if Self::is_pending_funding(&env, &engagement_id) {
+            0
+        } else {
+            engagement.total_amount - engagement.released_amount
+        };
         // Issue #472: pool-funded engagements refund to the pool by default.
         Self::refund_company_escrow(&env, &engagement, &engagement_id, refund);
 
@@ -1923,7 +1929,13 @@ impl HireSettleContract {
             panic!("engagement is in a terminal state");
         }
 
-        let refund = engagement.total_amount - engagement.released_amount;
+        // Issue #755: an offer still awaiting its `fund_on_accept` escrow has
+        // nothing to refund.
+        let refund = if Self::is_pending_funding(&env, &engagement_id) {
+            0
+        } else {
+            engagement.total_amount - engagement.released_amount
+        };
         // Issue #472: pool-funded engagements refund to the pool by default.
         Self::refund_company_escrow(&env, &engagement, &engagement_id, refund);
 

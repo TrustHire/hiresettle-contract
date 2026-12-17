@@ -775,6 +775,10 @@ pub enum DataKey4 {
     MaxStackedDiscountBps,
     /// The single scheduled time-boxed platform-fee promotion (issue #758).
     FeePromotion,
+    /// Offer created with `EngagementConfig::fund_on_accept` and not yet
+    /// funded (issue #755). The value is `fund_from_pool`. Removed on funding
+    /// or when the offer leaves `Offered`.
+    FundOnAccept(String),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

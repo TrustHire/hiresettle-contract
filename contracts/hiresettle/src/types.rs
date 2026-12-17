@@ -424,6 +424,12 @@ pub struct EngagementConfig {
     /// company's pooled balance instead of a fresh token transfer
     /// (issue #472). Default `false` preserves existing behaviour.
     pub fund_from_pool: bool,
+    /// Issue #755: when `true`, nothing is escrowed at creation. The escrow
+    /// (`total_amount`, from the company or its pool per `fund_from_pool`) is
+    /// pulled by `accept_engagement`, so an offer the recruiter never accepts
+    /// locks no company funds. Requires an `Offered` engagement. Default
+    /// `false` funds at creation as before.
+    pub fund_on_accept: bool,
     /// Issue #662: when `true`, each payout also collects the admin-configured
     /// insurance premium into the per-token pool. Premiums are separate from,
     /// and excluded from, platform-fee calculations.

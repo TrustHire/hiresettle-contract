@@ -707,17 +707,31 @@ impl HireSettleContract {
             }
         }
 
-        // Issue #472: draw from the company pool when requested; otherwise
-        // perform a fresh token transfer as before.
-        if config.fund_from_pool {
-            Self::debit_company_pool(&env, &company, &token, total_amount);
-            Self::mark_pool_funded(&env, &engagement_id);
+        // Issue #755: with `fund_on_accept` nothing is escrowed here. The
+        // escrow is pulled by `accept_engagement`, so only an offer that can
+        // wait for the recruiter may use it.
+        if config.fund_on_accept {
+            if !config.require_recruiter_acceptance {
+                panic!("FundOnAcceptRequiresOffer");
+            }
+            let key = DataKey4::FundOnAccept(engagement_id.clone());
+            env.storage().persistent().set(&key, &config.fund_from_pool);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
         } else {
-            let token_client = token::Client::new(&env, &token);
-            token_client.transfer(&company, &env.current_contract_address(), &total_amount);
+            // Issue #472: draw from the company pool when requested; otherwise
+            // perform a fresh token transfer as before.
+            if config.fund_from_pool {
+                Self::debit_company_pool(&env, &company, &token, total_amount);
+                Self::mark_pool_funded(&env, &engagement_id);
+            } else {
+                let token_client = token::Client::new(&env, &token);
+                token_client.transfer(&company, &env.current_contract_address(), &total_amount);
+            }
+            // Issue #578: new engagement escrow locked (pool funds were never in TVL).
+            Self::adjust_escrow(&env, &engagement_id, &token, total_amount);
         }
-        // Issue #578: new engagement escrow locked (pool funds were never in TVL).
-        Self::adjust_escrow(&env, &engagement_id, &token, total_amount);
 
         // Issue #459: escrow the optional recruiter bond alongside the company's funding.
         if let Some(bond_amount) = config.recruiter_bond_amount {
@@ -1018,6 +1032,10 @@ impl HireSettleContract {
             }
         }
 
+        // Issue #755: a `fund_on_accept` offer is escrowed now. If the company
+        // cannot fund it, this panics and the offer stays `Offered`.
+        Self::fund_pending_offer(&env, &engagement, &engagement_id);
+
         engagement.status = EngagementStatus::Active;
         engagement.last_activity_ledger = env.ledger().sequence();
         env.storage()
@@ -1071,8 +1089,15 @@ impl HireSettleContract {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 
-        let refund = engagement.total_amount - engagement.released_amount;
+        // Issue #755: an offer still awaiting its `fund_on_accept` escrow has
+        // nothing to refund.
+        let refund = if Self::is_pending_funding(&env, &engagement_id) {
+            0
+        } else {
+            engagement.total_amount - engagement.released_amount
+        };
         Self::refund_company_escrow(&env, &engagement, &engagement_id, refund);
+        Self::clear_offer_state(&env, &engagement_id);
 
         engagement.status = EngagementStatus::Cancelled;
             Self::clear_candidate_ownership(&env, &engagement);

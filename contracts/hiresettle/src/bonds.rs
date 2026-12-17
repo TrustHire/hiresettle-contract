@@ -484,6 +484,7 @@ mod tests {
             bundle_id: None,
             insured: false,
             fund_from_pool: false,
+            fund_on_accept: false,
             snapshot_fee_tier: false,
             promo_code: None,
             co_recruiter_bond_amount: None,
