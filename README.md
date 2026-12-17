@@ -290,6 +290,7 @@ rate_recruiter ◄── Completed ◄── confirm_milestone(1) ◄── subm
 - **Splitting a fee between two recruiters?** Set `co_recruiter` and `recruiter_split_bps` in the config (see [Key Features](#key-features)).
 - **A call panicked?** Find the message in [Errors](#errors).
 - **Building an indexer or UI?** See [Events](#events) and [Which query do I call?](#which-query-do-i-call).
+- **Pausing one entry point, or requiring cosigner approval for admin setters?** See [Per-Function Pause and Sensitive Functions](#per-function-pause-and-sensitive-functions).
 - **Paying a recruiter in another token?** See [Recruiter Payout Tokens and the Swap Adapter (#458)](#recruiter-payout-tokens-and-the-swap-adapter-458).
 - **Vesting payouts over time?** See [Streamed Milestone Payouts (#466)](#streamed-milestone-payouts-466).
 - **Capping how many engagements a recruiter holds?** See [Recruiter Active-Engagement Caps (#482)](#recruiter-active-engagement-caps-482).
@@ -1806,7 +1807,8 @@ holds, so a keeper or either party can run them.
 | Halt, or resume, every state-changing call    | `pause` / `unpause`                                                                                                                                                                                              |
 | Freeze, or unfreeze, a single engagement      | `pause_engagement` / `unpause_engagement`                                                                                                                                                                        |
 | Set up the emergency M-of-N pause             | `set_emergency_signers`, `set_emergency_vote_window`; signers then vote with `cast_emergency_pause_vote`                                                                                                         |
-| Require a second signer on sensitive setters  | `set_config_cosigner`, `set_sensitive_functions`; the cosigner approves each change with `accept_config_change`                                                                                                  |
+| Require a second signer on sensitive setters  | `set_config_cosigner`, `set_sensitive_functions` ([details](#per-function-pause-and-sensitive-functions)); the cosigner approves each change with `accept_config_change`                                                                                                  |
+| Pause, or resume, one state-changing entry point | `set_function_paused` ([details](#per-function-pause-and-sensitive-functions))                                                                                                                                  |
 | Set platform fees                             | `set_platform_fee`, `set_fee_tiers`, `remove_fee_tier`, `waive_platform_fee`, `set_fee_rebate_bps`, `set_token_platform_fee`, `set_company_platform_fee` / `remove_company_platform_fee`                         |
 | Split fees across several treasuries          | `set_fee_treasuries` / `clear_fee_treasuries`                                                                                                                                                                    |
 | Manage referrals                              | `add_referrer`, `remove_referrer`, `set_referral_discount_bps`                                                                                                                                                   |
@@ -2010,6 +2012,116 @@ maintenance:
 To check ahead of a write, query both `is_paused()` and
 `is_engagement_paused(engagement_id)` — a call is only accepted when **both**
 return `false`.
+
+### Per-Function Pause and Sensitive Functions
+
+Two admin features identify contract entry points by a numeric `u32` `fn_id`
+(defined in `constants.rs`):
+
+- **Per-function pause** (issue #589) halts one state-changing entry point and
+  leaves the rest of the contract running.
+- **Sensitive functions** (issue #473) mark admin setters that need a second
+  signer, the config cosigner, before they take effect.
+
+The two id ranges are disjoint, so one id never means both.
+
+#### `fn_id` map
+
+Per-function pause ids (`set_function_paused`):
+
+| `fn_id` | Constant                      | Entry points it pauses                                                                                                                             |
+| ------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 10      | `FN_CREATE_ENGAGEMENT`        | `create_engagement`, `create_engagement_payment_plan`, `create_open_engagement`, `create_engagement_random_panel`, `create_category_panel`         |
+| 11      | `FN_CONFIRM_MILESTONE`        | `confirm_milestone`, `confirm_milestone_with_note`, `oracle_confirm_milestone`                                                                     |
+| 12      | `FN_BATCH_CONFIRM_MILESTONES` | `batch_confirm_milestones`                                                                                                                         |
+| 13      | `FN_RAISE_DISPUTE`            | `raise_dispute`, `raise_dispute_with_category`, `batch_raise_dispute`                                                                              |
+| 14      | `FN_SUBMIT_PROOF`             | `submit_proof`, `submit_proof_with_candidate`                                                                                                      |
+| 15      | `FN_CANCEL_ENGAGEMENT`        | `cancel_engagement`, `cancel_engagement_with_reason`                                                                                               |
+| 16      | `FN_TOP_UP_ESCROW`            | `top_up_escrow`, `top_up_escrow_from_pool`                                                                                                         |
+| 17      | `FN_UNLOCK_MILESTONE`         | `unlock_milestone`                                                                                                                                 |
+
+Sensitive setter ids (`set_sensitive_functions`):
+
+| `fn_id` | Constant                         | Setter that is deferred                                |
+| ------- | -------------------------------- | ------------------------------------------------------ |
+| 0       | `FN_CONFIG_CHANGE_NOOP`          | None. Bare `propose_config_change`; accepting it applies nothing. |
+| 1       | `FN_SET_PLATFORM_FEE`            | `set_platform_fee`                                     |
+| 2       | `FN_SET_TOKEN_ALLOWLIST_ENABLED` | `set_token_allowlist_enabled`                          |
+| 3       | `FN_SET_REFERRAL_DISCOUNT_BPS`   | `set_referral_discount_bps`                            |
+| 4       | `FN_SET_ARBITER_FEE`             | `set_arbiter_fee`                                      |
+| 5       | `FN_SET_MIN_AMOUNT`              | `set_min_amount`                                       |
+| 6       | `FN_SET_FEE_REBATE_BPS`          | `set_fee_rebate_bps`                                   |
+| 7       | `FN_RECOVER_STRAY_TOKENS`        | `recover_stray_tokens`                                 |
+| 18      | `FN_SET_TOKEN_OUTFLOW_LIMIT`     | `set_token_outflow_limit`                              |
+
+Entry points without a pause id, such as `submit_proof_root`,
+`propose_partial_confirmation` and `force_confirm_milestone`, are not affected by
+`set_function_paused`. They are still covered by the global and per-engagement
+pauses.
+
+#### Per-function pause
+
+- `set_function_paused(admin, fn_id, paused)` (Admin; `admin` must authenticate).
+  Panics with `NoAdmin` if admin has been renounced and `unauthorized` for any
+  other caller. It is not blocked by the global pause, so it works while the
+  contract is paused. `paused = false` clears the flag. Emits
+  `function_pause_set` with `(fn_id, paused)`. Any `u32` is accepted; an id that
+  matches no entry point has no effect.
+- `is_function_paused(fn_id)` → `bool` (anyone). Defaults to `false`.
+  Read-only queries never check this flag.
+
+#### Precedence
+
+A guarded state-changing call checks three pauses in this order. The first one
+that is active decides the panic:
+
+1. **Global pause**: `assert_not_paused`, which panics with `ContractPaused`.
+2. **Per-function pause**: `assert_function_not_paused`, which panics with
+   `FunctionPaused`.
+3. **Per-engagement quarantine**: `assert_engagement_not_paused`, which panics
+   with `EngagementPaused`.
+
+The checks are an AND. A call proceeds only when all three are clear. Clearing
+one pause never clears another. See
+[Interaction with the global pause](#interaction-with-the-global-pause) for
+how the global and per-engagement pauses combine.
+
+`raise_dispute` and `batch_raise_dispute` (and `raise_dispute_with_category`,
+which calls `raise_dispute`) do not call the global guard. They check the
+per-engagement quarantine first, then the per-function pause, so `pause()` does
+not stop them. Check `pause` state yourself before relying on it for disputes.
+
+#### Sensitive functions and the config cosigner
+
+`set_sensitive_functions(admin, fn_ids)` (Admin) replaces the whole list. It is
+not blocked by the global pause. Emits `sensitive_functions_set` with the list
+length. `get_sensitive_functions()` (anyone) returns the list as `Vec<u32>`, or an
+empty list if none has been set.
+
+A listed setter takes effect only when a config cosigner is set with
+`set_config_cosigner(admin, Some(cosigner))`. With no cosigner, every setter
+applies immediately, whatever the list contains. With a cosigner, a listed
+setter runs its own checks first (the global pause, admin or fee-manager auth,
+value validation). It then stores a pending change proposed by the admin and
+returns without applying it. `recover_stray_tokens` returns `0` in that case.
+
+The flow after that:
+
+1. The pending change can be read with `get_pending_config_change(change_id)`.
+   It expires `config_change_ttl` ledgers after proposal. The default is
+   17,280 ledgers, about one day. Change it with `set_config_change_ttl`.
+2. `accept_config_change(signer, change_id)` applies the change. `signer` must
+   authenticate. When a cosigner is set, only the cosigner may accept. Otherwise
+   the proposer may. Panics with `unauthorized`, `no pending config change`,
+   `ConfigChangeExpired` or `ConfigChangeCancelled`. Applying the change does not
+   run the setter's checks again, and `accept_config_change` is not blocked by
+   the global pause.
+3. `cancel_config_change(proposer, change_id)` cancels a pending change. Only the
+   proposer may cancel. A cancelled change stays readable with `cancelled = true`
+   but can no longer be accepted.
+
+`propose_config_change(admin)` opens a bare proposal with `fn_id` `0`. Accepting
+it applies nothing.
 
 ### Emergency Multi-Sig Pause (#474)
 
@@ -2898,6 +3010,8 @@ argument and return-type details.
 | Check whether I already rated someone                                  | `is_recruiter_rated` / `is_company_rated`                                     |
 | Show pending milestone amendment / its TTL                             | `get_pending_amendment` / `get_amendment_ttl`                                 |
 | Show the split-amendment re-proposal cooldown                          | `get_amendment_reprop_cooldown`                                               |
+| Check whether one entry point is paused                                | `is_function_paused` ([details](#per-function-pause-and-sensitive-functions)) |
+| List the setters that need cosigner approval                           | `get_sensitive_functions` ([details](#per-function-pause-and-sensitive-functions)) |
 | Show amendment history for a milestone                                 | `get_amendment_log`                                                           |
 | Show arbiter vote tally on a dispute                                   | `get_arbiter_votes`                                                           |
 | Show why a milestone is in dispute                                     | `get_dispute_reason`                                                          |
@@ -3698,7 +3812,8 @@ The contract uses panic messages (strings) to signal errors instead of a formal 
 
 | Message            | Triggered by                                  | Condition                                                                                                                                                                                                                                       |
 | ------------------ | --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ContractPaused`   | Any state-changing function                   | The admin has called `pause()` and not yet called `unpause()`. Check `is_paused()` before retrying.                                                                                                                                             |
+| `ContractPaused`   | Any state-changing function                   | The admin has called `pause()` and not yet called `unpause()`. Check `is_paused()` before retrying.                                             |
+| `FunctionPaused`   | Entry points that have a per-function pause id | The admin has paused this entry point via `set_function_paused(admin, fn_id, true)`. Check `is_function_paused(fn_id)` before retrying. See [Per-Function Pause and Sensitive Functions](#per-function-pause-and-sensitive-functions). |                                                                                                |
 | `EngagementPaused` | Any engagement-scoped state-changing function | The admin has quarantined this specific engagement via `pause_engagement()`. Check `is_engagement_paused(engagement_id)` before retrying.                                                                                                       |
 | `NoAdmin`          | Any admin-gated function                      | The admin has called `renounce_admin()`, permanently disabling all admin operations. This is irreversible.                                                                                                                                      |
 | `unauthorized`     | Any function with role-based authorization    | Caller does not match the required role (e.g. called `confirm_milestone` as recruiter instead of company) or is not a registered co-signer. Check authorization helpers: `is_authorized_company()`, `is_authorized_recruiter()`, `get_admin()`. |
