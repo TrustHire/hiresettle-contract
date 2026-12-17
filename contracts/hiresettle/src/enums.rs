@@ -776,6 +776,9 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
+    /// Set when the configured candidate declined the offer on a Placement
+    /// milestone, keyed by `(engagement_id, milestone_index)` (issue #786).
+    PlacementDeclined(String, u32),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

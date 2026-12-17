@@ -1123,8 +1123,13 @@ impl HireSettleContract {
             let m0 = engagement.milestones.get(0).unwrap();
             m0.status == MilestoneStatus::Confirmed || m0.status == MilestoneStatus::Resolved
         };
+        // Issue #786: a candidate decline also allows a replacement, without a dispute.
+        let placement_declined = env
+            .storage()
+            .persistent()
+            .has(&DataKey4::PlacementDeclined(engagement_id.clone(), 0));
 
-        if !placement_confirmed {
+        if !placement_confirmed && !placement_declined {
             panic!("placement not yet confirmed — use cancel_engagement instead");
         }
 
@@ -1144,9 +1149,24 @@ impl HireSettleContract {
             let mut m = engagement.milestones.get(i).unwrap();
             match m.kind {
                 MilestoneKind::Placement => {
-                    if m.status == MilestoneStatus::Confirmed
+                    let declined = env
+                        .storage()
+                        .persistent()
+                        .has(&DataKey4::PlacementDeclined(engagement_id.clone(), i));
+                    if declined
+                        || m.status == MilestoneStatus::Confirmed
                         || m.status == MilestoneStatus::Resolved
                     {
+                        if declined {
+                            // Issue #786: the declined candidate's decline and
+                            // co-signature do not carry over to the replacement.
+                            env.storage()
+                                .persistent()
+                                .remove(&DataKey4::PlacementDeclined(engagement_id.clone(), i));
+                            env.storage()
+                                .persistent()
+                                .remove(&DataKey3::PlacementAttestation(engagement_id.clone(), i));
+                        }
                         let old_status = m.status.clone();
                         m.status = MilestoneStatus::Pending;
                         m.proof_hash = String::from_str(&env, "");

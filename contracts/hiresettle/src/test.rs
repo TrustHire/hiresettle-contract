@@ -558,6 +558,98 @@ fn test_request_replacement_before_placement() {
     client.request_replacement(&company, &eng_id, &String::from_str(&env, "performance"));
 }
 
+fn create_candidate_engagement(
+    env: &Env,
+    client: &HireSettleContractClient,
+    token_id: &Address,
+    company: &Address,
+    recruiter: &Address,
+    arbiter: &Address,
+    candidate: &Address,
+    id: &str,
+) {
+    let mut config = default_config(env);
+    config.candidate = Some(candidate.clone());
+    client.create_engagement(
+        &String::from_str(env, id),
+        company,
+        recruiter,
+        &ArbiterSetup {
+            arbiters: vec![env, arbiter.clone()],
+            quorum: 1,
+            weights: None,
+        },
+        token_id,
+        &1_000_000_000,
+        &String::from_str(env, "Senior Engineer"),
+        &build_milestones(env),
+        &vec![env, 30u32, 90u32],
+        &config,
+    );
+}
+
+#[test]
+#[should_panic(expected = "PlacementDeclined")]
+fn test_candidate_decline_blocks_placement_confirmation() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let candidate = Address::generate(&env);
+
+    let eng_id = String::from_str(&env, "ENG-DECLINE-BLOCK");
+    create_candidate_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, &candidate,
+        "ENG-DECLINE-BLOCK",
+    );
+
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://offer"));
+    client.candidate_decline(&candidate, &eng_id);
+    assert!(has_event(&env, "candidate_declined"));
+
+    client.confirm_milestone(&company, &eng_id, &0);
+}
+
+#[test]
+fn test_candidate_decline_allows_replacement_without_dispute() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let candidate = Address::generate(&env);
+
+    let eng_id = String::from_str(&env, "ENG-DECLINE-REPLACE");
+    create_candidate_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, &candidate,
+        "ENG-DECLINE-REPLACE",
+    );
+
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://offer"));
+    client.candidate_decline(&candidate, &eng_id);
+
+    client.request_replacement(&company, &eng_id, &String::from_str(&env, "candidate_declined"));
+
+    let eng = client.get_engagement(&eng_id);
+    assert_eq!(eng.status, EngagementStatus::ReplacementRequested);
+    assert_eq!(client.get_milestone(&eng_id, &0).status, MilestoneStatus::Pending);
+}
+
+#[test]
+#[should_panic(expected = "placement already confirmed")]
+fn test_candidate_decline_rejected_after_placement_confirmed() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let candidate = Address::generate(&env);
+
+    let eng_id = String::from_str(&env, "ENG-DECLINE-LATE");
+    create_candidate_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, &candidate,
+        "ENG-DECLINE-LATE",
+    );
+
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://offer"));
+    client.attest_placement(&candidate, &eng_id, &0);
+    client.confirm_milestone(&company, &eng_id, &0);
+
+    client.candidate_decline(&candidate, &eng_id);
+}
+
 #[test]
 fn test_cancel_engagement() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
