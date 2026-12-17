@@ -1317,9 +1317,6 @@ impl HireSettleContract {
                     });
                     continue;
                 }
-                let raised_at: u32 = storage
-                    .get(&DataKey::DisputeRaisedAt(engagement_id.clone(), i))
-                    .unwrap_or(now);
                 let cycles: u32 = storage
                     .get(&DataKey2::DisputeCycles(engagement_id.clone(), i))
                     .unwrap_or(0);
@@ -1422,7 +1419,7 @@ impl HireSettleContract {
             }
             if best
                 .as_ref()
-                .map_or(true, |b| c.available_at_ledger < b.available_at_ledger)
+                .is_none_or(|b| c.available_at_ledger < b.available_at_ledger)
             {
                 best = Some(c);
             }

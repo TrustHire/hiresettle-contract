@@ -5,7 +5,7 @@
 //! contract. Claims are admin-controlled and capped by the premiums an
 //! engagement has actually paid, multiplied by the configured multiplier.
 
-use soroban_sdk::{contractimpl, token, Address, Env, String, Symbol};
+use soroban_sdk::{contractimpl, token, Address, Env, String, Symbol, Vec};
 use crate::*;
 
 #[contractimpl]
@@ -137,6 +137,57 @@ impl HireSettleContract {
             (Symbol::new(&env, "insurance_claim_paid"), engagement_id),
             (admin, amount, recipient),
         );
+    }
+
+    /// Insured engagements in `token`, in creation order (issue #794), with
+    /// each one's current status. Terminal engagements stay listed. `page` is
+    /// 0-indexed; `page_size` is clamped to 100, and a `page_size` of 0 or a
+    /// page past the end returns an empty vector.
+    pub fn get_insured_engagements(
+        env: Env,
+        token: Address,
+        page: u32,
+        page_size: u32,
+    ) -> Vec<InsuredEngagement> {
+        let mut result = Vec::new(&env);
+        let size = page_size.min(MAX_INSURED_PAGE_SIZE);
+        let total = Self::get_insured_engagement_count(env.clone(), token.clone());
+        let start = page.saturating_mul(size);
+        let end = start.saturating_add(size).min(total);
+        let storage = env.storage().persistent();
+        for i in start..end {
+            let engagement_id: String =
+                storage.get(&DataKey4::InsuredAt(token.clone(), i)).unwrap();
+            let status = Self::get_engagement_internal(&env, &engagement_id).status;
+            result.push_back(InsuredEngagement {
+                engagement_id,
+                status,
+            });
+        }
+        result
+    }
+
+    /// Number of insured engagements ever created in `token` (issue #794).
+    pub fn get_insured_engagement_count(env: Env, token: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::InsuredCount(token))
+            .unwrap_or(0)
+    }
+
+    /// Append `engagement_id` to `token`'s insured index (issue #794). One
+    /// entry per engagement, so pages read only the entries they return.
+    pub(crate) fn index_insured_engagement(env: &Env, token: &Address, engagement_id: &String) {
+        let count_key = DataKey4::InsuredCount(token.clone());
+        let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        let entry_key = DataKey4::InsuredAt(token.clone(), count);
+        env.storage().persistent().set(&entry_key, engagement_id);
+        env.storage().persistent().set(&count_key, &(count + 1));
+        for key in [entry_key, count_key] {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
+        }
     }
 
     /// Credit a premium on an insured payout. Funds stay in the contract and
