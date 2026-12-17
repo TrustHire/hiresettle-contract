@@ -1,7 +1,7 @@
 //! Contract enums (`#[contracttype]`), including the `DataKey`/`DataKey2`
 //! storage key space.
 
-use soroban_sdk::{contracttype, Address, BytesN, String};
+use soroban_sdk::{contracttype, Address, BytesN, String, Symbol};
 
 /// Lifecycle state of a single milestone.
 #[contracttype]
@@ -767,6 +767,11 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
+    /// Job-category specialization tags a recruiter has set (issue #784).
+    RecruiterSpecializations(Address),
+    /// Recruiters currently tagged with a specialization, in first-tagged
+    /// order (issue #784).
+    SpecializationIndex(Symbol),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

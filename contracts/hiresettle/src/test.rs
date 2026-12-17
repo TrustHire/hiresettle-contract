@@ -16064,5 +16064,150 @@ fn test_self_referencing_milestone_rejected() {
 // ============================================================
 
 // ============================================================
+// ISSUE #784 — RECRUITER SPECIALIZATION TAGS
+// ============================================================
+
+#[test]
+fn test_recruiter_specializations_index_tracks_updates() {
+    let (env, contract_id, _token_id, _company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let r1 = Address::generate(&env);
+    let r2 = Address::generate(&env);
+    let eng = Symbol::new(&env, "engineering");
+    let sales = Symbol::new(&env, "sales");
+    let ops = Symbol::new(&env, "ops");
+
+    assert_eq!(client.get_recruiter_specializations(&r1).len(), 0);
+    client.set_recruiter_specializations(&r1, &vec![&env, eng.clone(), ops.clone()]);
+    assert!(has_event(&env, "recruiter_specializations_set"));
+    client.set_recruiter_specializations(&r2, &vec![&env, eng.clone()]);
+    assert_eq!(
+        client.get_recruiter_specializations(&r1),
+        vec![&env, eng.clone(), ops.clone()]
+    );
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &false, &0, &10),
+        vec![&env, r1.clone(), r2.clone()]
+    );
+
+    // Replacing r1's tags drops it from `engineering` and `ops`, adds `sales`.
+    client.set_recruiter_specializations(&r1, &vec![&env, sales.clone()]);
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &false, &0, &10),
+        vec![&env, r2.clone()]
+    );
+    assert_eq!(
+        client.get_recruiters_by_specialization(&ops, &false, &0, &10).len(),
+        0
+    );
+    assert_eq!(
+        client.get_recruiters_by_specialization(&sales, &false, &0, &10),
+        vec![&env, r1.clone()]
+    );
+
+    // Re-setting an existing tag must not duplicate the index entry.
+    client.set_recruiter_specializations(&r2, &vec![&env, eng.clone()]);
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &false, &0, &10),
+        vec![&env, r2.clone()]
+    );
+
+    // Clearing removes the recruiter from every index entry.
+    client.set_recruiter_specializations(&r2, &Vec::new(&env));
+    assert_eq!(client.get_recruiter_specializations(&r2).len(), 0);
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &false, &0, &10).len(),
+        0
+    );
+}
+
+#[test]
+fn test_recruiter_specializations_verified_filter_and_paging() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let r1 = Address::generate(&env);
+    let r2 = Address::generate(&env);
+    let r3 = Address::generate(&env);
+    let eng = Symbol::new(&env, "engineering");
+    for r in [&r1, &r2, &r3] {
+        client.set_recruiter_specializations(r, &vec![&env, eng.clone()]);
+    }
+    // Only r1 and r3 are verified; `company` is the admin set up by setup().
+    client.set_recruiter_verified(&company, &r1, &true);
+    client.set_recruiter_verified(&company, &r3, &true);
+
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &true, &0, &10),
+        vec![&env, r1.clone(), r3.clone()]
+    );
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &false, &0, &10),
+        vec![&env, r1.clone(), r2.clone(), r3.clone()]
+    );
+
+    // Paging over the unfiltered index.
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &false, &1, &1),
+        vec![&env, r2.clone()]
+    );
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &false, &3, &1).len(),
+        0
+    );
+    // Paging applies after the verified filter.
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &true, &1, &1),
+        vec![&env, r3.clone()]
+    );
+    // A zero page size returns nothing.
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &false, &0, &0).len(),
+        0
+    );
+
+    // Revoking a badge removes the recruiter from the verified-only view.
+    client.set_recruiter_verified(&company, &r1, &false);
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &true, &0, &10),
+        vec![&env, r3.clone()]
+    );
+}
+
+#[test]
+fn test_recruiter_specializations_limits_rejected() {
+    let (env, contract_id, _token_id, _company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eng = Symbol::new(&env, "engineering");
+
+    let nine = vec![
+        &env,
+        Symbol::new(&env, "t0"),
+        Symbol::new(&env, "t1"),
+        Symbol::new(&env, "t2"),
+        Symbol::new(&env, "t3"),
+        Symbol::new(&env, "t4"),
+        Symbol::new(&env, "t5"),
+        Symbol::new(&env, "t6"),
+        Symbol::new(&env, "t7"),
+        Symbol::new(&env, "t8"),
+    ];
+    assert!(client
+        .try_set_recruiter_specializations(&recruiter, &nine)
+        .is_err());
+
+    let dup = vec![&env, eng.clone(), eng.clone()];
+    assert!(client
+        .try_set_recruiter_specializations(&recruiter, &dup)
+        .is_err());
+
+    // Rejected updates leave stored tags and the index untouched.
+    assert_eq!(client.get_recruiter_specializations(&recruiter).len(), 0);
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &false, &0, &10).len(),
+        0
+    );
+}
+
+// ============================================================
 // ADDITIONAL COMPREHENSIVE TESTS (Second Set)
 // ============================================================
