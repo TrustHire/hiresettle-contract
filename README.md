@@ -294,6 +294,7 @@ rate_recruiter ◄── Completed ◄── confirm_milestone(1) ◄── subm
 - **Vesting payouts over time?** See [Streamed Milestone Payouts (#466)](#streamed-milestone-payouts-466).
 - **Capping how many engagements a recruiter holds?** See [Recruiter Active-Engagement Caps (#482)](#recruiter-active-engagement-caps-482).
 - **Shortening proof cooldowns for well-rated recruiters?** See [Rating-Based Proof Cooldown Discount (#470)](#rating-based-proof-cooldown-discount-470).
+- **Cancelling a pending contract upgrade, or delaying re-proposal of a rejected split amendment?** See [Contract Upgrades](#contract-upgrades) and [Amendment Re-proposal Cooldown](#amendment-re-proposal-cooldown).
 
 ---
 
@@ -1191,6 +1192,36 @@ Each time an amendment is accepted, an [`AmendmentEntry`](#amendmententry) is ap
 
 ---
 
+### Amendment Re-proposal Cooldown
+
+The admin can require a wait before a proposer may re-propose an amendment after their own proposal was rejected (issue #496). This cooldown applies to **co-recruiter split amendments** (`propose_split_amendment` / `reject_split_amendment`). Rejecting a milestone amendment with `reject_amendment` does not start a cooldown.
+
+- `set_amendment_reprop_cooldown(admin, ledgers)` (Admin) sets the cooldown in ledgers. Default `0` means no cooldown. Emits `amendment_reprop_cooldown_set` with `ledgers`.
+- `get_amendment_reprop_cooldown()` → `u32` (anyone) returns the current value.
+- **When it is measured from:** `reject_split_amendment` records the ledger at which the rejection happened, keyed by engagement and proposer. The proposer may call `propose_split_amendment` again only once `rejected_at_ledger + cooldown` has been reached. Earlier attempts panic with `AmendmentCooldownActive`.
+- Example: with a cooldown of `1_000`, a rejection at ledger `5_000` allows re-proposal from ledger `6_000`.
+- **Scope:** only the rejected proposer is blocked, on that engagement. The counterparty and other engagements are not affected. Expired proposals do not record a rejection.
+- The cooldown is read when the new proposal is made. Raising it later also applies to rejections recorded earlier.
+
+## Contract Upgrades
+
+The admin replaces the contract WASM in a time-locked, two-step flow. The admin can cancel a pending proposal before it is executed.
+
+1. **Propose** — `propose_upgrade(admin, new_wasm_hash, audit_report_hash)` (Admin; `audit_report_hash` is `Option<String>`).
+   - Sets `execute_after_ledger = current ledger + upgrade_lock_duration` (default 17,280 ledgers, about one day; see `set_upgrade_lock_duration`).
+   - A new proposal replaces any pending one and clears its emergency-signer veto votes.
+   - Emits `upgrade_proposed` with `(new_wasm_hash, execute_after_ledger, audit_report_hash)`.
+2. **Execute** — `execute_upgrade()` is permissionless once the ledger reaches `execute_after_ledger`. Panics with `no pending upgrade` or `UpgradeLockNotElapsed`.
+
+### Cancelling a Pending Upgrade
+
+`cancel_upgrade(admin)` (Admin) drops the pending proposal and its veto votes before it is executed.
+
+- Requires the current admin to authorise the call. Panics with `NoAdmin` if the admin has renounced, `unauthorized` for any other caller, and `no pending upgrade` if nothing is pending.
+- There is no time check, so it works before or after `execute_after_ledger`, as long as the proposal has not been executed or vetoed.
+- Not blocked by pause.
+- Emits `upgrade_cancelled` with `(new_wasm_hash, audit_report_hash)` of the cancelled proposal. Use `get_pending_upgrade()` to confirm what is pending before cancelling.
+
 ## Milestone Extension Requests
 
 A retention milestone unlocks automatically once `valid_after_ledger` passes. A **milestone extension request** lets the recruiter ask the company for more time before that deadline arrives, without touching `payment_percent` the way an [amendment](#amendments) does.
@@ -1787,6 +1818,8 @@ holds, so a keeper or either party can run them.
 | Configure payout-token swaps                  | `set_swap_adapter` / `clear_swap_adapter` ([details](#recruiter-payout-tokens-and-the-swap-adapter-458))                                                                                                         |
 | Mark a recruiter as verified                  | `set_recruiter_verified`                                                                                                                                                                                         |
 | Upgrade the contract                          | `set_upgrade_lock_duration`, `propose_upgrade`, then anyone calls `execute_upgrade`                                                                                                                              |
+| Cancel a pending contract upgrade             | `cancel_upgrade` ([details](#cancelling-a-pending-upgrade))                                                                                                                                                     |
+| Limit re-proposal of a rejected split amendment | `set_amendment_reprop_cooldown` ([details](#amendment-re-proposal-cooldown))                                                                                                                                  |
 | Label the deployed version                    | `set_version`                                                                                                                                                                                                    |
 
 ### Admin & Configuration
@@ -1820,6 +1853,9 @@ Functions that manage contract-wide settings, admin succession, and operational 
 | `claim_admin(nominee)`                              | Nominee | Claim admin rights after nomination.                                                                                                                                          | `ContractPaused`, `no pending admin nomination`, `unauthorized`                                                                                                                           |
 | `get_pending_admin()` → `Option<Address>`           | Anyone  | Return the pending admin nominee, if any.                                                                                                                                     | —                                                                                                                                                                                         |
 | `set_proof_cooldown(admin, ledgers)`                | Admin   | Set minimum ledger gap between proof resubmissions on the same milestone. Works even when paused.                                                                             | `contract not initialised`, `unauthorized`                                                                                                                                                |
+| `cancel_upgrade(admin)`                             | Admin   | Drop the pending upgrade proposal and its veto votes before execution. Works before or after the time-lock. Not blocked by pause. Emits `upgrade_cancelled`. See [Contract Upgrades](#contract-upgrades). | `NoAdmin`, `unauthorized`, `StorageSchemaOutdated`, `no pending upgrade` |
+| `set_amendment_reprop_cooldown(admin, ledgers)`     | Admin   | Set the ledgers a proposer must wait after a rejected split amendment before re-proposing. Default `0`. See [Amendment Re-proposal Cooldown](#amendment-re-proposal-cooldown). | `NoAdmin`, `unauthorized`, `admin not initialized` |
+| `get_amendment_reprop_cooldown()` → `u32`           | Anyone  | Return the split-amendment re-proposal cooldown in ledgers.                                                                                                                  | —                 |
 
 Additional admin functions (documented elsewhere): `init`, `renounce_admin`, `set_ledgers_per_day`, `set_max_retention_days`, `set_max_milestones`, `set_inactivity_timeout_ledgers`, `set_storage_ttl_extend_to`, `set_confirm_window`, `set_dispute_window`, `set_max_proof_hash_length`, `set_arbiter_fee`, `set_amendment_ttl`, `set_upgrade_lock_duration`, `propose_upgrade`, `add_allowed_token`, `remove_allowed_token`, `set_token_allowlist_enabled`.
 
@@ -2861,6 +2897,7 @@ argument and return-type details.
 | Show a recruiter's / company's star rating                             | `get_recruiter_rating` / `get_company_rating`                                 |
 | Check whether I already rated someone                                  | `is_recruiter_rated` / `is_company_rated`                                     |
 | Show pending milestone amendment / its TTL                             | `get_pending_amendment` / `get_amendment_ttl`                                 |
+| Show the split-amendment re-proposal cooldown                          | `get_amendment_reprop_cooldown`                                               |
 | Show amendment history for a milestone                                 | `get_amendment_log`                                                           |
 | Show arbiter vote tally on a dispute                                   | `get_arbiter_votes`                                                           |
 | Show why a milestone is in dispute                                     | `get_dispute_reason`                                                          |
@@ -3060,6 +3097,7 @@ means "no ratings yet", not "rated zero".
 | `get_max_proof_hash_length`      | —         | `u32`            |
 | `get_arbiter_fee`                | —         | `u32`            |
 | `get_upgrade_lock_duration`      | —         | `u32`            |
+| `get_amendment_reprop_cooldown`  | —         | `u32`            |
 | `get_due_soon_window`            | —         | `u32`            |
 | `get_allowed_tokens`             | —         | `Vec<Address>`   |
 | `get_config_snapshot`            | —         | `ConfigSnapshot` |
@@ -3253,6 +3291,7 @@ The contract emits Soroban events for all state transitions. Events are grouped 
 | `arbiter_fee_set`            | —               | `bps`             | `set_arbiter_fee`                |
 | `arbiter_vote_deadline_set`  | —               | `ledgers`         | `set_arbiter_vote_deadline`      |
 | `due_soon_window_set`        | —               | `ledgers`         | `set_due_soon_window`            |
+| `amendment_reprop_cooldown_set` | —            | `ledgers`         | `set_amendment_reprop_cooldown`  |
 | `engagement_paused`          | `engagement_id` | `admin`           | `pause_engagement`               |
 | `engagement_unpaused`        | `engagement_id` | `admin`           | `unpause_engagement`             |
 | `token_allowlisted`          | —               | `token`           | `add_allowed_token`              |
@@ -3265,8 +3304,9 @@ The contract emits Soroban events for all state transitions. Events are grouped 
 
 | Event              | Topics | Payload                                 | Trigger                                       |
 | ------------------ | ------ | --------------------------------------- | --------------------------------------------- |
-| `upgrade_proposed` | —      | `(new_wasm_hash, execute_after_ledger)` | `propose_upgrade`                             |
-| `upgrade_executed` | —      | `new_wasm_hash`                         | `execute_upgrade` (permissionless after lock) |
+| `upgrade_proposed` | —      | `(new_wasm_hash, execute_after_ledger, audit_report_hash)` | `propose_upgrade`                             |
+| `upgrade_executed` | —      | `(new_wasm_hash, audit_report_hash)`    | `execute_upgrade` (permissionless after lock) |
+| `upgrade_cancelled` | —     | `(new_wasm_hash, audit_report_hash)`    | `cancel_upgrade`                              |
 
 ### Engagement Lifecycle
 
@@ -3750,6 +3790,7 @@ The contract uses panic messages (strings) to signal errors instead of a formal 
 | `amendment_expired`                         | `accept_amendment`                                                 | The proposal's TTL has elapsed (current ledger > `expires_at_ledger`). The proposal is cleared.                     |
 | `proposer cannot reject their own proposal` | `reject_amendment`                                                 | The rejector is the same as the original proposer. The counterparty must accept or reject.                          |
 | `unauthorized`                              | `withdraw_amendment_proposal`                                      | Caller is not the original proposer. Only the proposer may withdraw their own proposal.                             |
+| `AmendmentCooldownActive` | `propose_split_amendment` | The proposer's own split amendment was rejected less than `cooldown` ledgers ago on this engagement. Wait until `rejected_at_ledger + cooldown`. |
 
 ### Milestone Extensions
 
@@ -3850,7 +3891,7 @@ The contract uses panic messages (strings) to signal errors instead of a formal 
 
 | Message                 | Triggered by      | Condition                                                                                                              |
 | ----------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `no pending upgrade`    | `execute_upgrade` | No upgrade proposal is pending. The admin must call `propose_upgrade()` first.                                         |
+| `no pending upgrade`    | `execute_upgrade`, `cancel_upgrade` | No upgrade proposal is pending. The admin must call `propose_upgrade()` first.                                         |
 | `UpgradeLockNotElapsed` | `execute_upgrade` | The time-lock period has not elapsed since the proposal. Wait for the admin-configured lock duration (default ~1 day). |
 
 ### Rating & Visibility
