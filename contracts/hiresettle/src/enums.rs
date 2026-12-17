@@ -271,6 +271,10 @@ pub enum ConfigKey {
     /// Per-token maximum allowed outflow in stroops (issue #690); an absent
     /// entry means unlimited (no breaker).
     TokenOutflowLimits,
+    /// Ledgers after a dispute is raised within which the recruiter must
+    /// attach evidence, before the company may claim a default judgment
+    /// (issue #775). `0` (the default) disables `claim_default_judgment`.
+    DisputeResponseLedgers,
 }
 
 /// Role of a company team member (issue #575): which company-gated actions
