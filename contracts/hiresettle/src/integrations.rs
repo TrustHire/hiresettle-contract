@@ -12,6 +12,10 @@
 //! - **Attester registry (issue #661)** — admin-registered attesters (KYC
 //!   providers, partner job boards) that may issue or clear recruiter and/or
 //!   company verification badges without holding the admin key.
+//! - **Recruiter specialization tags (issue #784)** — a recruiter tags
+//!   itself with up to `MAX_ARBITER_SPECIALIZATIONS` job categories, and
+//!   companies can page through recruiters per tag, optionally only verified
+//!   ones.
 
 use soroban_sdk::{contractimpl, Address, Env, String, Symbol, Vec};
 use crate::*;
@@ -273,6 +277,7 @@ impl HireSettleContract {
             payment: amount,
             invoice_ref: invoice_ref.clone(),
             note_hash,
+            bonus: 0,
         };
         let key = DataKey3::MilestoneReceipt(engagement_id.clone(), milestone_index);
         env.storage().persistent().set(&key, &receipt);
@@ -535,6 +540,150 @@ impl HireSettleContract {
             (attester, revoked),
         );
         revoked
+    }
+
+    // ----------------------------------------------------------
+    // ISSUE #784 — RECRUITER SPECIALIZATION TAGS
+    // ----------------------------------------------------------
+
+    /// A recruiter replaces their own job-category specialization tags. An
+    /// empty `tags` vector clears them. Uses the same limits as arbiter tags
+    /// (`MAX_ARBITER_SPECIALIZATIONS`). The per-tag index read by
+    /// [`Self::get_recruiters_by_specialization`] is kept in step.
+    ///
+    /// # Panics
+    /// - `"TooManySpecializations"` — more than `MAX_ARBITER_SPECIALIZATIONS` tags.
+    /// - `"DuplicateSpecialization"` — the same tag appears more than once.
+    ///
+    /// # Events
+    /// Emits `("recruiter_specializations_set",)` with `(recruiter, tags)`.
+    pub fn set_recruiter_specializations(env: Env, recruiter: Address, tags: Vec<Symbol>) {
+        recruiter.require_auth();
+        if tags.len() > MAX_ARBITER_SPECIALIZATIONS {
+            panic!("TooManySpecializations");
+        }
+        for i in 0..tags.len() {
+            let tag = tags.get(i).unwrap();
+            for j in (i + 1)..tags.len() {
+                if tags.get(j).unwrap() == tag {
+                    panic!("DuplicateSpecialization");
+                }
+            }
+        }
+
+        let key = DataKey4::RecruiterSpecializations(recruiter.clone());
+        let old: Vec<Symbol> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        for tag in old.iter() {
+            if !tags.contains(&tag) {
+                Self::remove_from_specialization_index(&env, &tag, &recruiter);
+            }
+        }
+        for tag in tags.iter() {
+            if !old.contains(&tag) {
+                Self::add_to_specialization_index(&env, &tag, &recruiter);
+            }
+        }
+
+        if tags.is_empty() {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &tags);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
+        }
+        env.events().publish(
+            (Symbol::new(&env, "recruiter_specializations_set"),),
+            (recruiter, tags),
+        );
+    }
+
+    /// Return a recruiter's specialization tags, or an empty vector when none
+    /// are set.
+    pub fn get_recruiter_specializations(env: Env, recruiter: Address) -> Vec<Symbol> {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::RecruiterSpecializations(recruiter))
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Return one page of recruiters tagged with `tag`, in the order they were
+    /// first tagged. `page` is 0-indexed. With `verified_only` set, only
+    /// recruiters whose verification badge is currently set are returned, and
+    /// paging applies after that filter. A `page_size` of 0, or a page past the
+    /// end, returns an empty vector.
+    pub fn get_recruiters_by_specialization(
+        env: Env,
+        tag: Symbol,
+        verified_only: bool,
+        page: u32,
+        page_size: u32,
+    ) -> Vec<Address> {
+        let mut out: Vec<Address> = Vec::new(&env);
+        if page_size == 0 {
+            return out;
+        }
+        let indexed: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::SpecializationIndex(tag))
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut matched: Vec<Address> = Vec::new(&env);
+        for recruiter in indexed.iter() {
+            if !verified_only || Self::is_recruiter_verified(env.clone(), recruiter.clone()) {
+                matched.push_back(recruiter);
+            }
+        }
+
+        let start = page.saturating_mul(page_size);
+        let end = start.saturating_add(page_size).min(matched.len());
+        for i in start..end {
+            out.push_back(matched.get(i).unwrap());
+        }
+        out
+    }
+
+    /// Add `recruiter` to the index for `tag` if it is not already there.
+    fn add_to_specialization_index(env: &Env, tag: &Symbol, recruiter: &Address) {
+        let key = DataKey4::SpecializationIndex(tag.clone());
+        let mut list: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(env));
+        if !list.contains(recruiter) {
+            list.push_back(recruiter.clone());
+        }
+        env.storage().persistent().set(&key, &list);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+    }
+
+    /// Remove `recruiter` from the index for `tag`, dropping the entry when
+    /// it becomes empty.
+    fn remove_from_specialization_index(env: &Env, tag: &Symbol, recruiter: &Address) {
+        let key = DataKey4::SpecializationIndex(tag.clone());
+        let mut list: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(env));
+        if let Some(index) = list.first_index_of(recruiter) {
+            list.remove(index);
+        }
+        if list.is_empty() {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &list);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
+        }
     }
 
     /// Panic with `"AttesterNotAuthorized"` unless `attester` is registered

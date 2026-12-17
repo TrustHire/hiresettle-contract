@@ -740,7 +740,39 @@ impl HireSettleContract {
         engagement_id: String,
         milestone_index: u32,
     ) {
-        Self::confirm_milestone_internal(env, company, engagement_id, milestone_index, None);
+        Self::confirm_milestone_internal(env, company, engagement_id, milestone_index, None, 0);
+    }
+
+    /// Issue #777: confirm a milestone and pay the company's performance
+    /// `bonus` to the recruiter on top of the agreed fee.
+    ///
+    /// The bonus is transferred from the company and paid out in this call,
+    /// after the platform fee and withholding, exactly like a milestone
+    /// payout. It is not added to `total_amount` or escrow, so those
+    /// invariants are unchanged. The amount is recorded in the milestone
+    /// receipt's `bonus` field.
+    ///
+    /// Subject to the same checks as [`Self::confirm_milestone`].
+    ///
+    /// # Panics
+    /// Everything [`Self::confirm_milestone`] raises, plus:
+    /// - `"bonus must be greater than zero"` — `bonus` is not positive.
+    ///
+    /// # Events
+    /// Everything [`Self::confirm_milestone`] emits, plus
+    /// `("milestone_bonus_paid", engagement_id)` with
+    /// `(milestone_index, bonus, platform_fee)`.
+    pub fn confirm_milestone_with_bonus(
+        env: Env,
+        company: Address,
+        engagement_id: String,
+        milestone_index: u32,
+        bonus: i128,
+    ) {
+        if bonus <= 0 {
+            panic!("bonus must be greater than zero");
+        }
+        Self::confirm_milestone_internal(env, company, engagement_id, milestone_index, None, bonus);
     }
 
     /// Same as [`Self::confirm_milestone`], but records `note_hash` (e.g. an
@@ -781,16 +813,20 @@ impl HireSettleContract {
             engagement_id,
             milestone_index,
             Some(note_hash),
+            0,
         );
     }
 
-    /// Shared body of `confirm_milestone` and `confirm_milestone_with_note`.
+    /// Shared body of `confirm_milestone`, `confirm_milestone_with_note` and
+    /// `confirm_milestone_with_bonus`. A non-zero `bonus` is paid out after
+    /// the milestone is confirmed (issue #777).
     fn confirm_milestone_internal(
         env: Env,
         company: Address,
         engagement_id: String,
         milestone_index: u32,
         note_hash: Option<String>,
+        bonus: i128,
     ) {
         Self::assert_not_paused(&env);
         Self::assert_function_not_paused(&env, FN_CONFIRM_MILESTONE);
@@ -807,6 +843,7 @@ impl HireSettleContract {
         if !Self::is_company_confirmer(&env, &company, &engagement.company) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
+        Self::assert_member_confirm_cap(&env, &company, &engagement, milestone_index);
 
         Self::confirm_milestone_core(
             &env,
@@ -816,6 +853,61 @@ impl HireSettleContract {
             &company,
             false,
             note_hash,
+        );
+
+        if bonus > 0 {
+            Self::pay_milestone_bonus(&env, &engagement_id, milestone_index, &company, bonus);
+        }
+    }
+
+    /// Issue #777: pay a performance bonus funded by the company alongside a
+    /// milestone confirmation. Runs after `confirm_milestone_core`, so the
+    /// milestone receipt already exists.
+    ///
+    /// The bonus is pulled from `company` and passes straight through: the
+    /// platform fee is collected, then the net goes to the recruiter side
+    /// (withholding applies). Escrow and `total_amount` are not touched.
+    fn pay_milestone_bonus(
+        env: &Env,
+        engagement_id: &String,
+        milestone_index: u32,
+        company: &Address,
+        bonus: i128,
+    ) {
+        let engagement = Self::get_engagement_internal(env, engagement_id);
+        let token_client = token::Client::new(env, &engagement.token);
+        token_client.transfer(company, &env.current_contract_address(), &bonus);
+
+        let effective_bps = Self::payout_fee_bps(env, engagement_id, &engagement);
+        let fee_amount = Self::platform_fee_amount(env, engagement_id, bonus, effective_bps);
+        if fee_amount > 0 {
+            Self::collect_platform_fee(
+                env,
+                &engagement,
+                engagement_id,
+                milestone_index,
+                fee_amount,
+            );
+        }
+        Self::distribute_recruiter_payout(
+            env,
+            &engagement,
+            bonus - fee_amount,
+            &token_client,
+            true,
+        );
+
+        let key = DataKey3::MilestoneReceipt(engagement_id.clone(), milestone_index);
+        let mut receipt: MilestoneReceipt = env.storage().persistent().get(&key).unwrap();
+        receipt.bonus = bonus;
+        env.storage().persistent().set(&key, &receipt);
+
+        env.events().publish(
+            (
+                Symbol::new(env, "milestone_bonus_paid"),
+                engagement_id.clone(),
+            ),
+            (milestone_index, bonus, fee_amount),
         );
     }
 
@@ -1685,6 +1777,7 @@ impl HireSettleContract {
             {
                 panic!("retention window has not elapsed — cannot confirm yet");
             }
+            Self::assert_member_confirm_cap(&env, &company, &engagement, idx);
             // Prerequisites must be done on-chain or included in this batch.
             for j in 0..m.prerequisites.len() {
                 let prereq_idx = m.prerequisites.get(j).unwrap();

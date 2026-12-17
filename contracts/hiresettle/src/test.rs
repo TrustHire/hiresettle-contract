@@ -202,6 +202,7 @@ fn default_config() -> EngagementConfig {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        department: None,
     }
 }
 
@@ -1434,6 +1435,7 @@ fn test_metadata_hash_present() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            department: None,
         },
     );
 
@@ -1504,6 +1506,7 @@ fn test_metadata_hash_empty_string_rejected() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            department: None,
         },
     );
 }
@@ -1543,6 +1546,7 @@ fn test_co_recruiter_60_40_split() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        department: None,
     };
 
     client.create_engagement(
@@ -1647,6 +1651,7 @@ fn test_split_bps_over_10000_rejected() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        department: None,
     };
 
     client.create_engagement(
@@ -1699,6 +1704,7 @@ fn test_co_recruiter_gets_remainder() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        department: None,
     };
 
     client.create_engagement(
@@ -1766,6 +1772,7 @@ fn test_co_recruiter_summary_fields() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        department: None,
     };
 
     client.create_engagement(
@@ -1822,6 +1829,7 @@ fn test_split_bps_10000_accepted() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        department: None,
     };
 
     client.create_engagement(
@@ -7794,6 +7802,7 @@ fn test_co_recruiter_split_with_platform_fee() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        department: None,
     };
 
     client.create_engagement(
@@ -8219,6 +8228,7 @@ fn test_co_recruiter_split_with_odd_percentage_remainder() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        department: None,
     };
 
     client.create_engagement(
@@ -9643,6 +9653,7 @@ fn test_split_amendment_applies_to_future_not_past() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            department: None,
         },
     );
 
@@ -9707,6 +9718,7 @@ fn test_split_amendment_proposer_cannot_accept() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            department: None,
         },
     );
     client.propose_split_amendment(&recruiter, &eng_id, &5_000);
@@ -9742,6 +9754,7 @@ fn test_split_amendment_expires() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            department: None,
         },
     );
     client.set_amendment_ttl(&company, &100);
@@ -14270,6 +14283,60 @@ fn test_company_disputer_member_cannot_confirm() {
     client.confirm_milestone(&member, &eng_id, &0);
 }
 
+/// Issue #780: a capped member's single confirmation above the cap panics.
+#[test]
+#[should_panic(expected = "MemberConfirmCapExceeded")]
+fn test_member_confirm_cap_blocks_single_confirm() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let member = Address::generate(&env);
+    let eng_id = String::from_str(&env, "CAP-1");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "CAP-1");
+
+    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer);
+    client.set_member_confirm_cap(&company, &member, &Some(1));
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://p"));
+    client.confirm_milestone(&member, &eng_id, &0);
+}
+
+/// Issue #780: batch confirmation evaluates each milestone against the cap.
+#[test]
+#[should_panic(expected = "MemberConfirmCapExceeded")]
+fn test_member_confirm_cap_blocks_batch_confirm() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let member = Address::generate(&env);
+    let eng_id = String::from_str(&env, "CAP-B");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "CAP-B");
+
+    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer);
+    client.set_member_confirm_cap(&company, &member, &Some(1));
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://p"));
+    client.batch_confirm_milestones(&member, &eng_id, &vec![&env, 0u32]);
+}
+
+/// Issue #780: a member within the cap confirms; removing the cap lifts it,
+/// and every cap change emits `member_confirm_cap_set`. The company itself is
+/// never capped.
+#[test]
+fn test_member_confirm_cap_allows_within_cap_and_company_uncapped() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let member = Address::generate(&env);
+    let eng_id = String::from_str(&env, "CAP-OK");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "CAP-OK");
+
+    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer);
+    client.set_member_confirm_cap(&company, &member, &Some(1));
+    assert!(has_event(&env, "member_confirm_cap_set"));
+    client.set_member_confirm_cap(&company, &member, &None);
+    client.set_member_confirm_cap(&company, &company, &Some(1));
+
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://p"));
+    client.confirm_milestone(&company, &eng_id, &0);
+    assert!(has_event(&env, "milestone_confirmed"));
+}
+
 /// Pausing `create_engagement` blocks only that entry point.
 #[test]
 fn test_function_pause_blocks_only_that_entry_point() {
@@ -15665,6 +15732,7 @@ fn test_fees_with_co_recruiter_split_distribution() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        department: None,
     };
 
     let eng_id = String::from_str(&env, "ENG-FEE-CO");
@@ -16062,6 +16130,355 @@ fn test_self_referencing_milestone_rejected() {
 // ============================================================
 // ADDITIONAL COMPREHENSIVE EDGE CASE TESTS
 // ============================================================
+
+// ============================================================
+// ISSUE #784 — RECRUITER SPECIALIZATION TAGS
+// ============================================================
+
+#[test]
+fn test_recruiter_specializations_index_tracks_updates() {
+    let (env, contract_id, _token_id, _company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let r1 = Address::generate(&env);
+    let r2 = Address::generate(&env);
+    let eng = Symbol::new(&env, "engineering");
+    let sales = Symbol::new(&env, "sales");
+    let ops = Symbol::new(&env, "ops");
+
+    assert_eq!(client.get_recruiter_specializations(&r1).len(), 0);
+    client.set_recruiter_specializations(&r1, &vec![&env, eng.clone(), ops.clone()]);
+    assert!(has_event(&env, "recruiter_specializations_set"));
+    client.set_recruiter_specializations(&r2, &vec![&env, eng.clone()]);
+    assert_eq!(
+        client.get_recruiter_specializations(&r1),
+        vec![&env, eng.clone(), ops.clone()]
+    );
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &false, &0, &10),
+        vec![&env, r1.clone(), r2.clone()]
+    );
+
+    // Replacing r1's tags drops it from `engineering` and `ops`, adds `sales`.
+    client.set_recruiter_specializations(&r1, &vec![&env, sales.clone()]);
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &false, &0, &10),
+        vec![&env, r2.clone()]
+    );
+    assert_eq!(
+        client.get_recruiters_by_specialization(&ops, &false, &0, &10).len(),
+        0
+    );
+    assert_eq!(
+        client.get_recruiters_by_specialization(&sales, &false, &0, &10),
+        vec![&env, r1.clone()]
+    );
+
+    // Re-setting an existing tag must not duplicate the index entry.
+    client.set_recruiter_specializations(&r2, &vec![&env, eng.clone()]);
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &false, &0, &10),
+        vec![&env, r2.clone()]
+    );
+
+    // Clearing removes the recruiter from every index entry.
+    client.set_recruiter_specializations(&r2, &Vec::new(&env));
+    assert_eq!(client.get_recruiter_specializations(&r2).len(), 0);
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &false, &0, &10).len(),
+        0
+    );
+}
+
+#[test]
+fn test_recruiter_specializations_verified_filter_and_paging() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let r1 = Address::generate(&env);
+    let r2 = Address::generate(&env);
+    let r3 = Address::generate(&env);
+    let eng = Symbol::new(&env, "engineering");
+    for r in [&r1, &r2, &r3] {
+        client.set_recruiter_specializations(r, &vec![&env, eng.clone()]);
+    }
+    // Only r1 and r3 are verified; `company` is the admin set up by setup().
+    client.set_recruiter_verified(&company, &r1, &true);
+    client.set_recruiter_verified(&company, &r3, &true);
+
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &true, &0, &10),
+        vec![&env, r1.clone(), r3.clone()]
+    );
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &false, &0, &10),
+        vec![&env, r1.clone(), r2.clone(), r3.clone()]
+    );
+
+    // Paging over the unfiltered index.
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &false, &1, &1),
+        vec![&env, r2.clone()]
+    );
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &false, &3, &1).len(),
+        0
+    );
+    // Paging applies after the verified filter.
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &true, &1, &1),
+        vec![&env, r3.clone()]
+    );
+    // A zero page size returns nothing.
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &false, &0, &0).len(),
+        0
+    );
+
+    // Revoking a badge removes the recruiter from the verified-only view.
+    client.set_recruiter_verified(&company, &r1, &false);
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &true, &0, &10),
+        vec![&env, r3.clone()]
+    );
+}
+
+#[test]
+fn test_recruiter_specializations_limits_rejected() {
+    let (env, contract_id, _token_id, _company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eng = Symbol::new(&env, "engineering");
+
+    let nine = vec![
+        &env,
+        Symbol::new(&env, "t0"),
+        Symbol::new(&env, "t1"),
+        Symbol::new(&env, "t2"),
+        Symbol::new(&env, "t3"),
+        Symbol::new(&env, "t4"),
+        Symbol::new(&env, "t5"),
+        Symbol::new(&env, "t6"),
+        Symbol::new(&env, "t7"),
+        Symbol::new(&env, "t8"),
+    ];
+    assert!(client
+        .try_set_recruiter_specializations(&recruiter, &nine)
+        .is_err());
+
+    let dup = vec![&env, eng.clone(), eng.clone()];
+    assert!(client
+        .try_set_recruiter_specializations(&recruiter, &dup)
+        .is_err());
+
+    // Rejected updates leave stored tags and the index untouched.
+    assert_eq!(client.get_recruiter_specializations(&recruiter).len(), 0);
+    assert_eq!(
+        client.get_recruiters_by_specialization(&eng, &false, &0, &10).len(),
+        0
+    );
+}
+
+// ============================================================
+// ISSUE #782 — COMPANY DEPARTMENT BUDGETS
+// ============================================================
+
+fn dept_config(env: &Env, department: Option<&str>) -> EngagementConfig {
+    let mut cfg = default_config();
+    cfg.department = department.map(|d| String::from_str(env, d));
+    cfg
+}
+
+#[test]
+fn test_department_budget_tracks_usage_and_caps_topups() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let dept = String::from_str(&env, "Engineering");
+    client.set_department_budget(&company, &dept, &token_id, &1_500_000_000);
+
+    let eng_id = create_standard_engagement_with_config(
+        &env,
+        &client,
+        &token_id,
+        &company,
+        &recruiter,
+        &arbiter,
+        "ENG-DEPT-1",
+        dept_config(&env, Some("Engineering")),
+    );
+    assert_eq!(client.get_engagement(&eng_id).department, Some(dept.clone()));
+    assert_eq!(client.get_department_usage(&company, &dept, &token_id), 1_000_000_000);
+
+    client.top_up_escrow(&company, &eng_id, &500_000_000);
+    assert_eq!(client.get_department_usage(&company, &dept, &token_id), 1_500_000_000);
+
+    // Anything beyond the cap is rejected and leaves usage untouched.
+    assert!(client.try_top_up_escrow(&company, &eng_id, &1).is_err());
+    assert_eq!(client.get_department_usage(&company, &dept, &token_id), 1_500_000_000);
+}
+
+#[test]
+#[should_panic(expected = "DepartmentBudgetExceeded")]
+fn test_department_budget_rejects_creation_over_cap() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_department_budget(
+        &company,
+        &String::from_str(&env, "Sales"),
+        &token_id,
+        &1_500_000_000,
+    );
+    create_standard_engagement_with_config(
+        &env,
+        &client,
+        &token_id,
+        &company,
+        &recruiter,
+        &arbiter,
+        "ENG-SALES-1",
+        dept_config(&env, Some("Sales")),
+    );
+    // A second 1_000_000_000 engagement would push the department to 2_000_000_000.
+    create_standard_engagement_with_config(
+        &env,
+        &client,
+        &token_id,
+        &company,
+        &recruiter,
+        &arbiter,
+        "ENG-SALES-2",
+        dept_config(&env, Some("Sales")),
+    );
+}
+
+#[test]
+fn test_department_budget_freed_by_release() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let dept = String::from_str(&env, "Ops");
+    client.set_department_budget(&company, &dept, &token_id, &1_000_000_000);
+
+    let eng_id = create_standard_engagement_with_config(
+        &env,
+        &client,
+        &token_id,
+        &company,
+        &recruiter,
+        &arbiter,
+        "ENG-OPS-1",
+        dept_config(&env, Some("Ops")),
+    );
+    assert_eq!(client.get_department_usage(&company, &dept, &token_id), 1_000_000_000);
+    // Cap is full, so further funding fails.
+    assert!(client.try_top_up_escrow(&company, &eng_id, &1).is_err());
+
+    // Releasing a milestone pays out escrow, which frees department budget.
+    client.submit_proof(
+        &recruiter,
+        &eng_id,
+        &0,
+        &String::from_str(&env, "ipfs://QmOfferLetter123"),
+    );
+    client.confirm_milestone(&company, &eng_id, &0);
+    let usage = client.get_department_usage(&company, &dept, &token_id);
+    assert!(usage < 1_000_000_000);
+    assert_eq!(usage, client.get_escrow_balance(&eng_id));
+
+    client.top_up_escrow(&company, &eng_id, &(1_000_000_000 - usage));
+    assert_eq!(client.get_department_usage(&company, &dept, &token_id), 1_000_000_000);
+}
+
+#[test]
+fn test_department_is_optional() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let dept = String::from_str(&env, "Finance");
+    // A zero cap blocks department-tagged funding, but untagged engagements ignore it.
+    client.set_department_budget(&company, &dept, &token_id, &0);
+
+    let eng_id = create_standard_engagement_with_config(
+        &env,
+        &client,
+        &token_id,
+        &company,
+        &recruiter,
+        &arbiter,
+        "ENG-NODEPT",
+        dept_config(&env, None),
+    );
+    assert_eq!(client.get_engagement(&eng_id).department, None);
+    assert_eq!(client.get_escrow_balance(&eng_id), 1_000_000_000);
+    assert_eq!(client.get_department_usage(&company, &dept, &token_id), 0);
+}
+
+// ============================================================
+// ISSUE #777 — PERFORMANCE BONUS ON MILESTONE CONFIRMATION
+// ============================================================
+
+#[test]
+fn test_confirm_milestone_with_bonus_pays_recruiter_and_records_receipt() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    let eng_id = String::from_str(&env, "BONUS-1");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "BONUS-1");
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://proof"));
+
+    let total_before = client.get_engagement(&eng_id).total_amount;
+    let company_before = token_client.balance(&company);
+    let bonus: i128 = 50_000_000;
+
+    client.confirm_milestone_with_bonus(&company, &eng_id, &0, &bonus);
+
+    // Recruiter receives the milestone payment plus the bonus (no fee configured).
+    assert_eq!(token_client.balance(&recruiter), 300_000_000 + bonus);
+    assert_eq!(token_client.balance(&company), company_before - bonus);
+
+    // The bonus does not alter the agreed total or the escrow invariants.
+    let engagement = client.get_engagement(&eng_id);
+    assert_eq!(engagement.total_amount, total_before);
+    assert_eq!(engagement.released_amount, 300_000_000);
+    assert!(client.check_escrow_invariants(&eng_id).ok);
+
+    let receipt = client.get_milestone_receipt(&eng_id, &0).unwrap();
+    assert_eq!(receipt.payment, 300_000_000);
+    assert_eq!(receipt.bonus, bonus);
+    assert_eq!(receipt.confirmed_by, Some(company.clone()));
+
+    let mut found = false;
+    for (_, topics, data) in env.events().all().iter() {
+        let topic: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
+        if topic == Symbol::new(&env, "milestone_bonus_paid") {
+            let (idx, amount, fee): (u32, i128, i128) = data.try_into_val(&env).unwrap();
+            assert_eq!(idx, 0);
+            assert_eq!(amount, bonus);
+            assert_eq!(fee, 0);
+            found = true;
+        }
+    }
+    assert!(found, "milestone_bonus_paid not emitted");
+}
+
+#[test]
+fn test_plain_confirm_records_zero_bonus_and_no_bonus_event() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eng_id = String::from_str(&env, "BONUS-2");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "BONUS-2");
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://proof"));
+    client.confirm_milestone(&company, &eng_id, &0);
+
+    assert!(!has_event(&env, "milestone_bonus_paid"));
+    assert_eq!(client.get_milestone_receipt(&eng_id, &0).unwrap().bonus, 0);
+}
+
+#[test]
+#[should_panic(expected = "bonus must be greater than zero")]
+fn test_confirm_milestone_with_bonus_rejects_non_positive_bonus() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eng_id = String::from_str(&env, "BONUS-3");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "BONUS-3");
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://proof"));
+    client.confirm_milestone_with_bonus(&company, &eng_id, &0, &0);
+}
 
 // ============================================================
 // ADDITIONAL COMPREHENSIVE TESTS (Second Set)

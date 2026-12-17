@@ -1,7 +1,7 @@
 //! Contract enums (`#[contracttype]`), including the `DataKey`/`DataKey2`
 //! storage key space.
 
-use soroban_sdk::{contracttype, Address, BytesN, String};
+use soroban_sdk::{contracttype, Address, BytesN, String, Symbol};
 
 /// Lifecycle state of a single milestone.
 #[contracttype]
@@ -767,6 +767,24 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
+    /// Job-category specialization tags a recruiter has set (issue #784).
+    RecruiterSpecializations(Address),
+    /// Recruiters currently tagged with a specialization, in first-tagged
+    /// order (issue #784).
+    SpecializationIndex(Symbol),
+    /// Escrow cap for (company, department, token) set by
+    /// `set_department_budget` (issue #782). Absent ⇒ uncapped.
+    DepartmentBudget(Address, String, Address),
+    /// Live escrow currently held for (company, department, token) (issue #782),
+    /// maintained by `adjust_escrow` so releases and refunds free budget.
+    DepartmentUsage(Address, String, Address),
+    /// The (company, department) an engagement was charged against (issue #782).
+    /// Absent ⇒ the engagement has no department.
+    EngagementDepartment(String),
+    /// Per-member cap, in stroops, on the gross a team member may confirm in
+    /// one milestone (issue #780). Absent ⇒ uncapped. The company and its
+    /// co-signer are never capped.
+    MemberConfirmCap(Address, Address),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).
