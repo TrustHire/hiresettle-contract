@@ -17,6 +17,7 @@ impl HireSettleContract {
     /// - `"unauthorized"` — caller is not the engagement's company or co-signer.
     /// - `"EngagementNotCompleted"` — the engagement is not `Completed`.
     /// - `"AlreadyRated"` — this engagement has already been rated.
+    /// - `"RatingWindowClosed"` — the admin rating window has elapsed since completion.
     ///
     /// # Events
     /// Emits `("recruiter_rated", engagement_id)` with `(recruiter, stars)`.
@@ -72,6 +73,22 @@ impl HireSettleContract {
 
         if engagement.status != EngagementStatus::Completed {
             panic!("EngagementNotCompleted");
+        }
+
+        // ISSUE #768 — the rating window runs from the completion ledger.
+        // Engagements completed before the window existed have no marker and
+        // stay ratable, so the window never locks out pre-existing engagements.
+        let window = Self::get_rating_window_ledgers_internal(&env);
+        if window > 0 {
+            if let Some(completed_at) = env
+                .storage()
+                .persistent()
+                .get::<_, u32>(&DataKey3::EngagementCompletedAt(engagement_id.clone()))
+            {
+                if env.ledger().sequence() > completed_at.saturating_add(window) {
+                    panic!("RatingWindowClosed");
+                }
+            }
         }
 
         let rated_key = DataKey2::EngagementRated(engagement_id.clone());
@@ -232,6 +249,37 @@ impl HireSettleContract {
             (Symbol::new(&env, "rating_responded"), engagement_id),
             (engagement.recruiter, response_hash),
         );
+    }
+
+    // ----------------------------------------------------------
+    // ISSUE #768 — RATING SUBMISSION WINDOW
+    // ----------------------------------------------------------
+
+    /// Admin sets how many ledgers after completion a company may still rate
+    /// the recruiter. `0` disables the window (unlimited). Existing ratings
+    /// are unaffected; the window only gates future rating submissions.
+    pub fn set_rating_window_ledgers(env: Env, admin: Address, window_ledgers: u32) {
+        Self::assert_admin(&env, &admin);
+        env.storage().instance().set(
+            &DataKey::Config(ConfigKey::RatingWindowLedgers),
+            &window_ledgers,
+        );
+        env.events().publish(
+            (Symbol::new(&env, "rating_window_set"),),
+            window_ledgers,
+        );
+    }
+
+    /// Return the configured rating window in ledgers (`0` ⇒ unlimited).
+    pub fn get_rating_window_ledgers(env: Env) -> u32 {
+        Self::get_rating_window_ledgers_internal(&env)
+    }
+
+    pub(crate) fn get_rating_window_ledgers_internal(env: &Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::RatingWindowLedgers))
+            .unwrap_or(0)
     }
 
     /// Return the rating recorded for `engagement_id` together with the

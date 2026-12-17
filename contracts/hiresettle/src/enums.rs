@@ -271,6 +271,9 @@ pub enum ConfigKey {
     /// Per-token maximum allowed outflow in stroops (issue #690); an absent
     /// entry means unlimited (no breaker).
     TokenOutflowLimits,
+    /// Ledgers after an engagement completes during which its company may
+    /// rate the recruiter (issue #768). `0` (the default) ⇒ unlimited.
+    RatingWindowLedgers,
 }
 
 /// Role of a company team member (issue #575): which company-gated actions
@@ -709,6 +712,10 @@ pub enum DataKey3 {
     /// Rolling-window outflow accumulator for the per-token circuit breaker
     /// (issue #690).
     TokenCircuitBreaker(Address),
+    /// Ledger at which an engagement reached `Completed`, anchoring the
+    /// rating window (issue #768). Absent for engagements completed before
+    /// the window was introduced.
+    EngagementCompletedAt(String),
 }
 
 /// Third overflow storage key space: [`DataKey3`] would otherwise exceed the

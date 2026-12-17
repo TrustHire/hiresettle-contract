@@ -15482,8 +15482,8 @@ fn test_cancel_with_reason_wrong_recruiter_rejected() {
 // ISSUE #685 — PUBLIC RATING RESPONSE
 // ============================================================
 
-/// Drive a standard engagement to `Completed` and rate it with `stars`.
-fn complete_and_rate(
+/// Drive a standard engagement to `Completed` without rating it.
+fn complete_only(
     env: &Env,
     client: &HireSettleContractClient,
     token_id: &Address,
@@ -15491,7 +15491,6 @@ fn complete_and_rate(
     recruiter: &Address,
     arbiter: &Address,
     id: &str,
-    stars: u32,
 ) -> String {
     let eng_id = String::from_str(env, id);
     create_standard_engagement(env, client, token_id, company, recruiter, arbiter, id);
@@ -15510,6 +15509,21 @@ fn complete_and_rate(
     client.unlock_milestone(&eng_id, &2);
     client.submit_proof(recruiter, &eng_id, &2, &String::from_str(env, "ipfs://90d"));
     client.confirm_milestone(company, &eng_id, &2);
+    eng_id
+}
+
+/// Drive a standard engagement to `Completed` and rate it with `stars`.
+fn complete_and_rate(
+    env: &Env,
+    client: &HireSettleContractClient,
+    token_id: &Address,
+    company: &Address,
+    recruiter: &Address,
+    arbiter: &Address,
+    id: &str,
+    stars: u32,
+) -> String {
+    let eng_id = complete_only(env, client, token_id, company, recruiter, arbiter, id);
     client.rate_recruiter(company, &eng_id, &stars);
     eng_id
 }
@@ -15622,6 +15636,76 @@ fn test_rating_response_rejects_empty_hash() {
         &env, &client, &token_id, &company, &recruiter, &arbiter, "RSP-6", 1,
     );
     client.respond_to_rating(&recruiter, &eng_id, &String::from_str(&env, ""));
+}
+
+// ============================================================
+// ISSUE #768 — RATING SUBMISSION WINDOW
+// ============================================================
+
+#[test]
+fn test_rating_window_default_is_unlimited() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    assert_eq!(client.get_rating_window_ledgers(), 0);
+    let eng_id = complete_only(&env, &client, &token_id, &company, &recruiter, &arbiter, "RW-0");
+    advance_ledger(&env, 100 * 17_280);
+    client.rate_recruiter(&company, &eng_id, &4);
+    assert_eq!(client.get_recruiter_rating(&recruiter).unwrap().rating_count, 1);
+}
+
+#[test]
+fn test_rating_window_measured_from_completion_ledger() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_rating_window_ledgers(&company, &100);
+    assert_eq!(client.get_rating_window_ledgers(), 100);
+    // Creation to completion takes ~91 days, far beyond the 100-ledger window,
+    // yet the rating is still accepted because the window starts at completion.
+    let eng_id = complete_only(&env, &client, &token_id, &company, &recruiter, &arbiter, "RW-1");
+    advance_ledger(&env, 100);
+    client.rate_recruiter(&company, &eng_id, &5);
+    assert_eq!(client.get_recruiter_rating(&recruiter).unwrap().total_stars, 5);
+}
+
+#[test]
+#[should_panic(expected = "RatingWindowClosed")]
+fn test_rating_window_closed_after_completion_ledgers() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_rating_window_ledgers(&company, &100);
+    let eng_id = complete_only(&env, &client, &token_id, &company, &recruiter, &arbiter, "RW-2");
+    advance_ledger(&env, 101);
+    client.rate_recruiter(&company, &eng_id, &3);
+}
+
+#[test]
+#[should_panic(expected = "RatingWindowClosed")]
+fn test_rating_with_review_respects_window() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_rating_window_ledgers(&company, &100);
+    let eng_id = complete_only(&env, &client, &token_id, &company, &recruiter, &arbiter, "RW-3");
+    advance_ledger(&env, 101);
+    client.rate_recruiter_with_review(
+        &company,
+        &eng_id,
+        &3,
+        &String::from_str(&env, "ipfs://review"),
+    );
+}
+
+#[test]
+fn test_existing_ratings_unaffected_by_window_change() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eng_id = complete_and_rate(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "RW-4", 4,
+    );
+    client.set_rating_window_ledgers(&company, &1);
+    advance_ledger(&env, 1_000);
+    let detail = client.get_rating_detail(&eng_id).unwrap();
+    assert_eq!(detail.stars, 4);
+    assert_eq!(client.get_recruiter_rating(&recruiter).unwrap().total_stars, 4);
 }
 
 // ============================================================
