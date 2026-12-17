@@ -37,6 +37,11 @@ pub(crate) const MAX_HOLD_REASON_LEN: u32 = 128;
 pub(crate) const MAX_INVOICE_REF_LEN: u32 = 64;
 /// Maximum length (in characters) of an engagement external reference (issue #572).
 pub(crate) const MAX_EXTERNAL_REF_LEN: u32 = 64;
+/// Maximum length, in bytes, of a promo code redeemed at `create_engagement` (issue #759).
+pub(crate) const MAX_PROMO_CODE_LEN: u32 = 64;
+/// Default cap on the referral and promo discounts combined, in bps (issue #759).
+/// Equal to the max platform fee, so it never trims an existing referral discount.
+pub(crate) const DEFAULT_MAX_STACKED_DISCOUNT_BPS: u32 = MAX_PLATFORM_FEE_BPS;
 pub(crate) const DEFAULT_MIN_ENGAGEMENT_AMOUNT: i128 = 100_000; // 0.01 USDC
 pub(crate) const DEFAULT_CONFIRM_WINDOW_LEDGERS: u32 = 86_400; // ~5 days
 pub(crate) const DEFAULT_DISPUTE_WINDOW_LEDGERS: u32 = 51_840; // ~3 days

@@ -730,6 +730,37 @@ impl HireSettleContract {
             Self::escrow_co_recruiter_bond(&env, &engagement_id, co_recruiter, &token, bond_amount);
         }
 
+        // Issue #759: redeem an optional promo code. The usage check and the
+        // increment happen in this one transaction, so a panic rolls back both
+        // and the cap cannot be overrun.
+        if let Some(ref code) = config.promo_code {
+            let code_key = DataKey4::PromoCode(Self::hash_promo_code(&env, code));
+            let mut promo: PromoCode = env
+                .storage()
+                .persistent()
+                .get(&code_key)
+                .unwrap_or_else(|| panic!("InvalidPromoCode"));
+            if promo.expiry_ledger != 0 && current_ledger >= promo.expiry_ledger {
+                panic!("PromoCodeExpired");
+            }
+            if promo.uses >= promo.max_uses {
+                panic!("PromoCodeExhausted");
+            }
+            promo.uses += 1;
+            env.storage().persistent().set(&code_key, &promo);
+            env.storage()
+                .persistent()
+                .extend_ttl(&code_key, 100_000, 6_300_000);
+
+            let discount_key = DataKey4::EngagementPromoDiscount(engagement_id.clone());
+            env.storage()
+                .persistent()
+                .set(&discount_key, &promo.discount_bps);
+            env.storage()
+                .persistent()
+                .extend_ttl(&discount_key, 100_000, 6_300_000);
+        }
+
         let engagement = Engagement {
             id: engagement_id.clone(),
             company: company.clone(),

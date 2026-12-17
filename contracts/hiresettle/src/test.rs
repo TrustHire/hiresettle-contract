@@ -192,6 +192,7 @@ fn default_config() -> EngagementConfig {
         insured: false,
         fund_from_pool: false,
         snapshot_fee_tier: false,
+        promo_code: None,
         co_recruiter_bond_amount: None,
         pull_payouts: false,
         require_recruiter_acceptance: false,
@@ -1424,6 +1425,7 @@ fn test_metadata_hash_present() {
             insured: false,
         fund_from_pool: false,
             snapshot_fee_tier: false,
+            promo_code: None,
             co_recruiter_bond_amount: None,
             pull_payouts: false,
             require_recruiter_acceptance: false,
@@ -1494,6 +1496,7 @@ fn test_metadata_hash_empty_string_rejected() {
             insured: false,
         fund_from_pool: false,
             snapshot_fee_tier: false,
+            promo_code: None,
             co_recruiter_bond_amount: None,
             pull_payouts: false,
             require_recruiter_acceptance: false,
@@ -1533,6 +1536,7 @@ fn test_co_recruiter_60_40_split() {
         insured: false,
         fund_from_pool: false,
         snapshot_fee_tier: false,
+        promo_code: None,
         co_recruiter_bond_amount: None,
         pull_payouts: false,
         require_recruiter_acceptance: false,
@@ -1637,6 +1641,7 @@ fn test_split_bps_over_10000_rejected() {
         insured: false,
         fund_from_pool: false,
         snapshot_fee_tier: false,
+        promo_code: None,
         co_recruiter_bond_amount: None,
         pull_payouts: false,
         require_recruiter_acceptance: false,
@@ -1689,6 +1694,7 @@ fn test_co_recruiter_gets_remainder() {
         insured: false,
         fund_from_pool: false,
         snapshot_fee_tier: false,
+        promo_code: None,
         co_recruiter_bond_amount: None,
         pull_payouts: false,
         require_recruiter_acceptance: false,
@@ -1756,6 +1762,7 @@ fn test_co_recruiter_summary_fields() {
         insured: false,
         fund_from_pool: false,
         snapshot_fee_tier: false,
+        promo_code: None,
         co_recruiter_bond_amount: None,
         pull_payouts: false,
         require_recruiter_acceptance: false,
@@ -1812,6 +1819,7 @@ fn test_split_bps_10000_accepted() {
         insured: false,
         fund_from_pool: false,
         snapshot_fee_tier: false,
+        promo_code: None,
         co_recruiter_bond_amount: None,
         pull_payouts: false,
         require_recruiter_acceptance: false,
@@ -7784,6 +7792,7 @@ fn test_co_recruiter_split_with_platform_fee() {
         insured: false,
         fund_from_pool: false,
         snapshot_fee_tier: false,
+        promo_code: None,
         co_recruiter_bond_amount: None,
         pull_payouts: false,
         require_recruiter_acceptance: false,
@@ -8209,6 +8218,7 @@ fn test_co_recruiter_split_with_odd_percentage_remainder() {
         insured: false,
         fund_from_pool: false,
         snapshot_fee_tier: false,
+        promo_code: None,
         co_recruiter_bond_amount: None,
         pull_payouts: false,
         require_recruiter_acceptance: false,
@@ -9633,6 +9643,7 @@ fn test_split_amendment_applies_to_future_not_past() {
             insured: false,
         fund_from_pool: false,
             snapshot_fee_tier: false,
+            promo_code: None,
             co_recruiter_bond_amount: None,
             pull_payouts: false,
             require_recruiter_acceptance: false,
@@ -9697,6 +9708,7 @@ fn test_split_amendment_proposer_cannot_accept() {
             insured: false,
         fund_from_pool: false,
             snapshot_fee_tier: false,
+            promo_code: None,
             co_recruiter_bond_amount: None,
             pull_payouts: false,
             require_recruiter_acceptance: false,
@@ -9732,6 +9744,7 @@ fn test_split_amendment_expires() {
             insured: false,
         fund_from_pool: false,
             snapshot_fee_tier: false,
+            promo_code: None,
             co_recruiter_bond_amount: None,
             pull_payouts: false,
             require_recruiter_acceptance: false,
@@ -11175,6 +11188,131 @@ fn test_fee_tier_snapshot_composes_with_referral_discount() {
     // Snapshot 300 bps − live 100 bps discount = 200 bps of 1B.
     assert_eq!(token_client.balance(&treasury), 20_000_000);
     assert_eq!(token_client.balance(&recruiter), 980_000_000);
+}
+
+// ============================================================
+// ISSUE #759 — PROMO-CODE FEE DISCOUNTS
+// ============================================================
+
+/// Registers `code` by its sha256 hash, as marketing would off-chain.
+fn register_promo(
+    env: &Env,
+    client: &HireSettleContractClient,
+    admin: &Address,
+    code: &str,
+    discount_bps: u32,
+    max_uses: u32,
+    expiry_ledger: u32,
+) {
+    let hash = env
+        .crypto()
+        .sha256(&soroban_sdk::Bytes::from_slice(env, code.as_bytes()))
+        .to_bytes();
+    client.register_promo_code(admin, &hash, &discount_bps, &max_uses, &expiry_ledger);
+}
+
+fn promo_config(env: &Env, code: &str) -> EngagementConfig {
+    let mut cfg = default_config();
+    cfg.promo_code = Some(String::from_str(env, code));
+    cfg
+}
+
+#[test]
+fn test_promo_code_discounts_platform_fee() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    let treasury = Address::generate(&env);
+    client.set_platform_fee(&company, &500, &treasury);
+    register_promo(&env, &client, &company, "SPRING", 200, 5, 0);
+
+    create_single_milestone_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PROMO-1",
+        promo_config(&env, "SPRING"),
+    );
+    submit_and_confirm_placement(&env, &client, &company, &recruiter, "ENG-PROMO-1");
+
+    // 500 bps fee − 200 bps promo = 300 bps of 1B.
+    assert_eq!(token_client.balance(&treasury), 30_000_000);
+    assert_eq!(token_client.balance(&recruiter), 970_000_000);
+}
+
+#[test]
+fn test_promo_stacks_with_referral_up_to_admin_cap() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    let treasury = Address::generate(&env);
+    client.set_platform_fee(&company, &500, &treasury);
+    let referrer = Address::generate(&env);
+    client.add_referrer(&company, &referrer);
+    client.set_referral_discount_bps(&company, &100);
+    client.set_max_stacked_discount_bps(&company, &250);
+    assert_eq!(client.get_max_stacked_discount_bps(), 250);
+    register_promo(&env, &client, &company, "STACK", 200, 5, 0);
+
+    let mut cfg = promo_config(&env, "STACK");
+    cfg.referrer = Some(referrer);
+    create_single_milestone_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PROMO-2", cfg,
+    );
+    submit_and_confirm_placement(&env, &client, &company, &recruiter, "ENG-PROMO-2");
+
+    // 100 referral + 200 promo = 300, capped at 250 → 500 − 250 = 250 bps.
+    assert_eq!(token_client.balance(&treasury), 25_000_000);
+    assert_eq!(token_client.balance(&recruiter), 975_000_000);
+}
+
+#[test]
+#[should_panic(expected = "PromoCodeExhausted")]
+fn test_promo_code_exhausted_panics() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    register_promo(&env, &client, &company, "ONCE", 100, 1, 0);
+
+    create_single_milestone_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PROMO-3",
+        promo_config(&env, "ONCE"),
+    );
+    create_single_milestone_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PROMO-4",
+        promo_config(&env, "ONCE"),
+    );
+}
+
+#[test]
+#[should_panic(expected = "PromoCodeExpired")]
+fn test_expired_promo_code_panics() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    // Expiry at the current ledger means the code is already expired.
+    let now = env.ledger().sequence();
+    register_promo(&env, &client, &company, "OLD", 100, 5, now);
+
+    create_single_milestone_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PROMO-5",
+        promo_config(&env, "OLD"),
+    );
+}
+
+#[test]
+#[should_panic(expected = "InvalidPromoCode")]
+fn test_unknown_promo_code_panics() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    create_single_milestone_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PROMO-6",
+        promo_config(&env, "NOPE"),
+    );
+}
+
+#[test]
+#[should_panic(expected = "PromoCodeExists")]
+fn test_duplicate_promo_registration_panics() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    register_promo(&env, &client, &company, "DUP", 100, 5, 0);
+    register_promo(&env, &client, &company, "DUP", 100, 50, 0);
 }
 
 // ============================================================
@@ -15655,6 +15793,7 @@ fn test_fees_with_co_recruiter_split_distribution() {
         insured: false,
         fund_from_pool: false,
         snapshot_fee_tier: false,
+        promo_code: None,
         co_recruiter_bond_amount: None,
         pull_payouts: false,
         require_recruiter_acceptance: false,

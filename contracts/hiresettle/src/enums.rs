@@ -767,6 +767,12 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
+    /// Registered promo code keyed by `sha256(code)` (issue #759).
+    PromoCode(BytesN<32>),
+    /// Promo discount in bps redeemed by an engagement at creation (issue #759).
+    EngagementPromoDiscount(String),
+    /// Admin cap on the referral and promo discounts combined, in bps (issue #759).
+    MaxStackedDiscountBps,
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

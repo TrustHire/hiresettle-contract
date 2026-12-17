@@ -659,6 +659,78 @@ impl HireSettleContract {
             .unwrap_or(0u32)
     }
 
+    /// Admin registers a promo code (issue #759) by its `sha256` hash, so the
+    /// plaintext code is never stored. `discount_bps` is the platform-fee
+    /// discount it grants, `max_uses` caps redemptions and `expiry_ledger` is
+    /// the first ledger at which it stops working (`0` never expires).
+    /// Codes cannot be re-registered, so a redemption count cannot be reset.
+    ///
+    /// # Panics
+    /// - `"discount too high"` — `discount_bps` exceeds 500.
+    /// - `"InvalidPromoMaxUses"` — `max_uses` is 0.
+    /// - `"PromoCodeExists"` — `code_hash` is already registered.
+    pub fn register_promo_code(
+        env: Env,
+        admin: Address,
+        code_hash: BytesN<32>,
+        discount_bps: u32,
+        max_uses: u32,
+        expiry_ledger: u32,
+    ) {
+        Self::assert_not_paused(&env);
+        Self::assert_admin(&env, &admin);
+        if discount_bps > MAX_PLATFORM_FEE_BPS {
+            panic!("discount too high");
+        }
+        if max_uses == 0 {
+            panic!("InvalidPromoMaxUses");
+        }
+        let key = DataKey4::PromoCode(code_hash.clone());
+        if env.storage().persistent().has(&key) {
+            panic!("PromoCodeExists");
+        }
+        let promo = PromoCode {
+            discount_bps,
+            max_uses,
+            uses: 0,
+            expiry_ledger,
+        };
+        env.storage().persistent().set(&key, &promo);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+        env.events().publish(
+            (Symbol::new(&env, "promo_code_registered"),),
+            (code_hash, discount_bps, max_uses, expiry_ledger),
+        );
+    }
+
+    /// Admin sets the cap, in basis points, on the referral and promo
+    /// discounts combined (issue #759). Defaults to 500, the max platform fee.
+    ///
+    /// # Panics
+    /// - `"discount too high"` — `bps` exceeds 500.
+    pub fn set_max_stacked_discount_bps(env: Env, admin: Address, bps: u32) {
+        Self::assert_not_paused(&env);
+        Self::assert_admin(&env, &admin);
+        if bps > MAX_PLATFORM_FEE_BPS {
+            panic!("discount too high");
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey4::MaxStackedDiscountBps, &bps);
+        env.events()
+            .publish((Symbol::new(&env, "max_stacked_discount_set"),), bps);
+    }
+
+    /// Return the cap on referral and promo discounts combined, in basis points.
+    pub fn get_max_stacked_discount_bps(env: Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::MaxStackedDiscountBps)
+            .unwrap_or(DEFAULT_MAX_STACKED_DISCOUNT_BPS)
+    }
+
     /// Admin sets fee tiers that scale the platform fee down for larger
     /// engagements (issue #250). Each tier specifies a `threshold`
     /// (minimum `total_amount`) and the `bps` rate that applies. Tiers
