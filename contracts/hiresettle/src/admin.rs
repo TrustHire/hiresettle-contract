@@ -1345,6 +1345,7 @@ impl HireSettleContract {
 
         Self::decrement_company_active_count(&env, &engagement.company);
         Self::settle_bonds(&env, &engagement);
+        Self::release_exclusive_mandate(&env, &engagement, &engagement_id);
 
         env.storage()
             .persistent()

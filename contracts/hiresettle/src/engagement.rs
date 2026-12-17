@@ -531,6 +531,18 @@ impl HireSettleContract {
             Self::validate_external_ref(&env, &company, external_ref);
         }
 
+        // Issue #750: an active exclusive mandate on (company, job_title) blocks
+        // every other recruiter. Open offers have no bound recruiter yet, so
+        // they are blocked too while a mandate is active.
+        if let Some(mandate) = Self::active_exclusive_mandate(&env, &company, &job_title) {
+            if open_offer || mandate.recruiter != recruiter {
+                panic!("ExclusiveMandateActive");
+            }
+        }
+        if open_offer && config.exclusive_until_ledger.is_some() {
+            panic!("ExclusiveMandateOpenOffer");
+        }
+
         // Issue #56: validate co-recruiter split basis points.
         if config.recruiter_split_bps > FULL_SPLIT_BPS {
             panic!("InvalidSplitBps");
@@ -785,6 +797,20 @@ impl HireSettleContract {
             Self::index_external_ref(&env, &company, external_ref, &engagement_id);
             let key = DataKey4::EngagementExternalRef(engagement_id.clone());
             env.storage().persistent().set(&key, external_ref);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
+        }
+
+        // Issue #750: record the exclusive mandate on (company, job_title).
+        if let Some(exclusive_until_ledger) = config.exclusive_until_ledger {
+            let key = DataKey4::ExclusiveMandate(company.clone(), engagement.job_title.clone());
+            let mandate = ExclusiveMandate {
+                recruiter: engagement.recruiter.clone(),
+                until_ledger: exclusive_until_ledger,
+                engagement_id: engagement_id.clone(),
+            };
+            env.storage().persistent().set(&key, &mandate);
             env.storage()
                 .persistent()
                 .extend_ttl(&key, 100_000, 6_300_000);
@@ -1060,6 +1086,7 @@ impl HireSettleContract {
 
         Self::decrement_company_active_count(&env, &engagement.company);
         Self::settle_bonds(&env, &engagement);
+        Self::release_exclusive_mandate(&env, &engagement, &engagement_id);
 
         env.events().publish(
             (
@@ -1486,6 +1513,7 @@ impl HireSettleContract {
 
         Self::decrement_company_active_count(&env, &engagement.company);
         Self::settle_bonds(&env, &engagement);
+        Self::release_exclusive_mandate(&env, &engagement, &engagement_id);
 
         env.events().publish(
             (
@@ -1508,6 +1536,53 @@ impl HireSettleContract {
                 ),
                 reason,
             );
+        }
+    }
+
+    // ----------------------------------------------------------
+    // ISSUE #750 — EXCLUSIVE SEARCH MANDATES
+    // ----------------------------------------------------------
+
+    /// Return the active exclusive search mandate on `(company, job_title)`,
+    /// or `None` when there is none or it has lapsed. A mandate is active
+    /// while the current ledger is before its `until_ledger`.
+    pub fn get_exclusive_mandate(
+        env: Env,
+        company: Address,
+        job_title: String,
+    ) -> Option<ExclusiveMandate> {
+        Self::active_exclusive_mandate(&env, &company, &job_title)
+    }
+
+    pub(crate) fn active_exclusive_mandate(
+        env: &Env,
+        company: &Address,
+        job_title: &String,
+    ) -> Option<ExclusiveMandate> {
+        let key = DataKey4::ExclusiveMandate(company.clone(), job_title.clone());
+        let mandate: ExclusiveMandate = env.storage().persistent().get(&key)?;
+        if env.ledger().sequence() < mandate.until_ledger {
+            Some(mandate)
+        } else {
+            None
+        }
+    }
+
+    /// End the exclusive mandate granted by `engagement_id` when it is
+    /// cancelled. A mandate later granted by another engagement is left alone.
+    pub(crate) fn release_exclusive_mandate(
+        env: &Env,
+        engagement: &Engagement,
+        engagement_id: &String,
+    ) {
+        let key = DataKey4::ExclusiveMandate(
+            engagement.company.clone(),
+            engagement.job_title.clone(),
+        );
+        if let Some(mandate) = env.storage().persistent().get::<_, ExclusiveMandate>(&key) {
+            if mandate.engagement_id == *engagement_id {
+                env.storage().persistent().remove(&key);
+            }
         }
     }
 
@@ -1821,6 +1896,7 @@ impl HireSettleContract {
 
         Self::decrement_company_active_count(&env, &engagement.company);
         Self::settle_bonds(&env, &engagement);
+        Self::release_exclusive_mandate(&env, &engagement, &engagement_id);
 
         env.events().publish(
             (
