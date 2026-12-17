@@ -773,6 +773,8 @@ pub enum DataKey4 {
     EngagementPromoDiscount(String),
     /// Admin cap on the referral and promo discounts combined, in bps (issue #759).
     MaxStackedDiscountBps,
+    /// The single scheduled time-boxed platform-fee promotion (issue #758).
+    FeePromotion,
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

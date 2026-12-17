@@ -368,6 +368,19 @@ pub struct PromoCode {
     pub expiry_ledger: u32,
 }
 
+/// A time-boxed platform-fee promotion (issue #758). While the current ledger
+/// is in `[start_ledger, end_ledger)`, payouts use `min(effective_bps, bps)`.
+#[contracttype]
+#[derive(Clone)]
+pub struct FeePromotion {
+    /// Platform-fee cap, in basis points, applied during the window.
+    pub bps: u32,
+    /// First ledger at which the promotion applies (inclusive).
+    pub start_ledger: u32,
+    /// First ledger at which the promotion no longer applies (exclusive).
+    pub end_ledger: u32,
+}
+
 /// Bundled optional configuration passed as the last argument of `create_engagement`.
 /// Combines `metadata_hash` with the new co-recruiter split fields (issue #56)
 /// to stay within Soroban's 10-parameter limit.

@@ -731,6 +731,71 @@ impl HireSettleContract {
             .unwrap_or(DEFAULT_MAX_STACKED_DISCOUNT_BPS)
     }
 
+    /// Admin schedules a time-boxed platform-fee promotion (issue #758). During
+    /// `[start_ledger, end_ledger)` every payout uses `min(effective_bps, bps)`,
+    /// so `get_fee_quote` reflects it too. Fee-tier snapshots are not changed.
+    ///
+    /// Only one promotion may exist at a time: a new one can be scheduled only
+    /// once the previous one has ended (or was never set).
+    ///
+    /// # Panics
+    /// - `"FeeTooHigh"` — `bps` exceeds 500.
+    /// - `"InvalidFeePromotionWindow"` — `start_ledger` is not before
+    ///   `end_ledger`, or `end_ledger` is not after the current ledger.
+    /// - `"FeePromotionActive"` — a previous promotion has not yet ended.
+    ///
+    /// Emits `("fee_promotion_set",)` with `(bps, start_ledger, end_ledger)`.
+    pub fn set_fee_promotion(
+        env: Env,
+        admin: Address,
+        bps: u32,
+        start_ledger: u32,
+        end_ledger: u32,
+    ) {
+        Self::assert_not_paused(&env);
+        Self::assert_admin(&env, &admin);
+        if bps > MAX_PLATFORM_FEE_BPS {
+            panic!("FeeTooHigh");
+        }
+        let current_ledger = env.ledger().sequence();
+        if start_ledger >= end_ledger || end_ledger <= current_ledger {
+            panic!("InvalidFeePromotionWindow");
+        }
+        if let Some(existing) = env
+            .storage()
+            .persistent()
+            .get::<DataKey4, FeePromotion>(&DataKey4::FeePromotion)
+        {
+            if current_ledger < existing.end_ledger {
+                panic!("FeePromotionActive");
+            }
+        }
+        let promo = FeePromotion {
+            bps,
+            start_ledger,
+            end_ledger,
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey4::FeePromotion, &promo);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey4::FeePromotion, 100_000, 6_300_000);
+        env.events().publish(
+            (Symbol::new(&env, "fee_promotion_set"),),
+            (bps, start_ledger, end_ledger),
+        );
+    }
+
+    /// Return the most recently scheduled fee promotion as
+    /// `(bps, start_ledger, end_ledger)`, or `None` if none was ever set.
+    pub fn get_fee_promotion(env: Env) -> Option<(u32, u32, u32)> {
+        env.storage()
+            .persistent()
+            .get::<DataKey4, FeePromotion>(&DataKey4::FeePromotion)
+            .map(|p| (p.bps, p.start_ledger, p.end_ledger))
+    }
+
     /// Admin sets fee tiers that scale the platform fee down for larger
     /// engagements (issue #250). Each tier specifies a `threshold`
     /// (minimum `total_amount`) and the `bps` rate that applies. Tiers

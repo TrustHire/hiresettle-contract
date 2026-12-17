@@ -16203,5 +16203,85 @@ fn test_self_referencing_milestone_rejected() {
 // ============================================================
 
 // ============================================================
+// ISSUE #758 — PROMOTIONAL PLATFORM FEE WINDOW
+// ============================================================
+
+fn set_test_ledger(env: &Env, sequence_number: u32) {
+    env.ledger().set(soroban_sdk::testutils::LedgerInfo {
+        timestamp: 0,
+        protocol_version: 22,
+        sequence_number,
+        network_id: Default::default(),
+        base_reserve: 5_000_000,
+        min_temp_entry_ttl: 16,
+        min_persistent_entry_ttl: 6_300_000,
+        max_entry_ttl: 6_300_000,
+    });
+}
+
+#[test]
+fn test_fee_promotion_caps_fee_quote_inside_window_only() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let treasury = Address::generate(&env);
+    client.set_platform_fee(&company, &500, &treasury);
+
+    create_single_milestone_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-FP-QUOTE",
+        default_config(),
+    );
+    let eng = String::from_str(&env, "ENG-FP-QUOTE");
+
+    // Window [150, 200) scheduled at ledger 100.
+    client.set_fee_promotion(&company, &100, &150, &200);
+    assert_eq!(client.get_fee_quote(&eng, &0).effective_bps, 500);
+
+    set_test_ledger(&env, 150);
+    assert_eq!(client.get_fee_quote(&eng, &0).effective_bps, 100);
+
+    set_test_ledger(&env, 200);
+    assert_eq!(client.get_fee_quote(&eng, &0).effective_bps, 500);
+}
+
+#[test]
+fn test_fee_promotion_applies_to_payout_inside_window() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    let treasury = Address::generate(&env);
+    client.set_platform_fee(&company, &500, &treasury);
+    client.set_fee_promotion(&company, &100, &100, &200);
+
+    create_single_milestone_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-FP-PAY",
+        default_config(),
+    );
+    submit_and_confirm_placement(&env, &client, &company, &recruiter, "ENG-FP-PAY");
+
+    // Promotion (100 bps) is below the 500 bps fee, so 1% of 1B is charged.
+    assert_eq!(token_client.balance(&treasury), 10_000_000);
+    assert_eq!(token_client.balance(&recruiter), 990_000_000);
+}
+
+#[test]
+#[should_panic(expected = "FeePromotionActive")]
+fn test_second_fee_promotion_rejected_while_first_pending() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_fee_promotion(&company, &100, &150, &200);
+    client.set_fee_promotion(&company, &50, &300, &400);
+}
+
+#[test]
+fn test_fee_promotion_can_be_rescheduled_after_it_ends() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_fee_promotion(&company, &100, &150, &200);
+    set_test_ledger(&env, 200);
+    client.set_fee_promotion(&company, &50, &300, &400);
+    assert_eq!(client.get_fee_promotion(), Some((50, 300, 400)));
+}
+
+// ============================================================
 // ADDITIONAL COMPREHENSIVE TESTS (Second Set)
 // ============================================================

@@ -344,7 +344,28 @@ impl HireSettleContract {
             .persistent()
             .get(&DataKey4::EngagementPromoDiscount(engagement_id.clone()))
             .unwrap_or(0u32);
-        Self::apply_discounts(env, base_bps, &engagement.referrer, promo_bps)
+        let effective_bps =
+            Self::apply_discounts(env, base_bps, &engagement.referrer, promo_bps);
+        Self::cap_by_fee_promotion(env, effective_bps)
+    }
+
+    /// Cap `bps` at the scheduled fee promotion's rate while the current ledger
+    /// is inside its window (issue #758). Outside the window `bps` is returned
+    /// unchanged. Fee-tier snapshots are never rewritten by a promotion.
+    pub(crate) fn cap_by_fee_promotion(env: &Env, bps: u32) -> u32 {
+        let promo: Option<FeePromotion> = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::FeePromotion);
+        match promo {
+            Some(p)
+                if env.ledger().sequence() >= p.start_ledger
+                    && env.ledger().sequence() < p.end_ledger =>
+            {
+                bps.min(p.bps)
+            }
+            _ => bps,
+        }
     }
 
 
