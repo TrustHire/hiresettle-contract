@@ -820,11 +820,13 @@ pub struct ConflictDeclaration {
 
 /// Evidence hashes attached by the two parties while a dispute's evidence
 /// window is open (issue #657). `None` means that side has not attached one.
+/// `candidate_hash` is the engagement candidate's evidence (issue #774).
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisputeEvidence {
     pub company_hash: Option<String>,
     pub recruiter_hash: Option<String>,
+    pub candidate_hash: Option<String>,
 }
 
 /// Rolling-window outflow accumulator backing the per-token circuit breaker

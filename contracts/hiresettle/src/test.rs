@@ -16178,3 +16178,119 @@ fn test_self_referencing_milestone_rejected() {
 // ============================================================
 // ADDITIONAL COMPREHENSIVE TESTS (Second Set)
 // ============================================================
+
+// ============================================================
+// #774 — candidate-submitted dispute evidence
+// ============================================================
+
+/// Create an engagement with the given candidate, set a 500-ledger evidence
+/// window, and raise a dispute on its placement milestone.
+fn candidate_dispute(
+    env: &Env,
+    client: &HireSettleContractClient,
+    token_id: &Address,
+    company: &Address,
+    recruiter: &Address,
+    candidate: Option<Address>,
+    id: &str,
+) -> String {
+    let arbiter = Address::generate(env);
+    let mut config = default_config();
+    config.candidate = candidate;
+    let eng_id = String::from_str(env, id);
+    client.create_engagement(
+        &eng_id,
+        company,
+        recruiter,
+        &single_arbiter(env, &arbiter),
+        token_id,
+        &1_000_000_000,
+        &String::from_str(env, "Candidate"),
+        &vec![
+            env,
+            Milestone {
+                name: String::from_str(env, "Placed"),
+                payment_percent: 100,
+                kind: MilestoneKind::Placement,
+                valid_after_ledger: 0,
+                proof_hash: String::from_str(env, ""),
+                status: MilestoneStatus::Pending,
+                proof_submitted_at: 0,
+                replacement_paid_out: 0,
+                prerequisites: Vec::new(env),
+            },
+        ],
+        &Vec::new(env),
+        &config,
+    );
+    client.set_evidence_window(company, &500);
+    submit_and_dispute(env, client, company, recruiter, &eng_id);
+    eng_id
+}
+
+#[test]
+fn test_candidate_evidence_is_returned_alongside_party_hashes() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let candidate = Address::generate(&env);
+    let eng_id = candidate_dispute(
+        &env, &client, &token_id, &company, &recruiter, Some(candidate.clone()), "CE-OK",
+    );
+    client.attach_dispute_evidence(&company, &eng_id, &0, &String::from_str(&env, "ipfs://co"));
+    client.attach_candidate_evidence(&candidate, &eng_id, &0, &String::from_str(&env, "ipfs://cand"));
+    assert!(has_event(&env, "dispute_evidence_attached"));
+
+    let evidence = client.get_dispute_evidence(&eng_id, &0).unwrap();
+    assert_eq!(evidence.company_hash, Some(String::from_str(&env, "ipfs://co")));
+    assert_eq!(evidence.recruiter_hash, None);
+    assert_eq!(evidence.candidate_hash, Some(String::from_str(&env, "ipfs://cand")));
+}
+
+#[test]
+fn test_candidate_evidence_holds_a_single_hash_per_dispute() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let candidate = Address::generate(&env);
+    let eng_id = candidate_dispute(
+        &env, &client, &token_id, &company, &recruiter, Some(candidate.clone()), "CE-ONE",
+    );
+    client.attach_candidate_evidence(&candidate, &eng_id, &0, &String::from_str(&env, "ipfs://a"));
+    client.attach_candidate_evidence(&candidate, &eng_id, &0, &String::from_str(&env, "ipfs://b"));
+    let evidence = client.get_dispute_evidence(&eng_id, &0).unwrap();
+    assert_eq!(evidence.candidate_hash, Some(String::from_str(&env, "ipfs://b")));
+}
+
+#[test]
+#[should_panic(expected = "NoCandidateConfigured")]
+fn test_candidate_evidence_rejected_without_candidate() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eng_id = candidate_dispute(&env, &client, &token_id, &company, &recruiter, None, "CE-NONE");
+    let stranger = Address::generate(&env);
+    client.attach_candidate_evidence(&stranger, &eng_id, &0, &String::from_str(&env, "ipfs://x"));
+}
+
+#[test]
+#[should_panic(expected = "unauthorized")]
+fn test_candidate_evidence_rejects_other_parties() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let candidate = Address::generate(&env);
+    let eng_id = candidate_dispute(
+        &env, &client, &token_id, &company, &recruiter, Some(candidate), "CE-AUTH",
+    );
+    client.attach_candidate_evidence(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://x"));
+}
+
+#[test]
+#[should_panic(expected = "EvidenceWindowClosed")]
+fn test_candidate_evidence_rejected_after_window_closes() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let candidate = Address::generate(&env);
+    let eng_id = candidate_dispute(
+        &env, &client, &token_id, &company, &recruiter, Some(candidate.clone()), "CE-LATE",
+    );
+    advance_ledger(&env, 501);
+    client.attach_candidate_evidence(&candidate, &eng_id, &0, &String::from_str(&env, "ipfs://late"));
+}

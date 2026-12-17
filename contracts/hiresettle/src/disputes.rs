@@ -726,6 +726,7 @@ impl HireSettleContract {
             .unwrap_or(DisputeEvidence {
                 company_hash: None,
                 recruiter_hash: None,
+                candidate_hash: None,
             });
         if company_side {
             evidence.company_hash = Some(evidence_hash.clone());
@@ -743,6 +744,67 @@ impl HireSettleContract {
                 engagement_id,
             ),
             (milestone_index, party, evidence_hash),
+        );
+    }
+
+    /// Attach the engagement candidate's evidence hash while a dispute's
+    /// evidence window is open (issue #774). Only the candidate configured on
+    /// the engagement may call this; it occupies a single slot per dispute,
+    /// so a later call replaces the earlier hash. Engagements without a
+    /// candidate can never use it.
+    pub fn attach_candidate_evidence(
+        env: Env,
+        candidate: Address,
+        engagement_id: String,
+        milestone_index: u32,
+        evidence_hash: String,
+    ) {
+        Self::assert_engagement_not_paused(&env, &engagement_id);
+        candidate.require_auth();
+        if evidence_hash.is_empty() {
+            panic!("InvalidEvidenceHash");
+        }
+        if evidence_hash.len() > Self::get_max_proof_hash_length_internal(&env) {
+            panic!("EvidenceHashTooLong");
+        }
+
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        let configured = engagement
+            .candidate
+            .clone()
+            .unwrap_or_else(|| panic!("NoCandidateConfigured"));
+        if candidate != configured {
+            panic!("{}", ERR_UNAUTHORIZED);
+        }
+        let milestone = Self::get_milestone_or_panic(&engagement, milestone_index);
+        if milestone.status != MilestoneStatus::Disputed {
+            panic!("milestone is not in disputed status");
+        }
+        if env.ledger().sequence() >= Self::evidence_window_end(&env, &engagement_id, milestone_index) {
+            panic!("EvidenceWindowClosed");
+        }
+
+        let key = DataKey3::DisputeEvidence(engagement_id.clone(), milestone_index);
+        let mut evidence: DisputeEvidence = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(DisputeEvidence {
+                company_hash: None,
+                recruiter_hash: None,
+                candidate_hash: None,
+            });
+        evidence.candidate_hash = Some(evidence_hash.clone());
+        env.storage().persistent().set(&key, &evidence);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+        env.events().publish(
+            (
+                Symbol::new(&env, "dispute_evidence_attached"),
+                engagement_id,
+            ),
+            (milestone_index, candidate, evidence_hash),
         );
     }
 
