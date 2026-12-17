@@ -531,6 +531,28 @@ pub struct RatingSummary {
     /// Number of ratings received; always ≥ 1 once a summary exists.
     pub rating_count: u32,
 }
+
+/// Point-in-time reputation attestation for a recruiter (issue #766).
+/// Built from the same counters as `get_recruiter_rating` and
+/// `get_party_dispute_stats`, plus a count of the recruiter's completed
+/// engagements. `hash` is `sha256` over the canonical encoding of the other
+/// fields (see `snapshot_reputation`), so off-chain consumers can verify it.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReputationSnapshot {
+    /// Engagements the recruiter currently holds that are `Completed`.
+    pub completed_count: u32,
+    /// Number of star ratings received (`RatingSummary::rating_count`).
+    pub rating_count: u32,
+    /// Lifetime average rating as stars × 100 (0 when unrated).
+    pub average_rating_x100: u32,
+    /// Dispute counters for the recruiter address (`get_party_dispute_stats`).
+    pub dispute_stats: DisputeStats,
+    /// Ledger sequence at which the snapshot was taken.
+    pub ledger: u32,
+    /// `sha256` commitment over the fields above and the recruiter address.
+    pub hash: BytesN<32>,
+}
 /// Recency-weighted rating totals (issue #596), in `WEIGHTED_RATING_SCALE`
 /// fixed-point units. Decayed by the configured half-life on every read/write.
 #[contracttype]

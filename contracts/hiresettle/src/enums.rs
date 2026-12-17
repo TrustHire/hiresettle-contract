@@ -774,6 +774,8 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
+    /// Latest reputation snapshot stored for a recruiter (issue #766).
+    ReputationSnapshot(Address),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

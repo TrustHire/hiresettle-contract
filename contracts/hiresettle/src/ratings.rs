@@ -1,4 +1,4 @@
-use soroban_sdk::{contractimpl, Address, Env, String, Symbol};
+use soroban_sdk::{contractimpl, xdr::ToXdr, Address, Env, String, Symbol, Vec};
 use crate::*;
 
 #[contractimpl]
@@ -318,6 +318,98 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .get(&DataKey2::RecruiterRating(recruiter))
+    }
+
+    // ----------------------------------------------------------
+    // ISSUE #766 — RECRUITER REPUTATION SNAPSHOT ATTESTATION
+    // ----------------------------------------------------------
+
+    /// Permissionless. Compute the recruiter's current reputation (completed
+    /// engagements, rating count and average, dispute stats, ledger), store it
+    /// as the recruiter's latest snapshot (replacing the previous one) and emit
+    /// it. `hash` is `sha256` over the recruiter's XDR-encoded address followed
+    /// by the big-endian `u32` fields in declaration order (`completed_count`,
+    /// `rating_count`, `average_rating_x100`, `disputes_raised`, `disputes_won`,
+    /// `disputes_lost`, `escalations`, `ledger`), so it can be recomputed off-chain.
+    ///
+    /// # Events
+    /// Emits `("reputation_snapshot", recruiter)` with the `ReputationSnapshot`.
+    pub fn snapshot_reputation(env: Env, recruiter: Address) -> ReputationSnapshot {
+        let ids: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RecruiterEngagements(recruiter.clone()))
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut completed_count: u32 = 0;
+        for i in 0..ids.len() {
+            let id = ids.get(i).unwrap();
+            // Same skip rule as `get_engagement_ids_by_status`: expired records are ignored.
+            if let Some(engagement) = env
+                .storage()
+                .persistent()
+                .get::<_, Engagement>(&DataKey::Engagement(id))
+            {
+                if engagement.recruiter == recruiter
+                    && engagement.status == EngagementStatus::Completed
+                {
+                    completed_count += 1;
+                }
+            }
+        }
+
+        let (rating_count, average_rating_x100) = match env
+            .storage()
+            .persistent()
+            .get::<_, RatingSummary>(&DataKey2::RecruiterRating(recruiter.clone()))
+        {
+            Some(summary) if summary.rating_count > 0 => (
+                summary.rating_count,
+                (summary.total_stars * 100 / summary.rating_count as u64) as u32,
+            ),
+            _ => (0, 0),
+        };
+
+        let dispute_stats = Self::get_party_dispute_stats(env.clone(), recruiter.clone());
+        let ledger = env.ledger().sequence();
+
+        let mut preimage = recruiter.clone().to_xdr(&env);
+        preimage.extend_from_array(&completed_count.to_be_bytes());
+        preimage.extend_from_array(&rating_count.to_be_bytes());
+        preimage.extend_from_array(&average_rating_x100.to_be_bytes());
+        preimage.extend_from_array(&dispute_stats.disputes_raised.to_be_bytes());
+        preimage.extend_from_array(&dispute_stats.disputes_won.to_be_bytes());
+        preimage.extend_from_array(&dispute_stats.disputes_lost.to_be_bytes());
+        preimage.extend_from_array(&dispute_stats.escalations.to_be_bytes());
+        preimage.extend_from_array(&ledger.to_be_bytes());
+        let hash = env.crypto().sha256(&preimage).to_bytes();
+
+        let snapshot = ReputationSnapshot {
+            completed_count,
+            rating_count,
+            average_rating_x100,
+            dispute_stats,
+            ledger,
+            hash,
+        };
+        let key = DataKey4::ReputationSnapshot(recruiter.clone());
+        env.storage().persistent().set(&key, &snapshot);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+
+        env.events().publish(
+            (Symbol::new(&env, "reputation_snapshot"), recruiter),
+            snapshot.clone(),
+        );
+        snapshot
+    }
+
+    /// Return the recruiter's latest stored reputation snapshot, or `None` if
+    /// `snapshot_reputation` has never been called for them.
+    pub fn get_reputation_snapshot(env: Env, recruiter: Address) -> Option<ReputationSnapshot> {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::ReputationSnapshot(recruiter))
     }
 
     // ----------------------------------------------------------
