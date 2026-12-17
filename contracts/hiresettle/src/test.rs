@@ -16192,5 +16192,119 @@ fn test_self_referencing_milestone_rejected() {
 // ============================================================
 
 // ============================================================
+// ISSUE #747 — LATE-CONFIRMATION PENALTY
+// ============================================================
+
+/// Shared fixture: a 100-ledger confirm window and a `ProofSubmitted` milestone 0.
+fn late_confirm_fixture(
+    env: &Env,
+    client: &HireSettleContractClient,
+    token_id: &Address,
+    company: &Address,
+    recruiter: &Address,
+    arbiter: &Address,
+    id: &str,
+) -> String {
+    client.set_confirm_window(company, &100u32);
+    let eng_id = String::from_str(env, id);
+    create_standard_engagement(env, client, token_id, company, recruiter, arbiter, id);
+    client.submit_proof(recruiter, &eng_id, &0, &String::from_str(env, "ipfs://proof"));
+    eng_id
+}
+
+/// With the penalty at its default of 0, a late confirmation charges nothing.
+#[test]
+fn test_late_confirm_penalty_off_by_default() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    assert_eq!(client.get_late_confirm_penalty_bps(), 0);
+
+    let eng_id = late_confirm_fixture(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-LC-OFF",
+    );
+    advance_ledger(&env, 101);
+    client.confirm_milestone(&company, &eng_id, &0);
+
+    assert_eq!(token_client.balance(&recruiter), 1_000_000_000i128 * 30 / 100);
+    assert!(!has_event(&env, "late_confirmation_penalty"));
+}
+
+/// A milestone confirmed after the window pays the penalty from the company
+/// pool on top of the milestone share, and emits `late_confirmation_penalty`.
+#[test]
+fn test_late_confirm_penalty_charged_from_company_pool() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+
+    client.set_late_confirm_penalty_bps(&company, &1_000u32);
+    client.deposit_company_balance(&company, &token_id, &500_000_000);
+
+    let eng_id = late_confirm_fixture(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-LC-ON",
+    );
+    advance_ledger(&env, 101);
+    client.confirm_milestone(&company, &eng_id, &0);
+
+    // 10% of the 300_000_000 milestone gross = 30_000_000.
+    let share = 1_000_000_000i128 * 30 / 100;
+    let penalty = share * 1_000 / 10_000;
+    assert_eq!(token_client.balance(&recruiter), share + penalty);
+    assert_eq!(
+        client.get_company_balance(&company, &token_id),
+        500_000_000 - penalty
+    );
+    assert!(has_event(&env, "late_confirmation_penalty"));
+}
+
+/// Confirming inside the window is not late, so no penalty is taken.
+#[test]
+fn test_late_confirm_penalty_not_charged_when_in_time() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+
+    client.set_late_confirm_penalty_bps(&company, &1_000u32);
+    client.deposit_company_balance(&company, &token_id, &500_000_000);
+
+    let eng_id = late_confirm_fixture(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-LC-INTIME",
+    );
+    advance_ledger(&env, 50);
+    client.confirm_milestone(&company, &eng_id, &0);
+
+    assert_eq!(token_client.balance(&recruiter), 1_000_000_000i128 * 30 / 100);
+    assert_eq!(client.get_company_balance(&company, &token_id), 500_000_000);
+    assert!(!has_event(&env, "late_confirmation_penalty"));
+}
+
+/// The penalty is never taken from engagement escrow: with an empty company
+/// pool the late confirmation fails rather than drawing on other escrow.
+#[test]
+#[should_panic(expected = "InsufficientCompanyBalance")]
+fn test_late_confirm_penalty_requires_pool_funds() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+
+    client.set_late_confirm_penalty_bps(&company, &1_000u32);
+
+    let eng_id = late_confirm_fixture(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-LC-NOPOOL",
+    );
+    advance_ledger(&env, 101);
+    client.confirm_milestone(&company, &eng_id, &0);
+}
+
+/// Penalty bps above 100% are rejected.
+#[test]
+#[should_panic(expected = "InvalidPenaltyBps")]
+fn test_late_confirm_penalty_bps_out_of_range_rejected() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_late_confirm_penalty_bps(&company, &10_001u32);
+}
+
+// ============================================================
 // ADDITIONAL COMPREHENSIVE TESTS (Second Set)
 // ============================================================

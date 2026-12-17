@@ -271,6 +271,10 @@ pub enum ConfigKey {
     /// Per-token maximum allowed outflow in stroops (issue #690); an absent
     /// entry means unlimited (no breaker).
     TokenOutflowLimits,
+    /// Penalty, in basis points of the milestone gross, that the company pays
+    /// the recruiter when a `ProofSubmitted` milestone is confirmed after the
+    /// confirm window (issue #747). `0` (the default) disables it.
+    LateConfirmPenaltyBps,
 }
 
 /// Role of a company team member (issue #575): which company-gated actions

@@ -133,6 +133,7 @@
 //! | `InvalidRating` | — | `ratings::rate_recruiter` | 1 |
 //! | `InvalidRecruiterBps` | — | `disputes::propose_dispute_settlement` | 1 |
 //! | `InvalidReferrerFeeShareBps` | — | `admin::set_referrer_fee_share_bps` | 1 |
+//! | `InvalidPenaltyBps` | — | `milestones::set_late_confirm_penalty_bps` | 1 |
 //! | `InvalidReleaseBps` | — | `milestones::propose_partial_confirmation` | 1 |
 //! | `InvalidResponseHash` | — | `ratings::respond_to_rating` | 1 |
 //! | `InvalidSlippageBps` | — | `payout::set_recruiter_payout_slippage` | 1 |
