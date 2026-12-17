@@ -16284,3 +16284,160 @@ fn test_self_referencing_milestone_rejected() {
 // ============================================================
 // ADDITIONAL COMPREHENSIVE TESTS (Second Set)
 // ============================================================
+
+// ============================================================
+// RECRUITER-INITIATED DISPUTES
+// ============================================================
+
+/// Once the company has left a proof unconfirmed past the confirm window, the
+/// recruiter can dispute it; the milestone enters the panel flow and the raise
+/// counts toward the recruiter's dispute stats, not the company's.
+#[test]
+fn test_recruiter_dispute_after_confirm_window_raises_dispute() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+
+    client.set_confirm_window(&company, &100u32);
+
+    let eng_id = String::from_str(&env, "ENG-RDISP-WIN");
+    create_standard_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-RDISP-WIN",
+    );
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://proof"));
+
+    advance_ledger(&env, 101);
+    client.raise_recruiter_dispute(
+        &recruiter,
+        &eng_id,
+        &0,
+        &String::from_str(&env, "company_silent"),
+    );
+
+    let m0 = client.get_milestone(&eng_id, &0);
+    assert_eq!(m0.status, MilestoneStatus::Disputed);
+    assert_eq!(client.get_dispute_cycles(&eng_id, &0), 1);
+    assert_eq!(client.get_party_dispute_stats(&recruiter).disputes_raised, 1);
+    assert_eq!(client.get_party_dispute_stats(&company).disputes_raised, 0);
+}
+
+/// Before the confirm window has elapsed the company still has the milestone,
+/// so the recruiter cannot dispute it yet.
+#[test]
+#[should_panic(expected = "ConfirmWindowNotElapsed")]
+fn test_recruiter_dispute_before_confirm_window_fails() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+
+    client.set_confirm_window(&company, &100u32);
+
+    let eng_id = String::from_str(&env, "ENG-RDISP-EARLY");
+    create_standard_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-RDISP-EARLY",
+    );
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://proof"));
+
+    advance_ledger(&env, 50);
+    client.raise_recruiter_dispute(&recruiter, &eng_id, &0, &String::from_str(&env, "early"));
+}
+
+/// A milestone that is already `Disputed` cannot be disputed again by the
+/// recruiter.
+#[test]
+#[should_panic(expected = "can only dispute a submitted proof")]
+fn test_recruiter_dispute_on_disputed_milestone_fails() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+
+    client.set_confirm_window(&company, &100u32);
+
+    let eng_id = String::from_str(&env, "ENG-RDISP-DUP");
+    create_standard_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-RDISP-DUP",
+    );
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://proof"));
+    client.raise_dispute(
+        &company,
+        &eng_id,
+        &0,
+        &String::from_str(&env, "company_dispute"),
+        &DisputeCategory::ProofInvalid,
+    );
+
+    advance_ledger(&env, 101);
+    client.raise_recruiter_dispute(&recruiter, &eng_id, &0, &String::from_str(&env, "again"));
+}
+
+/// Only the recruiter (or its co-signer) may raise a recruiter dispute.
+#[test]
+#[should_panic(expected = "unauthorized")]
+fn test_recruiter_dispute_by_company_rejected() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+
+    client.set_confirm_window(&company, &100u32);
+
+    let eng_id = String::from_str(&env, "ENG-RDISP-AUTH");
+    create_standard_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-RDISP-AUTH",
+    );
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://proof"));
+
+    advance_ledger(&env, 101);
+    client.raise_recruiter_dispute(&company, &eng_id, &0, &String::from_str(&env, "nope"));
+}
+
+/// A milestone whose dispute was rejected back to `Pending` can be disputed by
+/// the recruiter, which opens a new panel cycle.
+#[test]
+fn test_recruiter_dispute_after_rejected_dispute_reopens_cycle() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+
+    let eng_id = String::from_str(&env, "ENG-RDISP-REJ");
+    create_standard_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-RDISP-REJ",
+    );
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://proof"));
+    client.raise_dispute(
+        &company,
+        &eng_id,
+        &0,
+        &String::from_str(&env, "company_dispute"),
+        &DisputeCategory::ProofInvalid,
+    );
+    client.cast_arbiter_vote(&arbiter, &eng_id, &0, &false, &None);
+    assert_eq!(client.get_milestone(&eng_id, &0).status, MilestoneStatus::Pending);
+
+    client.raise_recruiter_dispute(&recruiter, &eng_id, &0, &String::from_str(&env, "rejected"));
+
+    assert_eq!(client.get_milestone(&eng_id, &0).status, MilestoneStatus::Disputed);
+    assert_eq!(client.get_dispute_cycles(&eng_id, &0), 2);
+    assert_eq!(client.get_party_dispute_stats(&recruiter).disputes_raised, 1);
+    assert_eq!(client.get_party_dispute_stats(&company).disputes_raised, 1);
+}
+
+/// The per-milestone dispute cycle cap applies to recruiter-initiated disputes.
+#[test]
+#[should_panic(expected = "MaxDisputeCyclesReached")]
+fn test_recruiter_dispute_respects_dispute_cycle_cap() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+
+    client.set_max_dispute_cycles(&company, &1u32);
+
+    let eng_id = String::from_str(&env, "ENG-RDISP-CAP");
+    create_standard_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-RDISP-CAP",
+    );
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://proof"));
+    client.raise_dispute(
+        &company,
+        &eng_id,
+        &0,
+        &String::from_str(&env, "company_dispute"),
+        &DisputeCategory::ProofInvalid,
+    );
+    client.cast_arbiter_vote(&arbiter, &eng_id, &0, &false, &None);
+
+    client.raise_recruiter_dispute(&recruiter, &eng_id, &0, &String::from_str(&env, "capped"));
+}
