@@ -500,6 +500,7 @@ Each milestone transitions through the following states. For `Retention` milesto
 | **Unlock progress query**         | `get_unlock_progress()` returns `(unlocked_count, total)` — how many milestones are past `Locked` status.                                                                                                                                                             |
 | **Cosigners**                     | A company or recruiter can register a secondary [cosigner](#cosigners) address equally authorized to act on its behalf, without sharing the primary key.                                                                                                              |
 | **Emergency M-of-N pause**        | Admin configures an emergency signer set (M-of-N) that can pause the contract or individual engagements without admin approval. See [Emergency Multi-Sig Pause](#emergency-multi-sig-pause-474).                                                                      |
+| **Emergency signer rotation**     | Emergency signers replace a member by M-of-N vote, or a signer replaces its own key via `rotate_emergency_signer`. See [Emergency Signer Rotation](#emergency-signer-rotation).                                                                                  |
 | **Dispute cycle cap**             | Admin sets a maximum number of dispute cycles per milestone. When reached, escalation becomes instant. Default: unlimited. See [Dispute Cycle Cap](#dispute-cycle-cap-481).                                                                                           |
 | **Per-engagement dispute window** | Company and recruiter can agree on a custom dispute window (overriding the global default) for a specific engagement. See [Per-Engagement Dispute Window Override](#per-engagement-dispute-window-override-469).                                                      |
 
@@ -1751,6 +1752,14 @@ engagement is quarantined.
 | Hand my seat to a successor                            | `nominate_arbiter_successor`, then the successor calls `claim_arbiter` | Arbiter, then nominee |
 | Decide an escalated dispute                            | `super_arbiter_resolve`                                                | Super-arbiter         |
 
+#### Emergency signers
+
+| I want to…                                               | Call                                                                                  | Caller                             |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------- | ---------------------------------- |
+| Propose replacing an emergency signer                    | `propose_signer_rotation`, then other signers call `vote_signer_rotation`             | Emergency signer                   |
+| Vote on a pending emergency signer rotation              | `vote_signer_rotation`                                                                | Emergency signer                   |
+| Replace my own emergency signer address                  | `rotate_emergency_signer` ([limitation](#current-limitation-of-self-rotation))                  | Emergency signer (self)            |
+
 #### Anyone (permissionless)
 
 These calls take no signer. They only succeed once their on-chain condition
@@ -1765,6 +1774,7 @@ holds, so a keeper or either party can run them.
 | Forfeit a placement milestone the recruiter never proved in time                       | `trigger_no_show`            |
 | Close an inactive engagement and refund the company                                    | `expire_engagement`          |
 | Apply a time-locked contract upgrade                                                   | `execute_upgrade`            |
+| Clear an emergency signer rotation vote after its window has passed                    | `expire_signer_rotation`     |
 
 #### Admin
 
@@ -1775,6 +1785,7 @@ holds, so a keeper or either party can run them.
 | Halt, or resume, every state-changing call    | `pause` / `unpause`                                                                                                                                                                                              |
 | Freeze, or unfreeze, a single engagement      | `pause_engagement` / `unpause_engagement`                                                                                                                                                                        |
 | Set up the emergency M-of-N pause             | `set_emergency_signers`, `set_emergency_vote_window`; signers then vote with `cast_emergency_pause_vote`                                                                                                         |
+| Cancel an in-flight emergency signer rotation | `cancel_signer_rotation` ([details](#emergency-signer-rotation)) |
 | Require a second signer on sensitive setters  | `set_config_cosigner`, `set_sensitive_functions`; the cosigner approves each change with `accept_config_change`                                                                                                  |
 | Set platform fees                             | `set_platform_fee`, `set_fee_tiers`, `remove_fee_tier`, `waive_platform_fee`, `set_fee_rebate_bps`, `set_token_platform_fee`, `set_company_platform_fee` / `remove_company_platform_fee`                         |
 | Split fees across several treasuries          | `set_fee_treasuries` / `clear_fee_treasuries`                                                                                                                                                                    |
@@ -2008,7 +2019,7 @@ The contract supports an M-of-N emergency pause mechanism that allows a configur
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | `set_emergency_signers(admin, signers, threshold)` | Configure the M-of-N signer set. Clears any in-flight tallies. Emits `emergency_signers_set`.          |
 | `set_emergency_vote_window(admin, ledgers)`        | Set the vote window duration in ledgers (default: 1,728 ≈ 2 hours). Emits `emergency_vote_window_set`. |
-| `get_emergency_signers()`                          | Returns the current `EmergencySignerConfig` (signers, threshold, vote window).                         |
+| `get_emergency_signers()`                          | Returns `(signers, threshold)`; empty vec and `0` when unset. Does not return the vote window. See [Emergency Signer Rotation](#emergency-signer-rotation). |
 
 #### Voting
 
@@ -2051,6 +2062,101 @@ client.unpause(&admin);
 - The signer set is typically a cold multisig or a set of trusted guardians.
 - Once configured, emergency signers can pause the contract or any engagement without admin approval, so choose signers carefully.
 - The vote window should be short enough to prevent vote manipulation but long enough for M signers to coordinate.
+
+### Emergency Signer Rotation
+
+The emergency signer set from [Emergency Multi-Sig Pause](#emergency-multi-sig-pause-474)
+can be changed on-chain without redeploying. Two paths exist, and they differ in
+who must agree:
+
+| | M-of-N rotation | Self-rotation |
+| --- | --- | --- |
+| Entry points | `propose_signer_rotation`, then `vote_signer_rotation` | `rotate_emergency_signer` |
+| Who authorizes | The proposer and enough other signers to reach `threshold` | The signer being replaced, alone |
+| Scope | One rotation at a time, for any `old_signer` → `new_signer` pair | One tally per `(current_signer, new_signer)` pair |
+| Admin role | Admin can cancel an in-flight vote with `cancel_signer_rotation` | None |
+| Executes when | A vote brings the count to `threshold` | Its tally reaches `threshold` (see [limitation](#current-limitation-of-self-rotation)) |
+
+Both paths replace the address in place: the new signer takes the old signer's
+slot, so the set size and `threshold` do not change.
+
+#### M-of-N rotation flow
+
+```mermaid
+sequenceDiagram
+    participant S1 as Signer 1 (proposer)
+    participant S2 as Signer 2
+    participant K as Anyone (keeper)
+    participant C as Contract
+
+    S1->>C: propose_signer_rotation(S1, S3, N)
+    C-->>C: require_auth(S1); S1 and S3 in set; N not in set; no active vote
+    C-->>S1: signer_rotation_proposed (vote count 1 from S1)
+
+    alt threshold reached within window
+        S2->>C: vote_signer_rotation(S2)
+        C-->>C: require_auth(S2); S2 in set; window open; S2 not yet voted
+        C-->>C: count = 2 >= threshold: S3 replaced by N, vote cleared
+        C-->>S2: signer_rotation_executed(S3, N, 2)
+    else window elapsed first
+        K->>C: expire_signer_rotation()
+        C-->>K: signer_rotation_expired(S3, N, 1)
+    end
+```
+
+#### Threshold, window and expiry
+
+- **Threshold.** The `threshold` set by `set_emergency_signers`. The proposer's
+  call records the first vote. Proposing never executes the rotation, even when
+  `threshold` is `1`; a later `vote_signer_rotation` call is what executes it.
+- **Vote window.** `vote_window_ledgers` from the signer config, set by
+  `set_emergency_vote_window` (default 1,728 ledgers ≈ 2 hours). A vote is accepted
+  while `current_ledger <= started_at_ledger + vote_window_ledgers`.
+- **Expiry.** After the window, `vote_signer_rotation` panics with
+  `vote window expired`. That panic also rolls back the cleanup it attempted, so the
+  stale vote stays in storage until anyone calls `expire_signer_rotation`, which is
+  permissionless and succeeds once `current_ledger > started_at_ledger + vote_window_ledgers`.
+  Only then can a new `propose_signer_rotation` start. The admin can also clear a
+  live vote at any time with `cancel_signer_rotation`.
+- **Self-rotation window.** `rotate_emergency_signer` uses the same window. If the
+  window has passed when the signer calls again, its tally restarts from zero.
+
+#### Current limitation of self-rotation
+
+`rotate_emergency_signer` records only the calling signer in its tally. The
+per-pair tally therefore never holds more than one vote, and a second call with the
+same pair panics with `already voted`. The tally reaches `threshold` only when
+`threshold` is `1`. For `threshold` ≥ 2, the call never executes a replacement.
+Use `propose_signer_rotation` / `vote_signer_rotation` for any rotation when
+`threshold` ≥ 2.
+
+#### Function reference
+
+| Function | Caller | Panics |
+| --- | --- | --- |
+| `propose_signer_rotation(proposer, old_signer, new_signer)` | Emergency signer (`proposer`) | `emergency signers not configured`, `proposer not in emergency signer set`, `old signer not in emergency signer set`, `new signer already in emergency signer set`, `signer rotation vote already in progress` |
+| `vote_signer_rotation(voter)` | Emergency signer | `emergency signers not configured`, `no active signer rotation vote`, `voter not in emergency signer set`, `vote window expired`, `already voted` |
+| `cancel_signer_rotation(admin)` | Admin | `NoAdmin` (admin renounced), `unauthorized` (not the admin), `no active signer rotation vote` |
+| `expire_signer_rotation()` | Anyone | `emergency signers not configured`, `no active signer rotation vote`, `vote window not yet expired` |
+| `rotate_emergency_signer(current_signer, new_signer)` | Emergency signer (`current_signer`) | `no emergency signers`, `unauthorized` (caller not in set), `DuplicateEmergencySigner`, `already voted` |
+| `get_signer_rotation_vote()` → `Option<(Address, Address, Vec<Address>, u32)>` | Anyone | None |
+| `get_emergency_signers()` → `(Vec<Address>, u32)` | Anyone | None |
+
+Each state-changing call requires auth from its named caller via `require_auth()`
+before any other check, so a missing signature fails before the panics above.
+`cancel_signer_rotation` checks auth, then the admin role, then the active vote.
+
+#### Events
+
+| Event | Payload | Emitted by |
+| --- | --- | --- |
+| `signer_rotation_proposed` | `(proposer, old_signer, new_signer)` | `propose_signer_rotation` |
+| `signer_rotation_vote_cast` | `(voter, vote_count)` | `vote_signer_rotation` (before the threshold check) |
+| `signer_rotation_executed` | `(old_signer, new_signer, vote_count)` | `vote_signer_rotation` when threshold is reached |
+| `signer_rotation_cancelled` | `(old_signer, new_signer)` | `cancel_signer_rotation` |
+| `signer_rotation_expired` | `(old_signer, new_signer, voter_count)` | `expire_signer_rotation` |
+| `emergency_signer_rotation_vote` | `(current_signer, new_signer, vote_count, threshold)` | `rotate_emergency_signer` (threshold not reached) |
+| `emergency_signer_rotated` | `(current_signer, new_signer)` | `rotate_emergency_signer` (threshold reached) |
 
 ### Milestone Due-Soon Notifications
 
@@ -2877,6 +2983,8 @@ argument and return-type details.
 | Show a pending partial confirmation for a milestone | `get_pending_partial_confirmation` |
 | Show a pending dispute settlement for a milestone | `get_pending_dispute_settlement` |
 | Show a company team member's role | `get_company_member_role` |
+| Show the emergency signer set and threshold | `get_emergency_signers` |
+| Show the in-flight emergency signer rotation vote | `get_signer_rotation_vote` |
 | Show open dispute count on an engagement                               | `get_active_dispute_count`                                                    |
 
 #### Engagement Queries
