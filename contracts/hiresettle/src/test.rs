@@ -14570,6 +14570,87 @@ fn test_clearing_stake_tiers_removes_bonus_but_allows_unstake() {
 }
 
 // ============================================================
+// ISSUE #765 — RECRUITER STAKE SPONSORSHIP
+// ============================================================
+
+fn fund_sponsor(env: &Env, token_id: &Address, amount: i128) -> Address {
+    let sponsor = Address::generate(env);
+    token::StellarAssetClient::new(env, token_id).mint(&sponsor, &amount);
+    sponsor
+}
+
+#[test]
+fn test_sponsored_stake_counts_toward_tier() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    let sponsor = fund_sponsor(&env, &token_id, 10_000);
+
+    client.sponsor_stake(&sponsor, &recruiter, &token_id, &5_000);
+    assert_eq!(client.get_recruiter_stake_bonus(&recruiter), 5);
+    assert_eq!(client.get_recruiter_effective_cap(&recruiter), 6);
+    assert_eq!(client.get_recruiter_stake(&recruiter).unwrap().amount, 5_000);
+
+    let sponsors = client.get_stake_sponsors(&recruiter);
+    assert_eq!(sponsors.len(), 1);
+    let (addr, record) = sponsors.get(0).unwrap();
+    assert_eq!(addr, sponsor);
+    assert_eq!(record.amount, 5_000);
+    assert_eq!(record.unbonding_amount, 0);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&sponsor), 5_000);
+}
+
+#[test]
+#[should_panic(expected = "InsufficientStake")]
+fn test_recruiter_cannot_unstake_sponsored_stake() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    client.stake_recruiter(&recruiter, &token_id, &1_000);
+    let sponsor = fund_sponsor(&env, &token_id, 10_000);
+    client.sponsor_stake(&sponsor, &recruiter, &token_id, &5_000);
+
+    // Only the recruiter's own 1_000 is unstakeable.
+    client.unstake_recruiter(&recruiter, &1_001);
+}
+
+#[test]
+fn test_sponsor_unstake_then_withdraw_after_delay() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    client.set_stake_unbonding_delay(&company, &1_000);
+    let sponsor = fund_sponsor(&env, &token_id, 10_000);
+
+    client.sponsor_stake(&sponsor, &recruiter, &token_id, &3_000);
+    client.unstake_sponsor_stake(&sponsor, &recruiter, &3_000);
+    // Unbonding sponsored stake earns no bonus.
+    assert_eq!(client.get_recruiter_stake_bonus(&recruiter), 0);
+
+    assert!(client.try_withdraw_sponsor_stake(&sponsor, &recruiter).is_err());
+    advance_ledger(&env, 1_000);
+
+    assert_eq!(client.withdraw_sponsor_stake(&sponsor, &recruiter), 3_000);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&sponsor), 10_000);
+    assert_eq!(client.get_stake_sponsors(&recruiter).len(), 0);
+}
+
+#[test]
+#[should_panic(expected = "NoUnbondingStake")]
+fn test_only_sponsor_can_withdraw_its_stake() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    client.set_stake_unbonding_delay(&company, &0);
+    let sponsor = fund_sponsor(&env, &token_id, 10_000);
+    client.sponsor_stake(&sponsor, &recruiter, &token_id, &3_000);
+    client.unstake_sponsor_stake(&sponsor, &recruiter, &3_000);
+
+    let other = Address::generate(&env);
+    client.withdraw_sponsor_stake(&other, &recruiter);
+}
+
+// ============================================================
 // ISSUE #664 — PERMISSIONLESS extend_engagement_ttl
 // ============================================================
 

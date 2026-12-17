@@ -152,6 +152,9 @@ pub(crate) const MAX_RECRUITER_STAKE_TIERS: u32 = 10;
 /// Default ledgers unstaked recruiter stake waits before withdrawal
 /// (issue #663): ~7 days.
 pub(crate) const DEFAULT_STAKE_UNBONDING_DELAY_LEDGERS: u32 = 120_960;
+/// Maximum number of distinct sponsors backing one recruiter's stake
+/// (issue #765).
+pub(crate) const MAX_STAKE_SPONSORS: u32 = 20;
 /// FIFO cap on per-milestone proof history entries (issue #666).
 pub(crate) const MAX_PROOF_HISTORY_ENTRIES: u32 = 20;
 /// Maximum number of job-category specialization tags a pool arbiter may

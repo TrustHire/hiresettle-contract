@@ -776,6 +776,12 @@ pub enum DataKey4 {
     EligibleRecruiters(String),
     /// Latest reputation snapshot stored for a recruiter (issue #766).
     ReputationSnapshot(Address),
+    /// Sponsors backing a recruiter's stake, in first-sponsored order
+    /// (issue #765).
+    StakeSponsors(Address),
+    /// A sponsor's stake behind a recruiter, keyed by (recruiter, sponsor)
+    /// (issue #765).
+    SponsorStake(Address, Address),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).
