@@ -848,6 +848,14 @@ impl HireSettleContract {
         );
     }
 
+    /// Candidate referrer `(address, bps)` attached to an engagement at
+    /// creation, if any (issue #752).
+    pub(crate) fn candidate_referrer_of(env: &Env, engagement_id: &String) -> Option<(Address, u32)> {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::EngagementCandidateReferrer(engagement_id.clone()))
+    }
+
     // ----------------------------------------------------------
     // ISSUE #56 — CO-RECRUITER SPLIT PAYOUT
     // ----------------------------------------------------------
@@ -872,9 +880,30 @@ impl HireSettleContract {
     pub(crate) fn distribute_recruiter_payout(
         env: &Env,
         engagement: &Engagement,
+        net_payment: i128,
+        token_client: &token::Client,
+        apply_payout_preference: bool,
+    ) {
+        Self::distribute_recruiter_payout_for(
+            env,
+            engagement,
+            net_payment,
+            token_client,
+            apply_payout_preference,
+            false,
+        );
+    }
+
+    /// Same as [`Self::distribute_recruiter_payout`]; `is_placement` marks a
+    /// Placement payout, the only kind that pays the candidate referrer
+    /// (issue #752). Retention and Retainer payouts pass `false`.
+    pub(crate) fn distribute_recruiter_payout_for(
+        env: &Env,
+        engagement: &Engagement,
         mut net_payment: i128,
         token_client: &token::Client,
         apply_payout_preference: bool,
+        is_placement: bool,
     ) {
         // Issue #670: route the configured share of each recruiter payout to
         // the withholding address. This runs after platform / arbiter fees
@@ -898,6 +927,28 @@ impl HireSettleContract {
                 );
             }
             net_payment -= amount;
+        }
+        // Issue #752: a candidate referrer takes its share of what remains
+        // after platform fee and withholding, on Placement payouts only.
+        if is_placement {
+            if let Some((referrer, bps)) = Self::candidate_referrer_of(env, &engagement.id) {
+                let amount = net_payment
+                    .checked_mul(bps as i128)
+                    .map(|v| v / FULL_SPLIT_BPS as i128)
+                    .unwrap_or(0)
+                    .min(net_payment.max(0));
+                if amount > 0 {
+                    Self::pay_or_credit_recruiter(env, engagement, token_client, &referrer, amount);
+                    env.events().publish(
+                        (
+                            soroban_sdk::Symbol::new(env, "candidate_referral_paid"),
+                            engagement.id.clone(),
+                        ),
+                        (referrer, amount),
+                    );
+                    net_payment -= amount;
+                }
+            }
         }
         let pull = Self::is_pull_payouts_internal(env, &engagement.id);
         let pay = |recipient: &Address, amount: i128| {
