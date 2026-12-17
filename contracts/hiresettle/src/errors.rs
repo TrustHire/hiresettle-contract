@@ -31,6 +31,7 @@
 //! | `amendment_expired` | — | `engagement::accept_split_amendment`, `engagement::reject_split_amendment` | 2 |
 //! | `AmendmentCooldownActive` | — | `engagement::propose_split_amendment` | 1 |
 //! | `amount must be greater than zero` | — | 7 functions in `engagement`, `features`, `staking` | 7 |
+//! | `amount must not be negative` | — | `features::set_department_budget`, `transfers::set_member_confirm_cap` | 2 |
 //! | `AmountBelowMinimum` | — | `engagement::create_engagement_impl` | 1 |
 //! | `ArbiterFeeTooHigh` | — | `admin::set_arbiter_fee` | 1 |
 //! | `ArbiterNotFound` | — | `transfers::admin_remove_arbiter` | 1 |
@@ -151,6 +152,7 @@
 //! | `milestone is not pending` | — | `milestones::submit_proof_internal`, `milestones::trigger_no_show` | 2 |
 //! | `milestone percentages must sum to 100` | — | `engagement::create_engagement_impl` | 1 |
 //! | `milestone proof not yet submitted` | — | `milestones::accept_partial_confirmation`, `milestones::batch_confirm_milestones`, `milestones::confirm_milestone_internal`, `milestones::propose_partial_confirmation` | 4 |
+//! | `MemberConfirmCapExceeded` | `ERR_MEMBER_CONFIRM_CAP_EXCEEDED` | `transfers::assert_member_confirm_cap` | 1 |
 //! | `MilestoneDisputed` | — | `engagement::assert_negotiated_cancellation_allowed` | 1 |
 //! | `MilestoneNameEmpty` | — | `engagement::create_engagement_impl` | 1 |
 //! | `MilestoneNameTooLong` | — | `engagement::create_engagement_impl` | 1 |
@@ -293,3 +295,6 @@ pub(crate) const ERR_TOKEN_DEPRECATED: &str = "TokenDeprecated";
 /// Raised when escrow funding would push a company department's live escrow
 /// above its budget cap for the token (issue #782).
 pub(crate) const ERR_DEPARTMENT_BUDGET_EXCEEDED: &str = "DepartmentBudgetExceeded";
+/// Raised when a team member confirms a milestone whose gross exceeds the
+/// member's `max_confirm_amount` cap (issue #780).
+pub(crate) const ERR_MEMBER_CONFIRM_CAP_EXCEEDED: &str = "MemberConfirmCapExceeded";

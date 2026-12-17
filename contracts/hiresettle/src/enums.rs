@@ -781,6 +781,10 @@ pub enum DataKey4 {
     /// The (company, department) an engagement was charged against (issue #782).
     /// Absent ⇒ the engagement has no department.
     EngagementDepartment(String),
+    /// Per-member cap, in stroops, on the gross a team member may confirm in
+    /// one milestone (issue #780). Absent ⇒ uncapped. The company and its
+    /// co-signer are never capped.
+    MemberConfirmCap(Address, Address),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

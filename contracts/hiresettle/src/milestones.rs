@@ -807,6 +807,7 @@ impl HireSettleContract {
         if !Self::is_company_confirmer(&env, &company, &engagement.company) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
+        Self::assert_member_confirm_cap(&env, &company, &engagement, milestone_index);
 
         Self::confirm_milestone_core(
             &env,
@@ -1685,6 +1686,7 @@ impl HireSettleContract {
             {
                 panic!("retention window has not elapsed — cannot confirm yet");
             }
+            Self::assert_member_confirm_cap(&env, &company, &engagement, idx);
             // Prerequisites must be done on-chain or included in this batch.
             for j in 0..m.prerequisites.len() {
                 let prereq_idx = m.prerequisites.get(j).unwrap();

@@ -14283,6 +14283,60 @@ fn test_company_disputer_member_cannot_confirm() {
     client.confirm_milestone(&member, &eng_id, &0);
 }
 
+/// Issue #780: a capped member's single confirmation above the cap panics.
+#[test]
+#[should_panic(expected = "MemberConfirmCapExceeded")]
+fn test_member_confirm_cap_blocks_single_confirm() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let member = Address::generate(&env);
+    let eng_id = String::from_str(&env, "CAP-1");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "CAP-1");
+
+    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer);
+    client.set_member_confirm_cap(&company, &member, &Some(1));
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://p"));
+    client.confirm_milestone(&member, &eng_id, &0);
+}
+
+/// Issue #780: batch confirmation evaluates each milestone against the cap.
+#[test]
+#[should_panic(expected = "MemberConfirmCapExceeded")]
+fn test_member_confirm_cap_blocks_batch_confirm() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let member = Address::generate(&env);
+    let eng_id = String::from_str(&env, "CAP-B");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "CAP-B");
+
+    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer);
+    client.set_member_confirm_cap(&company, &member, &Some(1));
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://p"));
+    client.batch_confirm_milestones(&member, &eng_id, &vec![&env, 0u32]);
+}
+
+/// Issue #780: a member within the cap confirms; removing the cap lifts it,
+/// and every cap change emits `member_confirm_cap_set`. The company itself is
+/// never capped.
+#[test]
+fn test_member_confirm_cap_allows_within_cap_and_company_uncapped() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let member = Address::generate(&env);
+    let eng_id = String::from_str(&env, "CAP-OK");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "CAP-OK");
+
+    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer);
+    client.set_member_confirm_cap(&company, &member, &Some(1));
+    assert!(has_event(&env, "member_confirm_cap_set"));
+    client.set_member_confirm_cap(&company, &member, &None);
+    client.set_member_confirm_cap(&company, &company, &Some(1));
+
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://p"));
+    client.confirm_milestone(&company, &eng_id, &0);
+    assert!(has_event(&env, "milestone_confirmed"));
+}
+
 /// Pausing `create_engagement` blocks only that entry point.
 #[test]
 fn test_function_pause_blocks_only_that_entry_point() {
