@@ -221,6 +221,9 @@ pub enum ConfigKey {
     /// engagement's recognised referrer instead of the treasury (issue #543).
     /// Absent or `0` ⇒ the whole fee goes to the treasury.
     ReferrerFeeShareBps,
+    /// Admin cap, in basis points, on the candidate referrer share an
+    /// engagement may grant (issue #752). Absent or `0` ⇒ no candidate referrers.
+    MaxCandidateReferralBps,
     /// Recency-weighted rating half-life in ledgers (issue #596). 0 ⇒ no decay.
     WeightedRatingHalfLife,
     /// When true, the proof cooldown discount uses the recency-weighted
@@ -774,6 +777,9 @@ pub enum DataKey4 {
     /// Applications an open offer has received, in arrival order, bounded by
     /// `MAX_OPEN_OFFER_APPLICATIONS` (issue #757).
     OpenOfferApplications(String),
+    /// Candidate referrer `(address, bps)` attached to an engagement at
+    /// creation (issue #752).
+    EngagementCandidateReferrer(String),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

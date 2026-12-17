@@ -47,6 +47,7 @@
 //! | `cancellation_expired` | — | `engagement::accept_cancellation` | 1 |
 //! | `CancelReasonEmpty` | — | `engagement::cancel_engagement_with_reason` | 1 |
 //! | `CancelReasonTooLong` | — | `engagement::cancel_engagement_with_reason` | 1 |
+//! | `CandidateReferrerCollision` | — | `engagement::create_engagement_impl` | 1 |
 //! | `Cannot expire completed engagement` | — | `admin::expire_engagement` | 1 |
 //! | `CompanyActiveLimitReached` | — | `engagement::create_engagement_impl` | 1 |
 //! | `CompanyAlreadyActed` | — | `milestones::withdraw_proof` | 1 |
@@ -112,6 +113,7 @@
 //! | `InvalidBondAmount` | — | `bonds::escrow_bond` | 1 |
 //! | `InvalidBondForfeitBps` | — | `bonds::set_bond_forfeit_bps` | 1 |
 //! | `InvalidBundleId` | — | `bonds::create_engagement_bundle` | 1 |
+//! | `InvalidCandidateReferralBps` | — | `admin::set_max_candidate_referral_bps`, `engagement::create_engagement_impl` | 2 |
 //! | `InvalidCancellationBps` | — | `engagement::propose_cancellation` | 1 |
 //! | `InvalidContractPdfHash` | — | `engagement::create_engagement_impl` | 1 |
 //! | `InvalidDelegate` | — | `disputes::set_arbiter_vote_delegate` | 1 |

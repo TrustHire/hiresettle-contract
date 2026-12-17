@@ -900,9 +900,14 @@ impl HireSettleContract {
                     net_payment,
                     duration,
                 ),
-                None => {
-                    Self::distribute_recruiter_payout(env, &engagement, net_payment, &token_client, true)
-                }
+                None => Self::distribute_recruiter_payout_for(
+                    env,
+                    &engagement,
+                    net_payment,
+                    &token_client,
+                    true,
+                    milestone.kind == MilestoneKind::Placement,
+                ),
             }
         }
 
@@ -2098,7 +2103,19 @@ impl HireSettleContract {
         Self::add_token_aggregate(&env, DataKey3::TokenStreamed(engagement.token.clone()), -amount);
 
         let token_client = token::Client::new(&env, &engagement.token);
-        Self::distribute_recruiter_payout(&env, &engagement, amount, &token_client, true);
+        // Issue #752: streamed Placement payouts pay the candidate referrer too.
+        let is_placement = engagement
+            .milestones
+            .get(milestone_index)
+            .is_some_and(|m| m.kind == MilestoneKind::Placement);
+        Self::distribute_recruiter_payout_for(
+            &env,
+            &engagement,
+            amount,
+            &token_client,
+            true,
+            is_placement,
+        );
 
         env.events().publish(
             (

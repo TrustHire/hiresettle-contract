@@ -443,6 +443,11 @@ pub struct EngagementConfig {
     pub withholding_address: Option<Address>,
     /// Withholding rate in basis points (issue #670).
     pub withholding_bps: u32,
+    /// Optional candidate referrer `(address, bps)` (issue #752). `bps` is the
+    /// share of the recruiter's net payout, after platform fee and withholding,
+    /// paid to the referrer on each Placement payout. Capped by the admin's
+    /// `set_max_candidate_referral_bps`. `None` pays no referrer.
+    pub candidate_referrer: Option<(Address, u32)>,
 }
 /// Vesting record for a streamed milestone payout (issue #466), stored under
 /// `DataKey::StreamedPayout(engagement_id, milestone_index)`.
@@ -1213,6 +1218,9 @@ pub struct PayoutBreakdown {
     pub gross: i128,
     pub platform_fee: i128,
     pub withholding: i128,
+    /// Candidate referrer share carved out of the net (issue #752). Quoted as
+    /// a Placement payout; Retention and Retainer payouts never pay it.
+    pub candidate_referral: i128,
     pub net: i128,
     pub total_bps: u32,
 }

@@ -202,6 +202,7 @@ fn default_config() -> EngagementConfig {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        candidate_referrer: None,
     }
 }
 
@@ -1434,6 +1435,7 @@ fn test_metadata_hash_present() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            candidate_referrer: None,
         },
     );
 
@@ -1504,6 +1506,7 @@ fn test_metadata_hash_empty_string_rejected() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            candidate_referrer: None,
         },
     );
 }
@@ -1543,6 +1546,7 @@ fn test_co_recruiter_60_40_split() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -1647,6 +1651,7 @@ fn test_split_bps_over_10000_rejected() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -1699,6 +1704,7 @@ fn test_co_recruiter_gets_remainder() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -1766,6 +1772,7 @@ fn test_co_recruiter_summary_fields() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -1822,6 +1829,7 @@ fn test_split_bps_10000_accepted() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -7794,6 +7802,7 @@ fn test_co_recruiter_split_with_platform_fee() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -8219,6 +8228,7 @@ fn test_co_recruiter_split_with_odd_percentage_remainder() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -9643,6 +9653,7 @@ fn test_split_amendment_applies_to_future_not_past() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            candidate_referrer: None,
         },
     );
 
@@ -9707,6 +9718,7 @@ fn test_split_amendment_proposer_cannot_accept() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            candidate_referrer: None,
         },
     );
     client.propose_split_amendment(&recruiter, &eng_id, &5_000);
@@ -9742,6 +9754,7 @@ fn test_split_amendment_expires() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            candidate_referrer: None,
         },
     );
     client.set_amendment_ttl(&company, &100);
@@ -15665,6 +15678,7 @@ fn test_fees_with_co_recruiter_split_distribution() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        candidate_referrer: None,
     };
 
     let eng_id = String::from_str(&env, "ENG-FEE-CO");

@@ -585,6 +585,17 @@ impl HireSettleContract {
             }
         }
 
+        // Issue #752: the candidate referrer share is capped by the admin
+        // maximum (0 disables it) and cannot be the company or the recruiter.
+        if let Some((referrer, bps)) = &config.candidate_referrer {
+            if *bps == 0 || *bps > Self::get_max_candidate_referral_bps(env.clone()) {
+                panic!("InvalidCandidateReferralBps");
+            }
+            if *referrer == company || *referrer == recruiter {
+                panic!("CandidateReferrerCollision");
+            }
+        }
+
         let mut total_percent: u32 = 0;
         for i in 0..milestones.len() {
             total_percent += milestones.get(i).unwrap().payment_percent;
@@ -598,6 +609,14 @@ impl HireSettleContract {
             env.storage()
                 .persistent()
                 .set(&DataKey4::EngagementInsured(engagement_id.clone()), &true);
+        }
+
+        // Issue #752: persist the candidate referrer; it is paid at Placement payouts.
+        if let Some(referrer) = &config.candidate_referrer {
+            env.storage().persistent().set(
+                &DataKey4::EngagementCandidateReferrer(engagement_id.clone()),
+                referrer,
+            );
         }
 
         // Issue #461: prerequisite indices must be in range and acyclic.
