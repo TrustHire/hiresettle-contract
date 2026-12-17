@@ -30,6 +30,32 @@ pub struct PaymentPlanParams {
     pub config: EngagementConfig,
 }
 
+/// Issue #748: bundled arguments for `create_salary_engagement`, keeping the
+/// contract function within Soroban's 10-parameter limit.
+#[contracttype]
+#[derive(Clone)]
+pub struct SalaryEngagementParams {
+    pub token: Address,
+    pub fee_bps: u32,
+    pub salary_commitment: BytesN<32>,
+    pub escrow_estimate: i128,
+    pub job_title: String,
+    pub milestones: Vec<Milestone>,
+    pub retention_days: Vec<u32>,
+    pub config: EngagementConfig,
+}
+
+/// Issue #748: hidden fee terms of a salary-percentage engagement. The fee is
+/// `salary * fee_bps / 10_000`, where `salary` is revealed (with its salt) when
+/// the Placement milestone is confirmed and checked against `commitment`.
+#[contracttype]
+#[derive(Clone)]
+pub struct SalaryTerms {
+    pub fee_bps: u32,
+    pub commitment: BytesN<32>,
+    pub revealed: bool,
+}
+
 /// A payment and workflow checkpoint belonging to an [`Engagement`]'s `milestones`.
 #[contracttype]
 #[derive(Clone)]

@@ -780,6 +780,8 @@ pub enum DataKey4 {
     /// Candidate referrer `(address, bps)` attached to an engagement at
     /// creation (issue #752).
     EngagementCandidateReferrer(String),
+    /// Hidden salary-percentage fee terms and reveal state (issue #748).
+    SalaryTerms(String),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

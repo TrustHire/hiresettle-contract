@@ -34,7 +34,7 @@ extern crate std;
 use super::*;
 use soroban_sdk::{
     testutils::{Address as _, Events, Ledger, MockAuth, MockAuthInvoke},
-    contract, contractimpl, token, vec, Address, Env, IntoVal, String, Symbol,
+    contract, contractimpl, token, vec, Address, BytesN, Env, IntoVal, String, Symbol,
     TryIntoVal,
     Vec,
 };
@@ -16235,4 +16235,133 @@ fn test_open_offer_select_by_non_company_rejected() {
     create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-STRANGER");
     client.apply_to_open_offer(&recruiter, &id, &String::from_str(&env, "pitch"));
     client.select_applicant(&stranger, &id, &recruiter);
+}
+
+// ====================================================================
+// ISSUE #748 — SALARY-PERCENTAGE ENGAGEMENTS
+// ====================================================================
+
+fn create_salary_engagement_for_test(
+    env: &Env,
+    client: &HireSettleContractClient,
+    token_id: &Address,
+    company: &Address,
+    recruiter: &Address,
+    arbiter: &Address,
+    id: &str,
+    salary_commitment: BytesN<32>,
+    escrow_estimate: i128,
+) {
+    client.create_salary_engagement(
+        &String::from_str(env, id),
+        company,
+        recruiter,
+        &ArbiterSetup {
+            arbiters: vec![env, arbiter.clone()],
+            quorum: 1,
+            weights: None,
+        },
+        &SalaryEngagementParams {
+            token: token_id.clone(),
+            fee_bps: 2_000,
+            salary_commitment,
+            escrow_estimate,
+            job_title: String::from_str(env, "Senior Engineer"),
+            milestones: build_milestones(env),
+            retention_days: vec![env, 30u32, 90u32],
+            config: default_config(),
+        },
+    );
+}
+
+#[test]
+fn test_salary_reveal_settles_shortfall_and_pays_fee() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    let salary: i128 = 4_000_000_000;
+    let salt = BytesN::from_array(&env, &[7u8; 32]);
+    let commitment = client.hash_salary_commitment(&salary, &salt);
+
+    // Estimate 500M is below the real fee of 20% * 4B = 800M.
+    create_salary_engagement_for_test(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SAL-SHORT",
+        commitment, 500_000_000,
+    );
+    let eng_id = String::from_str(&env, "ENG-SAL-SHORT");
+    assert_eq!(client.get_engagement(&eng_id).total_amount, 500_000_000);
+
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://QmPlaced"));
+    client.confirm_placement_with_salary(&company, &eng_id, &0, &salary, &salt);
+
+    let eng = client.get_engagement(&eng_id);
+    assert_eq!(eng.total_amount, 800_000_000);
+    // Placement milestone is 30% of the revealed total.
+    assert_eq!(eng.released_amount, 240_000_000);
+    assert_eq!(token_client.balance(&recruiter), 240_000_000);
+    // Escrow now holds the revealed total minus what was paid out.
+    assert_eq!(token_client.balance(&contract_id), 560_000_000);
+    assert!(has_event(&env, "salary_revealed"));
+}
+
+#[test]
+fn test_salary_reveal_refunds_excess_escrow() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    let salary: i128 = 2_000_000_000;
+    let salt = BytesN::from_array(&env, &[9u8; 32]);
+    let commitment = client.hash_salary_commitment(&salary, &salt);
+
+    // Estimate 1B is above the real fee of 20% * 2B = 400M.
+    let before = token_client.balance(&company);
+    create_salary_engagement_for_test(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SAL-EXCESS",
+        commitment, 1_000_000_000,
+    );
+    let eng_id = String::from_str(&env, "ENG-SAL-EXCESS");
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://QmPlaced"));
+    client.confirm_placement_with_salary(&company, &eng_id, &0, &salary, &salt);
+
+    assert_eq!(client.get_engagement(&eng_id).total_amount, 400_000_000);
+    // 600M excess refunded, so the company is out 400M net. The contract still
+    // holds 400M less the 120M (30%) Placement payout to the recruiter.
+    assert_eq!(token_client.balance(&company), before - 400_000_000);
+    assert_eq!(token_client.balance(&recruiter), 120_000_000);
+    assert_eq!(token_client.balance(&contract_id), 280_000_000);
+}
+
+#[test]
+#[should_panic(expected = "SalaryCommitmentMismatch")]
+fn test_salary_reveal_wrong_salt_panics() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let salt = BytesN::from_array(&env, &[1u8; 32]);
+    let commitment = client.hash_salary_commitment(&4_000_000_000i128, &salt);
+
+    create_salary_engagement_for_test(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SAL-BADSALT",
+        commitment, 1_000_000_000,
+    );
+    let eng_id = String::from_str(&env, "ENG-SAL-BADSALT");
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://QmPlaced"));
+    let wrong_salt = BytesN::from_array(&env, &[2u8; 32]);
+    client.confirm_placement_with_salary(&company, &eng_id, &0, &4_000_000_000i128, &wrong_salt);
+}
+
+#[test]
+#[should_panic(expected = "SalaryNotRevealed")]
+fn test_salary_engagement_cannot_pay_before_reveal() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let salt = BytesN::from_array(&env, &[3u8; 32]);
+    let commitment = client.hash_salary_commitment(&4_000_000_000i128, &salt);
+
+    create_salary_engagement_for_test(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SAL-NOREVEAL",
+        commitment, 1_000_000_000,
+    );
+    let eng_id = String::from_str(&env, "ENG-SAL-NOREVEAL");
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://QmPlaced"));
+    client.confirm_milestone(&company, &eng_id, &0);
 }
