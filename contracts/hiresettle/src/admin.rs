@@ -72,6 +72,7 @@ impl HireSettleContract {
     pub fn set_platform_fee(env: Env, caller: Address, bps: u32, treasury: Address) {
         Self::assert_not_paused(&env);
         Self::assert_fee_manager(&env, &caller);
+        Self::assert_parameter_not_frozen(&env, FN_SET_PLATFORM_FEE);
 
         if bps > MAX_PLATFORM_FEE_BPS {
             panic!("FeeTooHigh");
@@ -121,6 +122,7 @@ impl HireSettleContract {
     pub fn schedule_platform_fee(env: Env, caller: Address, bps: u32, treasury: Address) {
         Self::assert_not_paused(&env);
         Self::assert_fee_manager(&env, &caller);
+        Self::assert_parameter_not_frozen(&env, FN_SET_PLATFORM_FEE);
 
         if bps > MAX_PLATFORM_FEE_BPS {
             panic!("FeeTooHigh");
@@ -142,6 +144,7 @@ impl HireSettleContract {
     /// `("fee_change_applied",)` with `(bps, treasury)`, followed by the usual
     /// `("platform_fee_set",)` with `(bps, treasury)`.
     pub fn apply_scheduled_fee(env: Env) {
+        Self::assert_parameter_not_frozen(&env, FN_SET_PLATFORM_FEE);
         let scheduled: ScheduledPlatformFee = env
             .storage()
             .instance()
@@ -582,6 +585,7 @@ impl HireSettleContract {
     pub fn set_referral_discount_bps(env: Env, admin: Address, bps: u32) {
         Self::assert_not_paused(&env);
         Self::assert_admin(&env, &admin);
+        Self::assert_parameter_not_frozen(&env, FN_SET_REFERRAL_DISCOUNT_BPS);
         if bps > MAX_PLATFORM_FEE_BPS {
             panic!("discount too high");
         }
@@ -782,6 +786,7 @@ impl HireSettleContract {
     /// Panics with "unauthorized" if caller is not admin.
     pub fn set_min_amount(env: Env, admin: Address, amount: i128) {
         Self::assert_admin(&env, &admin);
+        Self::assert_parameter_not_frozen(&env, FN_SET_MIN_AMOUNT);
 
         if Self::defer_if_sensitive(
             &env,
@@ -1002,6 +1007,7 @@ impl HireSettleContract {
     /// - `"InvalidOutflowLimit"` — `limit` is not positive.
     pub fn set_token_outflow_limit(env: Env, admin: Address, token: Address, limit: i128) {
         Self::assert_admin(&env, &admin);
+        Self::assert_parameter_not_frozen(&env, FN_SET_TOKEN_OUTFLOW_LIMIT);
         if limit <= 0 {
             panic!("InvalidOutflowLimit");
         }
@@ -1648,6 +1654,7 @@ impl HireSettleContract {
     /// (issue #473), stores a pending change instead of applying immediately.
     pub fn set_token_allowlist_enabled(env: Env, admin: Address, enabled: bool) {
         Self::assert_admin(&env, &admin);
+        Self::assert_parameter_not_frozen(&env, FN_SET_TOKEN_ALLOWLIST_ENABLED);
         if Self::defer_if_sensitive(
             &env,
             FN_SET_TOKEN_ALLOWLIST_ENABLED,
@@ -1905,6 +1912,8 @@ impl HireSettleContract {
         Self::extend_persistent_if_present(&env, &DataKey2::FeeTierSnapshot(id.clone()), extend_to);
         Self::extend_persistent_if_present(&env, &DataKey::FeeWaived(id.clone()), extend_to);
         Self::extend_persistent_if_present(&env, &DataKey2::PoolFunded(id.clone()), extend_to);
+        Self::extend_persistent_if_present(&env, &DataKey4::RetainerAutoFund(id.clone()), extend_to);
+        Self::extend_persistent_if_present(&env, &DataKey4::RetainerAutoFunded(id.clone()), extend_to);
         Self::extend_persistent_if_present(&env, &DataKey2::PullPayouts(id.clone()), extend_to);
         Self::extend_persistent_if_present(&env, &DataKey2::DisputeHistory(id.clone()), extend_to);
         Self::extend_persistent_if_present(&env, &DataKey2::StatusHistory(id), extend_to);
@@ -2223,12 +2232,23 @@ impl HireSettleContract {
             panic!("MigrationTargetUnsupported");
         }
 
+        // Issue #797: freezing is permanent, so no migration step may drop a
+        // frozen parameter.
+        let frozen_before = Self::frozen_parameters_internal(&env);
+
         let mut version = current;
         while version < target_version {
             version += 1;
             match version {
                 1 => Self::migration_step_v1(&env),
                 _ => panic!("UnknownMigrationStep"),
+            }
+        }
+
+        let frozen_after = Self::frozen_parameters_internal(&env);
+        for fn_id in frozen_before.iter() {
+            if !frozen_after.contains(fn_id) {
+                panic!("FrozenParameterRemoved");
             }
         }
 
@@ -2300,6 +2320,7 @@ impl HireSettleContract {
     /// Panics with "ArbiterFeeTooHigh" if bps > 200.
     pub fn set_arbiter_fee(env: Env, admin: Address, bps: u32) {
         Self::assert_admin(&env, &admin);
+        Self::assert_parameter_not_frozen(&env, FN_SET_ARBITER_FEE);
         if bps > MAX_ARBITER_FEE_BPS {
             panic!("ArbiterFeeTooHigh");
         }

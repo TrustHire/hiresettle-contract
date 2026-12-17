@@ -443,6 +443,8 @@ pub struct EngagementConfig {
     pub withholding_address: Option<Address>,
     /// Withholding rate in basis points (issue #670).
     pub withholding_bps: u32,
+    /// Fund retainer instalments from the company pool at claim (issue #801).
+    pub retainer_auto_fund: bool,
 }
 /// Vesting record for a streamed milestone payout (issue #466), stored under
 /// `DataKey::StreamedPayout(engagement_id, milestone_index)`.

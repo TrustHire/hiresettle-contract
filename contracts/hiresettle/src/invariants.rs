@@ -62,7 +62,9 @@ impl HireSettleContract {
                 m.status == MilestoneStatus::Confirmed || m.status == MilestoneStatus::Resolved
             }),
             EngagementStatus::Offered => {
-                released == 0
+                // Issue #801: an auto-funded retainer share is carved out
+                // into `released_amount` at creation.
+                released == Self::retainer_carve_out_internal(&env, &engagement_id)
                     && engagement.milestones.iter().all(|m| match m.kind {
                         MilestoneKind::Placement | MilestoneKind::Retainer(_) => {
                             m.status == MilestoneStatus::Pending

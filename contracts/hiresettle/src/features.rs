@@ -439,6 +439,11 @@ impl HireSettleContract {
     }
 
     pub(crate) fn apply_pending_config_change(env: &Env, pending: &PendingConfigChange) {
+        // Issue #797: a change proposed before its parameter was frozen can
+        // never be applied.
+        if pending.fn_id != FN_CONFIG_CHANGE_NOOP {
+            Self::assert_parameter_not_frozen(env, pending.fn_id);
+        }
         match pending.fn_id {
             FN_CONFIG_CHANGE_NOOP => {}
             FN_SET_PLATFORM_FEE => {
@@ -521,7 +526,7 @@ impl HireSettleContract {
                     .persistent()
                     .set(&DataKey::Config(ConfigKey::TokenOutflowLimits), &limits);
                 env.events().publish(
-                    (Symbol::new(&env, "token_outflow_limit_set"),),
+                    (Symbol::new(env, "token_outflow_limit_set"),),
                     (token, pending.i128_val),
                 );
             }
@@ -723,6 +728,7 @@ impl HireSettleContract {
     pub fn set_fee_rebate_bps(env: Env, admin: Address, bps: u32) {
         Self::assert_not_paused(&env);
         Self::assert_admin(&env, &admin);
+        Self::assert_parameter_not_frozen(&env, FN_SET_FEE_REBATE_BPS);
         if bps > MAX_PLATFORM_FEE_BPS {
             panic!("FeeTooHigh");
         }
