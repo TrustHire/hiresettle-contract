@@ -271,6 +271,10 @@ pub enum ConfigKey {
     /// Per-token maximum allowed outflow in stroops (issue #690); an absent
     /// entry means unlimited (no breaker).
     TokenOutflowLimits,
+    /// Fraction of the remaining escrow a recruiter bond must keep covering,
+    /// in basis points (issue #763). Bond above this is releasable via
+    /// `release_excess_bond`. Default 10_000 (100 %).
+    BondRatioBps,
 }
 
 /// Role of a company team member (issue #575): which company-gated actions

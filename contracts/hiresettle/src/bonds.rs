@@ -169,6 +169,125 @@ impl HireSettleContract {
         );
     }
 
+    /// Admin sets the fraction of remaining escrow, in basis points, that a
+    /// recruiter bond must keep covering (issue #763). Must be ≤ 10 000;
+    /// default 10 000 (100 %), which never releases bond below remaining escrow.
+    pub fn set_bond_ratio_bps(env: Env, admin: Address, bps: u32) {
+        Self::assert_admin(&env, &admin);
+        if bps > FULL_SPLIT_BPS {
+            panic!("InvalidBondRatioBps");
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::Config(ConfigKey::BondRatioBps), &bps);
+        env.events()
+            .publish((Symbol::new(&env, "bond_ratio_bps_set"),), bps);
+    }
+
+    /// Return the configured bond ratio in basis points (issue #763).
+    pub fn get_bond_ratio_bps(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::BondRatioBps))
+            .unwrap_or(FULL_SPLIT_BPS)
+    }
+
+    /// Recruiter adds collateral to their engagement's unsettled recruiter
+    /// bond (issue #763). Panics with `"NoOpenRecruiterBond"` when there is no
+    /// unsettled bond to top up.
+    pub fn top_up_recruiter_bond(env: Env, recruiter: Address, engagement_id: String, amount: i128) {
+        Self::assert_not_paused(&env);
+        recruiter.require_auth();
+
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        if engagement.recruiter != recruiter {
+            panic!("{}", ERR_UNAUTHORIZED);
+        }
+        let key = DataKey2::RecruiterBond(engagement_id.clone());
+        let mut bond = match env.storage().persistent().get::<DataKey2, RecruiterBond>(&key) {
+            Some(b) if !b.settled => b,
+            _ => panic!("NoOpenRecruiterBond"),
+        };
+        if amount <= 0 {
+            panic!("InvalidBondAmount");
+        }
+
+        token::Client::new(&env, &engagement.token).transfer(
+            &recruiter,
+            &env.current_contract_address(),
+            &amount,
+        );
+        bond.amount += amount;
+        env.storage().persistent().set(&key, &bond);
+        env.storage().persistent().extend_ttl(&key, 100_000, 6_300_000);
+        Self::add_token_aggregate(&env, DataKey3::TokenBonded(engagement.token.clone()), amount);
+
+        env.events().publish(
+            (Symbol::new(&env, "recruiter_bond_topped_up"), engagement_id),
+            (amount, bond.amount),
+        );
+    }
+
+    /// Release the part of the recruiter bond above
+    /// `remaining_escrow * bond_ratio` back to the recruiter (issue #763).
+    /// Returns the amount released, which is `0` when nothing is excess.
+    ///
+    /// The bond is only reduced here, so a later forfeit is computed on the
+    /// current bond amount.
+    ///
+    /// # Panics
+    /// - `"unauthorized"` — `recruiter` is not the engagement's recruiter.
+    /// - `"NoOpenRecruiterBond"` — no unsettled recruiter bond exists.
+    /// - `"MilestoneDisputed"` — a milestone is `Disputed`; no release while a
+    ///   dispute is open.
+    /// - `"BondRejectionPending"` — a rejected milestone was never
+    ///   re-confirmed or resolved, so the bond is still at forfeit risk.
+    pub fn release_excess_bond(env: Env, recruiter: Address, engagement_id: String) -> i128 {
+        Self::assert_not_paused(&env);
+        recruiter.require_auth();
+
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        if engagement.recruiter != recruiter {
+            panic!("{}", ERR_UNAUTHORIZED);
+        }
+        for i in 0..engagement.milestones.len() {
+            if engagement.milestones.get(i).unwrap().status == MilestoneStatus::Disputed {
+                panic!("MilestoneDisputed");
+            }
+        }
+
+        let key = DataKey2::RecruiterBond(engagement_id.clone());
+        let mut bond = match env.storage().persistent().get::<DataKey2, RecruiterBond>(&key) {
+            Some(b) if !b.settled => b,
+            _ => panic!("NoOpenRecruiterBond"),
+        };
+        if !bond.rejected_milestones.is_empty() {
+            panic!("BondRejectionPending");
+        }
+
+        let remaining = Self::get_escrow_balance(env.clone(), engagement_id.clone());
+        let ratio = Self::get_bond_ratio_bps(env.clone()) as i128;
+        let required = (remaining * ratio) / (FULL_SPLIT_BPS as i128);
+        let excess = bond.amount - required;
+        if excess <= 0 {
+            return 0;
+        }
+
+        bond.amount -= excess;
+        env.storage().persistent().set(&key, &bond);
+        env.storage().persistent().extend_ttl(&key, 100_000, 6_300_000);
+        Self::add_token_aggregate(&env, DataKey3::TokenBonded(engagement.token.clone()), -excess);
+
+        let token_client = token::Client::new(&env, &engagement.token);
+        Self::pay_or_credit_recruiter(&env, &engagement, &token_client, &recruiter, excess);
+
+        env.events().publish(
+            (Symbol::new(&env, "recruiter_bond_excess_released"), engagement_id),
+            (excess, bond.amount),
+        );
+        excess
+    }
+
     // ----------------------------------------------------------
     // ISSUE #506 — CO-RECRUITER COLLATERAL BOND
     // ----------------------------------------------------------
@@ -652,4 +771,96 @@ mod tests {
         assert_eq!(page_1.len(), 1);
     }
 
+    /// Create a 100 000 000-stroop engagement with a 10 000 000 recruiter bond.
+    fn create_recruiter_bonded_engagement(
+        env: &Env,
+        client: &HireSettleContractClient,
+        token_id: &Address,
+        company: &Address,
+        recruiter: &Address,
+        arbiter: &Address,
+        engagement_id: &str,
+    ) -> String {
+        let id = String::from_str(env, engagement_id);
+        let mut config = default_config();
+        config.recruiter_bond_amount = Some(10_000_000);
+        client.create_engagement(
+            &id,
+            company,
+            recruiter,
+            &ArbiterSetup {
+                arbiters: vec![env, arbiter.clone()],
+                quorum: 1,
+                weights: None,
+            },
+            token_id,
+            &100_000_000,
+            &String::from_str(env, "Engineer"),
+            &build_milestones(env),
+            &vec![env, 30u32],
+            &config,
+        );
+        id
+    }
+
+    // ============================================================
+    // ISSUE #763: top up the recruiter bond, then release the excess
+    // ============================================================
+    #[test]
+    fn test_recruiter_bond_top_up_and_release_excess() {
+        let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+        let client = HireSettleContractClient::new(&env, &contract_id);
+        let token_client = token::Client::new(&env, &token_id);
+        let id = create_recruiter_bonded_engagement(
+            &env, &client, &token_id, &company, &recruiter, &arbiter, "eng-763a",
+        );
+        let tracked_bonded = || {
+            env.as_contract(&contract_id, || {
+                env.storage()
+                    .persistent()
+                    .get::<DataKey3, i128>(&DataKey3::TokenBonded(token_id.clone()))
+                    .unwrap_or(0)
+            })
+        };
+
+        // Ratio 10 %: required bond = 10 % of 100 000 000 remaining = 10 000 000.
+        client.set_bond_ratio_bps(&company, &1_000u32);
+        assert_eq!(client.release_excess_bond(&recruiter, &id), 0);
+
+        client.top_up_recruiter_bond(&recruiter, &id, &5_000_000);
+        assert_eq!(client.get_recruiter_bond(&id), Some((15_000_000, false)));
+        assert_eq!(tracked_bonded(), 15_000_000);
+
+        let recruiter_before = token_client.balance(&recruiter);
+        assert_eq!(client.release_excess_bond(&recruiter, &id), 5_000_000);
+        assert_eq!(client.get_recruiter_bond(&id), Some((10_000_000, false)));
+        assert_eq!(tracked_bonded(), 10_000_000);
+        assert_eq!(token_client.balance(&recruiter) - recruiter_before, 5_000_000);
+    }
+
+    // ============================================================
+    // ISSUE #763: no excess release while a dispute is open
+    // ============================================================
+    #[test]
+    #[should_panic(expected = "MilestoneDisputed")]
+    fn test_recruiter_bond_excess_blocked_during_dispute() {
+        let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+        let client = HireSettleContractClient::new(&env, &contract_id);
+        let id = create_recruiter_bonded_engagement(
+            &env, &client, &token_id, &company, &recruiter, &arbiter, "eng-763b",
+        );
+
+        client.set_bond_ratio_bps(&company, &1_000u32);
+        client.top_up_recruiter_bond(&recruiter, &id, &5_000_000);
+        client.submit_proof(&recruiter, &id, &0u32, &String::from_str(&env, "proof"));
+        client.raise_dispute(
+            &company,
+            &id,
+            &0u32,
+            &String::from_str(&env, "Invalid"),
+            &DisputeCategory::ProofInvalid,
+        );
+
+        client.release_excess_bond(&recruiter, &id);
+    }
 }
