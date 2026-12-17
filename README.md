@@ -294,6 +294,7 @@ rate_recruiter ◄── Completed ◄── confirm_milestone(1) ◄── subm
 - **Vesting payouts over time?** See [Streamed Milestone Payouts (#466)](#streamed-milestone-payouts-466).
 - **Capping how many engagements a recruiter holds?** See [Recruiter Active-Engagement Caps (#482)](#recruiter-active-engagement-caps-482).
 - **Shortening proof cooldowns for well-rated recruiters?** See [Rating-Based Proof Cooldown Discount (#470)](#rating-based-proof-cooldown-discount-470).
+- **Recording an arbiter's conflict of interest, or suspending a pool member from draws?** See [Conflict-of-Interest Declarations & Pool Suspension (#711)](#conflict-of-interest-declarations--pool-suspension-711).
 
 ---
 
@@ -1750,6 +1751,7 @@ engagement is quarantined.
 | Let another address vote for my slot                   | `set_arbiter_vote_delegate`                                            | Arbiter               |
 | Step aside from one dispute                            | `recuse_arbiter`                                                       | Arbiter               |
 | Hand my seat to a successor                            | `nominate_arbiter_successor`, then the successor calls `claim_arbiter` | Arbiter, then nominee |
+| Declare a conflict of interest on an engagement        | `declare_conflict_of_interest` ([details](#conflict-of-interest-declarations--pool-suspension-711)) | Arbiter |
 | Decide an escalated dispute                            | `super_arbiter_resolve`                                                | Super-arbiter         |
 
 #### Emergency signers
@@ -1795,6 +1797,8 @@ holds, so a keeper or either party can run them.
 | Tune limits                                   | `set_max_active_per_company`, `set_max_replacements`, `set_max_active_per_recruiter` ([details](#recruiter-active-engagement-caps-482)) |
 | Configure arbitration                         | `set_super_arbiter`, `set_arbiter_fee`, `set_split_voting_enabled`, `add_arbiter_pool_member`, `remove_arbiter_pool_member`, `set_bond_forfeit_bps`                                                              |
 | Grow or shrink one engagement's arbiter panel | `admin_add_arbiter` / `admin_remove_arbiter`                                                                                                                                                                     |
+| Clear a conflict declaration made in error    | `clear_conflict_declaration` ([details](#conflict-of-interest-declarations--pool-suspension-711))                                                                                                                 |
+| Keep a pool member out of new random draws    | `suspend_arbiter_pool_member` / `unsuspend_arbiter_pool_member` ([details](#conflict-of-interest-declarations--pool-suspension-711))                                                                             |
 | Configure payout-token swaps                  | `set_swap_adapter` / `clear_swap_adapter` ([details](#recruiter-payout-tokens-and-the-swap-adapter-458))                                                                                                         |
 | Mark a recruiter as verified                  | `set_recruiter_verified`                                                                                                                                                                                         |
 | Upgrade the contract                          | `set_upgrade_lock_duration`, `propose_upgrade`, then anyone calls `execute_upgrade`                                                                                                                              |
@@ -2352,6 +2356,47 @@ The drawn panel is passed straight into the normal engagement-creation path with
 Panics: `ArbiterPoolTooSmall` (the pool, after excluding the company, recruiter, and suspended members, has fewer than `panel_size` eligible candidates), `AlreadyInPool`, `NotInPool`, `InvalidUntilLedger`, plus everything `create_engagement` panics on (including `invalid quorum` when `quorum` is 0 or exceeds `panel_size`).
 
 Events: `("arbiter_pool_added",)` with `address`; `("arbiter_pool_removed",)` with `address`; `("arbiter_suspended",)` with `(arbiter, until_ledger)`; `("arbiter_unsuspended",)` with `arbiter`; `("arbiters_drawn", engagement_id)` with the drawn panel, emitted before `engagement_created`.
+
+#### Conflict-of-Interest Declarations & Pool Suspension (#711)
+
+An arbiter on an engagement's panel can declare a conflict of interest on that engagement, and the admin can suspend a pool member from new random panel draws for a period. **A declaration is informational only.** It does not stop the arbiter from voting, does not change quorum, and does not affect panel draws (see **Effect of a conflict** below).
+
+| Function                                                                                    | Caller  | Description                                                                                                                                                                                                                       |
+| ------------------------------------------------------------------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `declare_conflict_of_interest(arbiter, engagement_id, reason)`                              | Arbiter | Record a conflict on this engagement. The arbiter must be on its panel. `reason` is at most 256 characters. Panics `engagement not found`, `unauthorized`, `ConflictReasonTooLong`, `ConflictAlreadyDeclared`.                         |
+| `clear_conflict_declaration(admin, engagement_id, arbiter)`                                 | Admin   | Mark an active declaration inactive, e.g. if it was made in error. The record is kept. Panics `engagement not found`, `unauthorized`, `NoConflictDeclaration`.                                                                    |
+| `get_conflict_declaration(engagement_id, arbiter)` → `Option<ConflictDeclaration>`          | Anyone  | The arbiter's active declaration on this engagement, or `None` if there is none (including after a clear).                                                                                                                         |
+| `get_engagement_conflicts(engagement_id)` → `Vec<ConflictDeclaration>`                      | Anyone  | Active declarations held by the engagement's current panel members. Panics `engagement not found`.                                                                                                                                |
+| `suspend_arbiter_pool_member(admin, arbiter, until_ledger)`                                 | Admin   | Exclude a pool member from new random panel draws while the current ledger is below `until_ledger`. Replaces any existing suspension. Panics `NotInPool`, `InvalidUntilLedger`.                                                    |
+| `unsuspend_arbiter_pool_member(admin, arbiter)`                                             | Admin   | Lift a suspension early. No-op if not suspended. Panics `NotInPool`.                                                                                                                                                              |
+| `get_arbiter_suspension(arbiter)` → `Option<u32>`                                           | Anyone  | The ledger a member is suspended until, or `None` if it is not currently suspended.                                                                                                                                               |
+
+Admin calls in this table also panic `NoAdmin` once the admin role has been renounced.
+
+**`ConflictDeclaration` fields.**
+
+- `arbiter: Address`: the arbiter who made the declaration.
+- `reason: String`: free text, at most 256 characters.
+- `declared_at_ledger: u32`: the ledger in which it was declared. Declaring again after a clear overwrites the record, so this reflects the newer declaration.
+- `active: bool`: `true` after `declare_conflict_of_interest`, `false` after `clear_conflict_declaration`. The two getters return only active declarations.
+
+**Effect of a conflict.** None of the following change when a declaration is active:
+
+- **Voting.** `cast_arbiter_vote` and `cast_arbiter_split_vote` do not check declarations, so a conflicted arbiter can still vote. To step aside from one dispute, the arbiter must call [`recuse_arbiter`](#arbiter-self-recusal-477) instead.
+- **Quorum.** The approval quorum and the rejection math are computed as if the arbiter were still live.
+- **Panel.** The arbiter stays on the panel. Removing it needs the normal [succession](#arbiter-succession) or [panel resize](#admin-panel-resize-507) flows.
+- **Random draws.** Draws on other engagements do not exclude an arbiter because it has declared a conflict on this one. To keep a member out of draws, the admin suspends it.
+
+Integrations that need to enforce a conflict must do so off-chain or through per-dispute recusal.
+
+**Pool suspension semantics.**
+
+- Only random draws (`create_engagement_random_panel`) check suspension. Suspended members keep their stats and any seats they already hold, and they can still vote on existing panels.
+- A suspension is in force while the current ledger is below `until_ledger`. `until_ledger` must be in the future when set, or the call panics `InvalidUntilLedger`.
+- Expiry is automatic and lazy. Nothing is cleaned up and no event is emitted. From the expiry ledger onward, `get_arbiter_suspension` returns `None` and the member is drawable again.
+- Removing a member from the pool does not clear its suspension record. If the member is re-added before `until_ledger`, it is still suspended.
+
+Events: `("conflict_declared", engagement_id)` with `arbiter`; `("conflict_cleared", engagement_id)` with `arbiter`; `("arbiter_suspended",)` with `(arbiter, until_ledger)`; `("arbiter_unsuspended",)` with `arbiter`.
 
 #### Admin Panel Resize (#507)
 
@@ -2986,6 +3031,9 @@ argument and return-type details.
 | Show the emergency signer set and threshold | `get_emergency_signers` |
 | Show the in-flight emergency signer rotation vote | `get_signer_rotation_vote` |
 | Show open dispute count on an engagement                               | `get_active_dispute_count`                                                    |
+| Show an arbiter's conflict declaration on an engagement | `get_conflict_declaration` |
+| Show all active conflict declarations on an engagement | `get_engagement_conflicts` |
+| Check whether a pool member is suspended from draws | `get_arbiter_suspension` |
 
 #### Engagement Queries
 
