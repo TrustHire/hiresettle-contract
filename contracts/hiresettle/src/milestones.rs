@@ -464,7 +464,7 @@ impl HireSettleContract {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
 
-        if !Self::is_authorized_recruiter(&env, &recruiter, &engagement.recruiter) {
+        if !Self::is_proof_submitter(&env, &recruiter, &engagement.recruiter) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 
@@ -627,7 +627,7 @@ impl HireSettleContract {
         if engagement.status != EngagementStatus::Active {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
-        if !Self::is_authorized_recruiter(&env, &recruiter, &engagement.recruiter) {
+        if !Self::is_proof_submitter(&env, &recruiter, &engagement.recruiter) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 

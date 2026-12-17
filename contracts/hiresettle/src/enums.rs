@@ -468,6 +468,8 @@ pub enum ExtKey {
     SplitWithheld(String),
     /// Standing vote delegate for (engagement_id, arbiter) (issue #463).
     ArbiterVoteDelegate(String, Address),
+    /// Temporary proof-submission delegate for a recruiter: `(delegate, until_ledger)`.
+    RecruiterDelegate(Address),
     /// Address authorized to pause/unpause the contract (role-based admin).
     Pauser,
     /// Address authorized to manage platform fees and treasuries (role-based admin).
