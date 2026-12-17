@@ -292,6 +292,7 @@ rate_recruiter ◄── Completed ◄── confirm_milestone(1) ◄── subm
 - **Building an indexer or UI?** See [Events](#events) and [Which query do I call?](#which-query-do-i-call).
 - **Pausing one entry point, or requiring cosigner approval for admin setters?** See [Per-Function Pause and Sensitive Functions](#per-function-pause-and-sensitive-functions).
 - **Letting another address pause, set fees, or manage the arbiter pool?** See [Role-Based Admin](#role-based-admin-pauser-fee-manager-arbiter-pool-manager).
+- **Changing the platform fee with a delay, so payers see it coming?** See [Scheduled Platform Fee Changes (#541)](#scheduled-platform-fee-changes-541).
 - **Paying a recruiter in another token?** See [Recruiter Payout Tokens and the Swap Adapter (#458)](#recruiter-payout-tokens-and-the-swap-adapter-458).
 - **Vesting payouts over time?** See [Streamed Milestone Payouts (#466)](#streamed-milestone-payouts-466).
 - **Capping how many engagements a recruiter holds?** See [Recruiter Active-Engagement Caps (#482)](#recruiter-active-engagement-caps-482).
@@ -962,6 +963,89 @@ assert_eq!(client.get_token_platform_fee(&usdc), Some(200));
 // Admin removes the override; USDC falls back to the global rate
 client.remove_token_platform_fee(&admin, &usdc);
 assert_eq!(client.get_token_platform_fee(&usdc), None);
+```
+
+### Scheduled Platform Fee Changes (#541)
+
+A platform-fee change can be scheduled so that it takes effect only after a
+delay. Parties funding an engagement can see the new rate before it is charged.
+The delay is set in ledgers by the admin. It defaults to `0`, which keeps
+`set_platform_fee` immediate.
+
+| Function                                                  | Caller               | Purpose                                                                                                                                                                                             | Panics                                                    |
+| --------------------------------------------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `schedule_platform_fee(caller, bps, treasury)`            | Fee manager or admin | Store a pending change that applies at `effective_after_ledger = current ledger + delay`. Replaces any pending change. Not subject to the config-cosigner gate.                                      | `ContractPaused`, `NoAdmin`, `unauthorized`, `FeeTooHigh` |
+| `apply_scheduled_fee()`                                   | Anyone               | Write the pending change to `PlatformFee` once the current ledger is at or after `effective_after_ledger`. No signer. Works while paused.                                                            | `NoScheduledFee`, `FeeChangeDelayNotElapsed`              |
+| `cancel_scheduled_fee(caller)`                            | Fee manager or admin | Discard the pending change. The current fee stays in effect. Works while paused.                                                                                                                     | `NoAdmin`, `unauthorized`, `NoScheduledFee`               |
+| `set_fee_change_delay(admin, ledgers)`                    | Admin                | Set the delay in ledgers. `0` keeps `set_platform_fee` immediate. Does not move the `effective_after_ledger` of a pending change. Works while paused.                                               | `NoAdmin`, `unauthorized`                                 |
+| `get_scheduled_fee()` → `Option<(u32, Address, u32)>`     | Anyone               | Return `(bps, treasury, effective_after_ledger)` of the pending change, or `None`.                                                                                                                  | —                                                         |
+| `get_fee_change_delay()` → `u32`                          | Anyone               | Return the delay in ledgers (`0` by default).                                                                                                                                                       | —                                                         |
+
+#### Timelock and who applies it
+
+- **While the delay is non-zero, `set_platform_fee` schedules.** It returns
+  successfully, but the fee does not change until `apply_scheduled_fee` runs.
+  Read `get_scheduled_fee` to see what is pending. If `set_platform_fee` is
+  also a sensitive function, the config cosigner must still approve it first
+  (see [Per-Function Pause and Sensitive Functions](#per-function-pause-and-sensitive-functions)).
+  A co-signed change is scheduled the same way.
+- **The deadline is fixed when the change is scheduled.** `effective_after_ledger`
+  is the ledger at scheduling plus the delay at that moment. Changing the delay
+  later does not move it. Scheduling again overwrites the pending change and
+  restarts the countdown.
+- **Anyone may apply it.** `apply_scheduled_fee` takes no signer and succeeds
+  once the ledger has reached `effective_after_ledger`, like `execute_upgrade`.
+  A keeper or either party can run it. It is not blocked by the global pause.
+- **An immediate set does not clear a pending change.** With delay `0`,
+  `set_platform_fee` applies at once but leaves any pending change in place. A
+  later `apply_scheduled_fee` would then overwrite that fee. To make the
+  immediate change final, call `cancel_scheduled_fee` first.
+- **Cancelling keeps the current fee.** `cancel_scheduled_fee` only removes the
+  pending change.
+
+Events:
+
+- `("fee_change_scheduled",)` with `(bps, treasury, effective_after_ledger)`.
+- `("fee_change_applied",)` with `(bps, treasury)`, followed by `("platform_fee_set",)`.
+- `("fee_change_cancelled",)` with `(bps, treasury)`.
+- `("fee_change_delay_set",)` with `ledgers`.
+
+#### Which engagements use the old or new fee
+
+- **Live engagements use the fee in force at each payout.** The fee is not
+  locked when an engagement is funded. Payouts made before `apply_scheduled_fee`
+  use the old fee. Payouts made after it use the new fee, including on
+  engagements that were already funded.
+- **Snapshot engagements keep their creation-time rate.** An engagement created
+  with `snapshot_fee_tier = true` keeps the rate it resolved at creation, so a
+  scheduled global change does not reach it. A company override still replaces
+  the snapshot (see [Per-company fee override](#per-company-fee-override-539)).
+
+#### Interaction with tiers and overrides
+
+- **Only the base rate changes.** A scheduled change replaces the global
+  `PlatformFee.bps` and nothing else. It does not change tiers, per-token
+  overrides or per-company overrides. An engagement in a token with a
+  per-token override, or whose company has an override, is not affected by a
+  scheduled global change.
+- **Tiers are not re-checked.** `set_fee_tiers` enforces that each tier `bps` is
+  at most the base fee, but `apply_scheduled_fee` does not re-check tiers
+  against the new base. A tier can therefore end up above the base, and the
+  tier rate is used as is. The 500 bps cap is checked only when the change is
+  scheduled.
+- **Waivers and discounts still apply.** A [fee waiver](#fee-waiver) still
+  zeroes the fee. The [referral discount](#referral-discount), the
+  [fee floor](#platform-fee-floor-478) and the fee rebate (`set_fee_rebate_bps`)
+  still apply on top of the resolved rate.
+
+```rust
+client.set_fee_change_delay(&admin, &17_280);             // about 1 day of ledgers
+client.schedule_platform_fee(&admin, &150, &treasury);
+let (_bps, _treasury, effective_after) = client.get_scheduled_fee().unwrap();
+
+// Once env.ledger().sequence() >= effective_after, anyone may apply it:
+client.apply_scheduled_fee();
+assert_eq!(client.get_platform_fee(), (150, treasury));
 ```
 
 ### `DataKey`
@@ -1797,6 +1881,7 @@ holds, so a keeper or either party can run them.
 | Settle an escalated dispute the super-arbiter did not decide in time                   | `resolve_escalation_timeout` |
 | Forfeit a placement milestone the recruiter never proved in time                       | `trigger_no_show`            |
 | Close an inactive engagement and refund the company                                    | `expire_engagement`          |
+| Apply a scheduled platform-fee change once its delay has passed | `apply_scheduled_fee` ([details](#scheduled-platform-fee-changes-541)) |
 | Apply a time-locked contract upgrade                                                   | `execute_upgrade`            |
 
 #### Admin
@@ -1814,6 +1899,7 @@ holds, so a keeper or either party can run them.
 | Require a second signer on sensitive setters  | `set_config_cosigner`, `set_sensitive_functions` ([details](#per-function-pause-and-sensitive-functions)); the cosigner approves each change with `accept_config_change`                                                                                                  |
 | Pause, or resume, one state-changing entry point | `set_function_paused` ([details](#per-function-pause-and-sensitive-functions))                                                                                                                                  |
 | Set platform fees                             | `set_platform_fee`, `set_fee_tiers`, `remove_fee_tier`, `waive_platform_fee`, `set_fee_rebate_bps`, `set_token_platform_fee`, `set_company_platform_fee` / `remove_company_platform_fee`                         |
+| Schedule a platform-fee change that applies after a delay | `schedule_platform_fee` / `cancel_scheduled_fee` (fee manager or admin); `set_fee_change_delay` (admin) ([details](#scheduled-platform-fee-changes-541)) |
 | Split fees across several treasuries          | `set_fee_treasuries` / `clear_fee_treasuries`                                                                                                                                                                    |
 | Manage referrals                              | `add_referrer`, `remove_referrer`, `set_referral_discount_bps`                                                                                                                                                   |
 | Control which tokens and amounts are accepted | `add_allowed_token`, `remove_allowed_token`, `set_token_allowlist_enabled`, `set_min_amount`, `set_token_min_amount`, `remove_token_min_amount`                                                                  |
@@ -1917,8 +2003,8 @@ Every other admin function stays admin-only. Examples: `set_function_paused`,
 - **`None` clears a role.** After clearing, only the main admin passes the role
   check.
 - **Global pause.** The three setters, `pause`, `unpause`, `pause_engagement`,
-  `unpause_engagement` and `cancel_scheduled_fee` still work while the contract
-  is paused. `set_platform_fee` and `schedule_platform_fee` fail with
+  `unpause_engagement`, `cancel_scheduled_fee`, `apply_scheduled_fee` and
+  `set_fee_change_delay` still work while the contract is paused. `set_platform_fee` and `schedule_platform_fee` fail with
   `ContractPaused`.
 - **Admin transfer.** Roles are stored separately from the admin address.
   `nominate_admin` and `claim_admin` do not change them, so existing role
@@ -3104,6 +3190,7 @@ argument and return-type details.
 | Show a pending dispute settlement for a milestone | `get_pending_dispute_settlement` |
 | Show a company team member's role | `get_company_member_role` |
 | Show open dispute count on an engagement                               | `get_active_dispute_count`                                                    |
+| Show a pending platform-fee change, or the fee-change delay | `get_scheduled_fee` / `get_fee_change_delay` ([details](#scheduled-platform-fee-changes-541)) |
 | Show who holds the pauser / fee manager / arbiter pool manager role    | `get_pauser` / `get_fee_manager` / `get_arbiter_pool_manager` ([details](#role-based-admin-pauser-fee-manager-arbiter-pool-manager)) |
 
 #### Engagement Queries
@@ -4023,6 +4110,8 @@ The contract uses panic messages (strings) to signal errors instead of a formal 
 | Message                                       | Triggered by                                                               | Condition                                                                                                         |
 | --------------------------------------------- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
 | `FeeTooHigh`                                  | `set_platform_fee`, `set_token_platform_fee` or `set_company_platform_fee` | Platform fee `bps > 500` (5%). The fee is capped at 5% for safety.                                                |
+| `NoScheduledFee`                              | `apply_scheduled_fee`, `cancel_scheduled_fee`                              | No platform-fee change is scheduled.                                                                              |
+| `FeeChangeDelayNotElapsed`                    | `apply_scheduled_fee`                                                      | The current ledger is before the pending change's `effective_after_ledger`. Retry at or after that ledger.        |
 | `EmptyTreasuryList`                           | `set_fee_treasuries`                                                       | The list is empty. Use `clear_fee_treasuries` to go back to the single treasury.                                  |
 | `TooManyTreasuries`                           | `set_fee_treasuries`                                                       | More than 10 treasuries.                                                                                          |
 | `InvalidTreasuryWeight`                       | `set_fee_treasuries`                                                       | A treasury has weight `0`.                                                                                        |
