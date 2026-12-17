@@ -220,8 +220,8 @@
 //! | `ResubmitTooSoon` | — | `milestones::submit_proof_internal` | 1 |
 //! | `retention window has not elapsed yet` | — | `milestones::unlock_milestone` | 1 |
 //! | `retention window has not elapsed — cannot confirm yet` | — | `milestones::accept_partial_confirmation`, `milestones::batch_confirm_milestones`, `milestones::confirm_milestone_internal` | 3 |
-//! | `RetentionDaysTooLarge` | — | `engagement::create_engagement_impl` | 1 |
-//! | `RetentionDaysZero` | — | `engagement::create_engagement_impl` | 1 |
+//! | `RetentionDaysTooLarge` | — | `engagement::create_engagement_impl`, `offers::counter_offer` | 1 |
+//! | `RetentionDaysZero` | — | `engagement::create_engagement_impl`, `offers::counter_offer` | 1 |
 //! | `signer rotation vote already in progress` | — | `admin::propose_signer_rotation` | 1 |
 //! | `SplitVotingDisabled` | — | `disputes::cast_arbiter_split_vote` | 1 |
 //! | `StakeTiersNotAscending` | — | `staking::set_recruiter_stake_tiers` | 1 |

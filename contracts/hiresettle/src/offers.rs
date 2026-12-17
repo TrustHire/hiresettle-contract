@@ -436,7 +436,13 @@ impl HireSettleContract {
     /// - `"CounterOfferMilestoneMismatch"` — `milestone_percents` does not
     ///   have one entry per milestone.
     /// - `"milestone percentages must sum to 100"`
+    /// - `"RetentionDaysZero"` / `"RetentionDaysTooLarge"` — a proposed
+    ///   retention window is zero or above the cap, as in `create_engagement`.
     /// - `"CounterOfferUnchanged"` — the terms equal the current ones.
+    ///
+    /// `retention_days` (issue #756), if given, proposes a window in days for
+    /// each `Retention` milestone, in order. A missing entry defaults to 30
+    /// days, as in `create_engagement`. Omit it to keep the current windows.
     ///
     /// # Events
     /// `("counter_offer_proposed", engagement_id)` with
@@ -447,6 +453,7 @@ impl HireSettleContract {
         engagement_id: String,
         total_amount: i128,
         milestone_percents: Vec<u32>,
+        retention_days: Option<Vec<u32>>,
     ) {
         Self::assert_not_paused(&env);
         Self::assert_engagement_not_paused(&env, &engagement_id);
@@ -492,6 +499,35 @@ impl HireSettleContract {
         if percent_sum != 100 {
             panic!("milestone percentages must sum to 100");
         }
+
+        if let Some(days) = &retention_days {
+            for i in 0..days.len() {
+                let d = days.get(i).unwrap();
+                if d == 0 {
+                    panic!("RetentionDaysZero");
+                }
+                if d > DEFAULT_MAX_RETENTION_DAYS {
+                    panic!("RetentionDaysTooLarge");
+                }
+            }
+            // Compare each window with the one the engagement was created with.
+            let lpd = Self::get_ledgers_per_day_internal(&env);
+            let mut retention_index: u32 = 0;
+            for i in 0..engagement.milestones.len() {
+                let m = engagement.milestones.get(i).unwrap();
+                if m.kind == MilestoneKind::Retention {
+                    let proposed = days.get(retention_index).unwrap_or(30);
+                    let current = m
+                        .valid_after_ledger
+                        .saturating_sub(engagement.created_at_ledger)
+                        / lpd;
+                    if proposed != current {
+                        unchanged = false;
+                    }
+                    retention_index += 1;
+                }
+            }
+        }
         if unchanged {
             panic!("CounterOfferUnchanged");
         }
@@ -501,6 +537,7 @@ impl HireSettleContract {
             recruiter: bound.clone(),
             total_amount,
             milestone_percents: milestone_percents.clone(),
+            retention_days,
             proposed_at_ledger: env.ledger().sequence(),
         };
         env.storage().persistent().set(&key, &counter);
@@ -519,7 +556,8 @@ impl HireSettleContract {
     /// increase is pulled from the caller (from the company pool for a
     /// pool-funded engagement), or the decrease is returned to the company
     /// (to its pool for a pool-funded engagement). The new milestone
-    /// percentages are applied, and the engagement becomes `Active` with the
+    /// percentages are applied, any countered retention windows restart from
+    /// this ledger, and the engagement becomes `Active` with the
     /// counter's recruiter bound, since the recruiter already agreed to
     /// these terms.
     ///
@@ -593,6 +631,27 @@ impl HireSettleContract {
             let mut m = engagement.milestones.get(i).unwrap();
             m.payment_percent = counter.milestone_percents.get(i).unwrap();
             engagement.milestones.set(i, m);
+        }
+
+        // Issue #756: the retention windows start now, as the engagement does,
+        // so each unlock is measured from acceptance with the countered days.
+        if let Some(days) = &counter.retention_days {
+            let current_ledger = env.ledger().sequence();
+            let lpd = Self::get_ledgers_per_day_internal(&env);
+            let mut retention_index: u32 = 0;
+            for i in 0..engagement.milestones.len() {
+                let mut m = engagement.milestones.get(i).unwrap();
+                if m.kind == MilestoneKind::Retention {
+                    let window = days.get(retention_index).unwrap_or(30);
+                    retention_index += 1;
+                    m.valid_after_ledger = current_ledger + (window * lpd);
+                    env.storage().persistent().set(
+                        &DataKey3::RetentionStartedAt(engagement_id.clone(), i),
+                        &current_ledger,
+                    );
+                    engagement.milestones.set(i, m);
+                }
+            }
         }
 
         let snapshot_key = DataKey2::FeeTierSnapshot(engagement_id.clone());

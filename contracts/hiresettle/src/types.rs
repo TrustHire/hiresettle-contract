@@ -1018,6 +1018,9 @@ pub struct CounterOffer {
     pub total_amount: i128,
     /// Proposed `payment_percent` per milestone, by index; sums to 100.
     pub milestone_percents: Vec<u32>,
+    /// Proposed retention window in days, one per `Retention` milestone, if
+    /// the counter changes them. `None` keeps the current windows.
+    pub retention_days: Option<Vec<u32>>,
     /// Ledger at which the counter was made.
     pub proposed_at_ledger: u32,
 }
