@@ -353,6 +353,34 @@ pub struct FeeTier {
     /// `threshold`). Replaces the default platform fee for those engagements.
     pub bps: u32,
 }
+/// A promo code registered by the admin (issue #759). Only `sha256(code)` is
+/// stored, so the plaintext code is never kept on-chain.
+#[contracttype]
+#[derive(Clone)]
+pub struct PromoCode {
+    /// Platform-fee discount in basis points granted to a redeeming engagement.
+    pub discount_bps: u32,
+    /// Maximum number of engagements that may redeem this code.
+    pub max_uses: u32,
+    /// Redemptions so far; incremented atomically at `create_engagement`.
+    pub uses: u32,
+    /// First ledger at which the code no longer works; `0` never expires.
+    pub expiry_ledger: u32,
+}
+
+/// A time-boxed platform-fee promotion (issue #758). While the current ledger
+/// is in `[start_ledger, end_ledger)`, payouts use `min(effective_bps, bps)`.
+#[contracttype]
+#[derive(Clone)]
+pub struct FeePromotion {
+    /// Platform-fee cap, in basis points, applied during the window.
+    pub bps: u32,
+    /// First ledger at which the promotion applies (inclusive).
+    pub start_ledger: u32,
+    /// First ledger at which the promotion no longer applies (exclusive).
+    pub end_ledger: u32,
+}
+
 /// Bundled optional configuration passed as the last argument of `create_engagement`.
 /// Combines `metadata_hash` with the new co-recruiter split fields (issue #56)
 /// to stay within Soroban's 10-parameter limit.
@@ -396,6 +424,12 @@ pub struct EngagementConfig {
     /// company's pooled balance instead of a fresh token transfer
     /// (issue #472). Default `false` preserves existing behaviour.
     pub fund_from_pool: bool,
+    /// Issue #755: when `true`, nothing is escrowed at creation. The escrow
+    /// (`total_amount`, from the company or its pool per `fund_from_pool`) is
+    /// pulled by `accept_engagement`, so an offer the recruiter never accepts
+    /// locks no company funds. Requires an `Offered` engagement. Default
+    /// `false` funds at creation as before.
+    pub fund_on_accept: bool,
     /// Issue #662: when `true`, each payout also collects the admin-configured
     /// insurance premium into the per-token pool. Premiums are separate from,
     /// and excluded from, platform-fee calculations.
@@ -406,6 +440,10 @@ pub struct EngagementConfig {
     /// and fee waivers still apply on top at payout time. Default `false`
     /// re-resolves the tier against the live list on every payout.
     pub snapshot_fee_tier: bool,
+    /// Optional promo code (issue #759). The contract hashes it and redeems
+    /// the matching registered code, adding its discount to the referral one
+    /// up to the admin's stacked-discount cap.
+    pub promo_code: Option<String>,
     /// Optional co-recruiter collateral bond, escrowed from `co_recruiter` at
     /// creation (issue #506). Ignored when `co_recruiter` is `None`. See
     /// `get_co_recruiter_bond` for the forfeiture rule.

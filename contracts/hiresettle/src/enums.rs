@@ -96,6 +96,11 @@ pub enum MilestoneKind {
     /// automatically every `interval_ledgers`, and is claimed by the recruiter
     /// without proof. Cannot be disputed after a claim.
     Retainer(u32),
+    /// Shortlist delivered before any placement (issue #754). The `u32` is the
+    /// minimum number of candidates the proof's Merkle root must commit to.
+    /// Starts `Pending`, is proven with `submit_proof_root`, and is confirmed
+    /// and disputed like a Placement milestone.
+    Shortlist(u32),
 }
 /// Top-level lifecycle state of an engagement.
 #[contracttype]
@@ -767,6 +772,18 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
+    /// Registered promo code keyed by `sha256(code)` (issue #759).
+    PromoCode(BytesN<32>),
+    /// Promo discount in bps redeemed by an engagement at creation (issue #759).
+    EngagementPromoDiscount(String),
+    /// Admin cap on the referral and promo discounts combined, in bps (issue #759).
+    MaxStackedDiscountBps,
+    /// The single scheduled time-boxed platform-fee promotion (issue #758).
+    FeePromotion,
+    /// Offer created with `EngagementConfig::fund_on_accept` and not yet
+    /// funded (issue #755). The value is `fund_from_pool`. Removed on funding
+    /// or when the offer leaves `Offered`.
+    FundOnAccept(String),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

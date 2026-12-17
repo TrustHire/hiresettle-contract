@@ -188,7 +188,9 @@ impl HireSettleContract {
     ) {
         for i in 0..engagement.milestones.len() {
             let m = engagement.milestones.get(i).unwrap();
-            if m.kind == MilestoneKind::Placement && m.status == MilestoneStatus::Pending {
+            if matches!(m.kind, MilestoneKind::Placement | MilestoneKind::Shortlist(_))
+                && m.status == MilestoneStatus::Pending
+            {
                 Self::mark_milestone_pending_since(env, engagement_id, i);
             }
         }
@@ -219,6 +221,52 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .remove(&DataKey4::EligibleRecruiters(engagement_id.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey4::FundOnAccept(engagement_id.clone()));
+    }
+
+    /// Whether an offer created with `fund_on_accept` (issue #755) is still
+    /// waiting for its escrow. Such an offer holds no company funds, so a
+    /// refund on withdrawal or expiry is zero.
+    pub(crate) fn is_pending_funding(env: &Env, engagement_id: &String) -> bool {
+        env.storage()
+            .persistent()
+            .has(&DataKey4::FundOnAccept(engagement_id.clone()))
+    }
+
+    /// Issue #755: pull the escrow for an offer that was created with
+    /// `fund_on_accept`, at the moment the recruiter accepts it. Takes
+    /// `total_amount` from the company (or its pool when the offer was
+    /// created with `fund_from_pool`) and runs the max-amount and TVL-cap
+    /// checks. A panic reverts the acceptance, so the offer stays open. Does
+    /// nothing for an offer that is already funded.
+    pub(crate) fn fund_pending_offer(env: &Env, engagement: &Engagement, engagement_id: &String) {
+        let key = DataKey4::FundOnAccept(engagement_id.clone());
+        let from_pool: bool = match env.storage().persistent().get(&key) {
+            Some(from_pool) => from_pool,
+            None => return,
+        };
+
+        let amount = engagement.total_amount;
+        let max_amount = Self::get_effective_max_amount(env.clone(), engagement.token.clone());
+        if max_amount > 0 && amount > max_amount {
+            panic!("{}", ERR_AMOUNT_ABOVE_MAXIMUM);
+        }
+
+        if from_pool {
+            Self::debit_company_pool(env, &engagement.company, &engagement.token, amount);
+            Self::mark_pool_funded(env, engagement_id);
+        } else {
+            token::Client::new(env, &engagement.token).transfer(
+                &engagement.company,
+                &env.current_contract_address(),
+                &amount,
+            );
+        }
+        // Enforces the per-token TVL cap at funding time (issue #679).
+        Self::adjust_escrow(env, engagement_id, &engagement.token, amount);
+        env.storage().persistent().remove(&key);
     }
 
     // ----------------------------------------------------------
@@ -378,24 +426,27 @@ impl HireSettleContract {
         }
 
         // Nothing is released or refunded while `Offered`, so the escrow is
-        // exactly `total_amount`.
+        // exactly `total_amount`. An unfunded offer (issue #755) has no escrow
+        // yet, so only its terms change and it is funded below.
         let old_total = engagement.total_amount;
         let delta = counter.total_amount - old_total;
-        if delta > 0 {
-            if Self::is_pool_funded(&env, &engagement_id) {
-                Self::debit_company_pool(&env, &engagement.company, &engagement.token, delta);
-            } else {
-                token::Client::new(&env, &engagement.token).transfer(
-                    &company,
-                    &env.current_contract_address(),
-                    &delta,
-                );
+        if !Self::is_pending_funding(&env, &engagement_id) {
+            if delta > 0 {
+                if Self::is_pool_funded(&env, &engagement_id) {
+                    Self::debit_company_pool(&env, &engagement.company, &engagement.token, delta);
+                } else {
+                    token::Client::new(&env, &engagement.token).transfer(
+                        &company,
+                        &env.current_contract_address(),
+                        &delta,
+                    );
+                }
+            } else if delta < 0 {
+                Self::return_escrow_to_company(&env, &engagement, &engagement_id, -delta);
             }
-        } else if delta < 0 {
-            Self::return_escrow_to_company(&env, &engagement, &engagement_id, -delta);
-        }
-        if delta != 0 {
-            Self::adjust_escrow(&env, &engagement_id, &engagement.token, delta);
+            if delta != 0 {
+                Self::adjust_escrow(&env, &engagement_id, &engagement.token, delta);
+            }
         }
 
         engagement.total_amount = counter.total_amount;
@@ -404,6 +455,9 @@ impl HireSettleContract {
             m.payment_percent = counter.milestone_percents.get(i).unwrap();
             engagement.milestones.set(i, m);
         }
+
+        // Issue #755: an unfunded offer is escrowed at its new total.
+        Self::fund_pending_offer(&env, &engagement, &engagement_id);
 
         let snapshot_key = DataKey2::FeeTierSnapshot(engagement_id.clone());
         if env.storage().persistent().has(&snapshot_key) {

@@ -339,7 +339,33 @@ impl HireSettleContract {
                 )
             }
         };
-        Self::apply_referral_discount(env, base_bps, &engagement.referrer)
+        let promo_bps: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::EngagementPromoDiscount(engagement_id.clone()))
+            .unwrap_or(0u32);
+        let effective_bps =
+            Self::apply_discounts(env, base_bps, &engagement.referrer, promo_bps);
+        Self::cap_by_fee_promotion(env, effective_bps)
+    }
+
+    /// Cap `bps` at the scheduled fee promotion's rate while the current ledger
+    /// is inside its window (issue #758). Outside the window `bps` is returned
+    /// unchanged. Fee-tier snapshots are never rewritten by a promotion.
+    pub(crate) fn cap_by_fee_promotion(env: &Env, bps: u32) -> u32 {
+        let promo: Option<FeePromotion> = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::FeePromotion);
+        match promo {
+            Some(p)
+                if env.ledger().sequence() >= p.start_ledger
+                    && env.ledger().sequence() < p.end_ledger =>
+            {
+                bps.min(p.bps)
+            }
+            _ => bps,
+        }
     }
 
 
@@ -421,20 +447,46 @@ impl HireSettleContract {
         false
     }
 
-    /// If the engagement has a recognised referrer, reduce the given bps
-    /// by the admin-configured referral discount (never below 0).
-    pub(crate) fn apply_referral_discount(env: &Env, bps: u32, referrer: &Option<Address>) -> u32 {
+    /// Reduce the given bps by the referral discount (if the engagement's
+    /// referrer is recognised) plus the promo discount (issue #759). The sum
+    /// is capped at the admin's max stacked discount and the result never
+    /// goes below 0.
+    pub(crate) fn apply_discounts(
+        env: &Env,
+        bps: u32,
+        referrer: &Option<Address>,
+        promo_bps: u32,
+    ) -> u32 {
+        let mut referral_bps: u32 = 0;
         if let Some(ref_addr) = referrer {
             if Self::is_recognised_referrer(env, ref_addr) {
-                let discount: u32 = env
+                referral_bps = env
                     .storage()
                     .persistent()
                     .get(&DataKey::Config(ConfigKey::ReferralDiscountBps))
                     .unwrap_or(0u32);
-                return bps.saturating_sub(discount);
             }
         }
-        bps
+        let max_stacked: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::MaxStackedDiscountBps)
+            .unwrap_or(DEFAULT_MAX_STACKED_DISCOUNT_BPS);
+        let discount = referral_bps.saturating_add(promo_bps).min(max_stacked);
+        bps.saturating_sub(discount)
+    }
+
+    /// `sha256` of a promo code as supplied to `create_engagement` (issue #759).
+    pub(crate) fn hash_promo_code(env: &Env, code: &String) -> BytesN<32> {
+        let len = code.len();
+        if len == 0 || len > MAX_PROMO_CODE_LEN {
+            panic!("InvalidPromoCode");
+        }
+        let mut buf = [0u8; MAX_PROMO_CODE_LEN as usize];
+        code.copy_into_slice(&mut buf[..len as usize]);
+        env.crypto()
+            .sha256(&Bytes::from_slice(env, &buf[..len as usize]))
+            .to_bytes()
     }
 
     pub(crate) fn get_ledgers_per_day_internal(env: &Env) -> u32 {

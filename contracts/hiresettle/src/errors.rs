@@ -100,6 +100,7 @@
 //! | `FeeChangeDelayNotElapsed` | — | `admin::apply_scheduled_fee` | 1 |
 //! | `FeeTooHigh` | — | 5 functions in `admin`, `features` | 5 |
 //! | `FunctionPaused` | — | `helpers::assert_function_not_paused` | 1 |
+//! | `FundOnAcceptRequiresOffer` | — | `engagement::create_engagement_impl` | 1 |
 //! | `HoldReasonTooLong` | — | `admin::hold_milestone` | 1 |
 //! | `Inactivity timeout not reached` | — | `admin::expire_engagement` | 1 |
 //! | `InsufficientCompanyBalance` | — | `features::debit_company_pool`, `features::withdraw_company_balance` | 2 |
