@@ -96,6 +96,33 @@ pub enum MilestoneKind {
     /// automatically every `interval_ledgers`, and is claimed by the recruiter
     /// without proof. Cannot be disputed after a claim.
     Retainer(u32),
+    /// Retainer with a fixed instalment count agreed up front (issue #802).
+    /// Behaves like [`MilestoneKind::Retainer`], except the milestone's share
+    /// is split evenly across `max_instalments` instalments (rounding dust is
+    /// paid with the last one) and the milestone becomes `Confirmed` on its
+    /// own after the final instalment is claimed. Appended after `Retainer`
+    /// so existing stored milestones keep their encoding.
+    FixedRetainer(crate::RetainerSchedule),
+}
+
+impl MilestoneKind {
+    /// `(interval_ledgers, max_instalments)` for either retainer kind, or
+    /// `None` for a non-retainer milestone. `max_instalments` is `None` for an
+    /// unbounded [`MilestoneKind::Retainer`].
+    pub(crate) fn retainer_terms(&self) -> Option<(u32, Option<u32>)> {
+        match self {
+            MilestoneKind::Retainer(interval) => Some((*interval, None)),
+            MilestoneKind::FixedRetainer(schedule) => {
+                Some((schedule.interval_ledgers, Some(schedule.max_instalments)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this is a retainer milestone of either kind (issues #674, #802).
+    pub(crate) fn is_retainer(&self) -> bool {
+        self.retainer_terms().is_some()
+    }
 }
 /// Top-level lifecycle state of an engagement.
 #[contracttype]
@@ -767,6 +794,32 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
+    /// Ed25519 public key a company registered for relayed, off-chain signed
+    /// milestone confirmations (issue #798).
+    CompanyConfirmKey(Address),
+    /// Next nonce a company's signed confirmation must carry (issue #798).
+    /// Absent ⇒ `0`.
+    CompanyConfirmNonce(Address),
+    /// Weighted payout routes `Vec<(Address, bps)>` for a recruiter
+    /// (issue #799). Mutually exclusive with
+    /// `DataKey2::RecruiterPayoutAddress`.
+    RecruiterPayoutRoutes(Address),
+    /// Instalments claimed and gross released so far on a retainer
+    /// milestone, keyed by `(engagement_id, milestone_index)` (issue #802).
+    RetainerProgress(String, u32),
+    /// Cumulative withholding attributed to `(recruiter, token)` (issue #803).
+    WithholdingTotal(Address, Address),
+    /// Withholding attributed to `(recruiter, token)` in one UTC calendar
+    /// year (issue #803).
+    WithholdingPeriodTotal(Address, Address, u32),
+    /// Cumulative withholding transferred out of one engagement (issue #803).
+    EngagementWithheld(String),
+    /// Withholding a withholding address received on behalf of
+    /// `(withholder, recruiter, token, year)` (issue #803).
+    WithheldBy(Address, Address, Address, u32),
+    /// Certificate a withholding address attached for
+    /// `(withholder, recruiter, token, year)` (issue #803).
+    WithholdingCertificate(Address, Address, Address, u32),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

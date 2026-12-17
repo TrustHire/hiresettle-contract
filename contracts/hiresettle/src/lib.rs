@@ -85,6 +85,7 @@ mod invariants;
 mod offers;
 mod retainer;
 mod withholding;
+mod signed_confirm;
 
 pub(crate) use constants::*;
 pub(crate) use errors::*;

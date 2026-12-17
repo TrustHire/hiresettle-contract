@@ -91,6 +91,10 @@ impl HireSettleContract {
     /// engagement, so a recruiter transfer (`accept_recruiter_transfer`)
     /// never carries the old recruiter's destination over to the new one.
     ///
+    /// # Panics
+    /// - `"PayoutRoutesConflict"` — setting a destination while payout routes
+    ///   are configured (issue #799). Clearing (`None`) always succeeds.
+    ///
     /// # Events
     /// `("payout_address_set", recruiter)` with `destination`.
     pub fn set_recruiter_payout_address(
@@ -102,6 +106,15 @@ impl HireSettleContract {
         let key = DataKey2::RecruiterPayoutAddress(recruiter.clone());
         match &destination {
             Some(addr) if *addr != recruiter => {
+                // Issue #799: a single destination and weighted routes are
+                // mutually exclusive; clear the routes first.
+                if env
+                    .storage()
+                    .persistent()
+                    .has(&DataKey4::RecruiterPayoutRoutes(recruiter.clone()))
+                {
+                    panic!("PayoutRoutesConflict");
+                }
                 env.storage().persistent().set(&key, addr);
                 env.storage().persistent().extend_ttl(&key, 100_000, 6_300_000);
             }
@@ -127,6 +140,160 @@ impl HireSettleContract {
             .persistent()
             .get(&DataKey2::RecruiterPayoutAddress(recruiter.clone()))
             .unwrap_or_else(|| recruiter.clone())
+    }
+
+    // ----------------------------------------------------------
+    // ISSUE #799 — WEIGHTED RECRUITER PAYOUT ROUTES
+    // ----------------------------------------------------------
+
+    /// Recruiter (primary or co-recruiter) routes their payouts across up to
+    /// [`MAX_PAYOUT_ROUTES`] wallets, e.g. business and tax wallets. Each
+    /// `(address, bps)` entry receives that share of every amount paid to the
+    /// recruiter; the bps must be non-zero and sum to exactly 10 000.
+    /// Rounding dust goes to the first route. An empty `routes` clears them.
+    ///
+    /// Routes apply to the recruiter's own share, i.e. after co-recruiter /
+    /// N-way splits and withholding: milestone payouts, streamed claims,
+    /// retainer instalments, bond refunds and `claim_payouts` withdrawals on
+    /// pull-payout engagements. When a payout token preference applies, each
+    /// routed share is swapped separately.
+    ///
+    /// # Panics
+    /// - `"PayoutRoutesConflict"` — a single payout address is set; clear it
+    ///   with `set_recruiter_payout_address(recruiter, None)` first.
+    /// - `"InvalidPayoutRouteCount"` — more than [`MAX_PAYOUT_ROUTES`] routes.
+    /// - `"InvalidPayoutRouteBps"` — a route has `0` bps or the bps do not
+    ///   sum to 10 000.
+    /// - `"DuplicatePayoutRoute"` — the same address appears twice.
+    ///
+    /// # Events
+    /// `("payout_routes_set", recruiter)` with `routes`.
+    pub fn set_recruiter_payout_routes(
+        env: Env,
+        recruiter: Address,
+        routes: soroban_sdk::Vec<(Address, u32)>,
+    ) {
+        recruiter.require_auth();
+        let key = DataKey4::RecruiterPayoutRoutes(recruiter.clone());
+        if routes.is_empty() {
+            env.storage().persistent().remove(&key);
+        } else {
+            if env
+                .storage()
+                .persistent()
+                .has(&DataKey2::RecruiterPayoutAddress(recruiter.clone()))
+            {
+                panic!("PayoutRoutesConflict");
+            }
+            if routes.len() > MAX_PAYOUT_ROUTES {
+                panic!("InvalidPayoutRouteCount");
+            }
+            let mut total_bps: u32 = 0;
+            for i in 0..routes.len() {
+                let (address, bps) = routes.get(i).unwrap();
+                if bps == 0 || bps > FULL_SPLIT_BPS {
+                    panic!("InvalidPayoutRouteBps");
+                }
+                for j in 0..i {
+                    if routes.get(j).unwrap().0 == address {
+                        panic!("DuplicatePayoutRoute");
+                    }
+                }
+                total_bps += bps;
+            }
+            if total_bps != FULL_SPLIT_BPS {
+                panic!("InvalidPayoutRouteBps");
+            }
+            env.storage().persistent().set(&key, &routes);
+            env.storage().persistent().extend_ttl(&key, 100_000, 6_300_000);
+        }
+        env.events().publish(
+            (Symbol::new(&env, "payout_routes_set"), recruiter),
+            routes,
+        );
+    }
+
+    /// The recruiter's payout routes; empty when none are set.
+    pub fn get_recruiter_payout_routes(env: Env, recruiter: Address) -> soroban_sdk::Vec<(Address, u32)> {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::RecruiterPayoutRoutes(recruiter))
+            .unwrap_or_else(|| soroban_sdk::Vec::new(&env))
+    }
+
+    /// Where an `amount` owed to `recruiter` actually goes, as
+    /// `(destination, amount)` legs (issue #799). Without routes this is the
+    /// single leg `(payout destination, amount)` — unchanged behaviour, even
+    /// for a zero amount. With routes each leg is `amount * bps / 10 000`,
+    /// the rounding dust is added to the first route, and zero legs are
+    /// dropped. The flag reports whether routes were applied.
+    pub(crate) fn recruiter_payout_legs(
+        env: &Env,
+        recruiter: &Address,
+        amount: i128,
+    ) -> (soroban_sdk::Vec<(Address, i128)>, bool) {
+        let routes: Option<soroban_sdk::Vec<(Address, u32)>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::RecruiterPayoutRoutes(recruiter.clone()));
+        let routes = match routes {
+            Some(r) if !r.is_empty() => r,
+            _ => {
+                return (
+                    vec![env, (Self::recruiter_payout_destination(env, recruiter), amount)],
+                    false,
+                )
+            }
+        };
+        let mut legs: soroban_sdk::Vec<(Address, i128)> = soroban_sdk::Vec::new(env);
+        let mut allocated: i128 = 0;
+        for (address, bps) in routes.iter() {
+            let leg = (amount * bps as i128) / (FULL_SPLIT_BPS as i128);
+            allocated += leg;
+            legs.push_back((address, leg));
+        }
+        let dust = amount - allocated;
+        if dust != 0 {
+            let (first, leg) = legs.get(0).unwrap();
+            legs.set(0, (first, leg + dust));
+        }
+        let mut non_zero: soroban_sdk::Vec<(Address, i128)> = soroban_sdk::Vec::new(env);
+        for (address, leg) in legs.iter() {
+            if leg > 0 {
+                non_zero.push_back((address, leg));
+            }
+        }
+        (non_zero, true)
+    }
+
+    /// Transfer `amount` of the escrow token owed to `recruiter` to their
+    /// payout destination, or across their payout routes (issue #799).
+    pub(crate) fn transfer_recruiter_payout(
+        env: &Env,
+        token_client: &token::Client,
+        recruiter: &Address,
+        amount: i128,
+    ) {
+        let (legs, routed) = Self::recruiter_payout_legs(env, recruiter, amount);
+        for (destination, leg) in legs.iter() {
+            token_client.transfer(&env.current_contract_address(), &destination, &leg);
+            if routed {
+                Self::emit_payout_routed(env, recruiter, &destination, &token_client.address, leg);
+            }
+        }
+    }
+
+    fn emit_payout_routed(
+        env: &Env,
+        recruiter: &Address,
+        destination: &Address,
+        token: &Address,
+        amount: i128,
+    ) {
+        env.events().publish(
+            (Symbol::new(env, "payout_routed"), recruiter.clone()),
+            (destination.clone(), token.clone(), amount),
+        );
     }
 
     // ----------------------------------------------------------
@@ -206,17 +373,38 @@ impl HireSettleContract {
     ///
     /// Issue #548: the token preference is looked up for `recipient`, but the
     /// funds (swapped or not) go to `recipient`'s payout destination.
+    ///
+    /// Issue #799: with payout routes set, `amount` is first split across the
+    /// routes and each routed share is swapped (or paid) separately.
     pub(crate) fn pay_recruiter_share(
         env: &Env,
         token_client: &token::Client,
         recipient: &Address,
         amount: i128,
     ) {
+        let (legs, routed) = Self::recruiter_payout_legs(env, recipient, amount);
+        for (destination, leg) in legs.iter() {
+            Self::pay_recruiter_leg(env, token_client, recipient, &destination, leg);
+            if routed {
+                Self::emit_payout_routed(env, recipient, &destination, &token_client.address, leg);
+            }
+        }
+    }
+
+    /// Pay one leg of a recruiter payout to `destination`, swapping it into
+    /// `recipient`'s preferred payout token when possible.
+    fn pay_recruiter_leg(
+        env: &Env,
+        token_client: &token::Client,
+        recipient: &Address,
+        destination: &Address,
+        amount: i128,
+    ) {
         let preferred: Option<Address> = env
             .storage()
             .persistent()
             .get(&DataKey2::RecruiterPayoutToken(recipient.clone()));
-        let destination = Self::recruiter_payout_destination(env, recipient);
+        let destination = destination.clone();
         let adapter: Option<Address> = env
             .storage()
             .instance()
@@ -328,7 +516,8 @@ impl HireSettleContract {
     ///
     /// Credited balances are always in the engagement's escrow token; the
     /// payout token preference (issue #458) is not applied. The withdrawal is
-    /// sent to the recruiter's payout destination when one is set (issue #548).
+    /// sent to the recruiter's payout destination when one is set (issue #548),
+    /// or split across their payout routes (issue #799).
     ///
     /// # Panics
     /// - `"ContractPaused"` — the contract is paused.
@@ -346,10 +535,11 @@ impl HireSettleContract {
         }
         env.storage().persistent().remove(&key);
         Self::add_token_aggregate(&env, DataKey3::TokenClaimable(token.clone()), -amount);
-        token::Client::new(&env, &token).transfer(
-            &env.current_contract_address(),
-            &Self::recruiter_payout_destination(&env, &recruiter),
-            &amount,
+        Self::transfer_recruiter_payout(
+            &env,
+            &token::Client::new(&env, &token),
+            &recruiter,
+            amount,
         );
         env.events().publish(
             (Symbol::new(&env, "payouts_claimed"), recruiter),
@@ -432,11 +622,7 @@ impl HireSettleContract {
                 amount,
             );
         } else {
-            token_client.transfer(
-                &env.current_contract_address(),
-                &Self::recruiter_payout_destination(env, recipient),
-                &amount,
-            );
+            Self::transfer_recruiter_payout(env, token_client, recipient, amount);
         }
     }
 }

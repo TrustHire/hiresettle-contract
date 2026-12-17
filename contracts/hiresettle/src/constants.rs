@@ -168,3 +168,10 @@ pub(crate) const DEFAULT_CIRCUIT_BREAKER_WINDOW_LEDGERS: u32 = 17_280;
 /// Sensitive-setter function id for `set_token_outflow_limit` (issue #690):
 /// the per-token outflow cap may only be raised via a co-signed config change.
 pub(crate) const FN_SET_TOKEN_OUTFLOW_LIMIT: u32 = 18;
+
+/// Maximum number of weighted payout routes a recruiter may set (issue #799).
+pub(crate) const MAX_PAYOUT_ROUTES: u32 = 5;
+
+/// Domain tag prefixed to the payload of a relayed, signed milestone
+/// confirmation (issue #798).
+pub(crate) const SIGNED_CONFIRM_DOMAIN: &str = "hiresettle:confirm_milestone_signed:v1";

@@ -896,6 +896,9 @@ impl HireSettleContract {
                     ),
                     (address.clone(), amount),
                 );
+                // Issue #803: attribute the withheld amount to the recruiters
+                // whose shares it came out of, for tax reporting.
+                Self::record_withholding(env, engagement, address, amount);
             }
             net_payment -= amount;
         }
@@ -912,55 +915,70 @@ impl HireSettleContract {
             } else if apply_payout_preference {
                 Self::pay_recruiter_share(env, token_client, recipient, amount);
             } else {
-                token_client.transfer(
-                    &env.current_contract_address(),
-                    &Self::recruiter_payout_destination(env, recipient),
-                    &amount,
-                );
+                Self::transfer_recruiter_payout(env, token_client, recipient, amount);
             }
         };
-        // Issue #574: N-way split. Integer division can leave dust; it is
-        // credited to the primary recruiter so transfers sum to net_payment
-        // exactly. The old co-recruiter path below is unchanged.
+        // N-way split shares that round to zero are skipped; the co-recruiter
+        // and single-recruiter paths pay every share, as before.
+        let skip_empty = engagement.recruiter_splits.is_some();
+        for (recipient, amount) in Self::recruiter_shares(env, engagement, net_payment).iter() {
+            if !skip_empty || amount > 0 {
+                pay(&recipient, amount);
+            }
+        }
+    }
+
+    /// Split `amount` between the engagement's recruiters, in payment order.
+    ///
+    /// - Issue #574 N-way split: each entry gets `amount * bps / 10 000`;
+    ///   integer-division dust is credited to the primary recruiter (appended
+    ///   as its own entry when the primary is not in the split) so the shares
+    ///   sum to `amount` exactly.
+    /// - Issue #56 co-recruiter: the primary gets
+    ///   `amount * recruiter_split_bps / 10 000`, the co-recruiter the rest.
+    /// - Otherwise the primary recruiter gets everything.
+    ///
+    /// Used both to pay recruiter payouts and to attribute withholding to the
+    /// same recruiters (issue #803), so the two can never disagree.
+    pub(crate) fn recruiter_shares(
+        env: &Env,
+        engagement: &Engagement,
+        amount: i128,
+    ) -> Vec<(Address, i128)> {
+        let mut shares: Vec<(Address, i128)> = Vec::new(env);
         if let Some(splits) = &engagement.recruiter_splits {
-            let mut shares: Vec<(Address, i128)> = Vec::new(env);
             let mut allocated = 0i128;
             let mut primary_index: Option<u32> = None;
             for i in 0..splits.len() {
                 let (recipient, bps) = splits.get(i).unwrap();
-                let amount = (net_payment * bps as i128) / (FULL_SPLIT_BPS as i128);
-                allocated += amount;
+                let share = (amount * bps as i128) / (FULL_SPLIT_BPS as i128);
+                allocated += share;
                 if recipient == engagement.recruiter.clone() {
                     primary_index = Some(shares.len());
                 }
-                shares.push_back((recipient, amount));
+                shares.push_back((recipient, share));
             }
-            let dust = net_payment - allocated;
+            let dust = amount - allocated;
             match primary_index {
                 Some(idx) => {
-                    let (recipient, amount) = shares.get(idx).unwrap();
-                    shares.set(idx, (recipient, amount + dust));
+                    let (recipient, share) = shares.get(idx).unwrap();
+                    shares.set(idx, (recipient, share + dust));
                 }
                 None => shares.push_back((engagement.recruiter.clone(), dust)),
             }
-            for (recipient, amount) in shares.iter() {
-                if amount > 0 {
-                    pay(&recipient, amount);
-                }
-            }
-            return;
+            return shares;
         }
 
         match &engagement.co_recruiter {
             Some(co_recruiter) => {
                 let split = engagement.recruiter_split_bps as i128;
-                let primary_payment = (net_payment * split) / (FULL_SPLIT_BPS as i128);
-                let co_payment = net_payment - primary_payment;
-                pay(&engagement.recruiter, primary_payment);
-                pay(co_recruiter, co_payment);
+                let primary_share = (amount * split) / (FULL_SPLIT_BPS as i128);
+                shares.push_back((engagement.recruiter.clone(), primary_share));
+                shares.push_back((co_recruiter.clone(), amount - primary_share));
             }
-            None => pay(&engagement.recruiter, net_payment),
+            None => shares.push_back((engagement.recruiter.clone(), amount)),
         }
+        shares
     }
 
     // ----------------------------------------------------------
