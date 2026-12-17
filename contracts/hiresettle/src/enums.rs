@@ -271,6 +271,18 @@ pub enum ConfigKey {
     /// Per-token maximum allowed outflow in stroops (issue #690); an absent
     /// entry means unlimited (no breaker).
     TokenOutflowLimits,
+    /// When true, value-weighted recruiter ratings use engagement value.
+    WeightRatingsByValue,
+    /// Maximum rating value weight in token units; 0 means no cap.
+    RatingValueWeightCap,
+    /// Grace period for the company's one-time rating edit.
+    RatingEditGraceLedgers,
+    /// When true, arbiter fees go only to voters matching the resolution.
+    ArbiterFeeMajorityOnly,
+    /// Maximum split-vote distance from the resolved split that earns a fee.
+    ArbiterSplitFeeTolerance,
+    /// Mediator fee in basis points deducted from accepted settlements.
+    MediatorFeeBps,
 }
 
 /// Role of a company team member (issue #575): which company-gated actions
@@ -599,7 +611,6 @@ pub enum DataKey2 {
     DisputeSettlementProposal(String, u32),
 }
 
-
 /// Second overflow storage key space: [`DataKey2`] is at the Soroban
 /// 50-variant union limit.
 #[contracttype]
@@ -709,6 +720,12 @@ pub enum DataKey3 {
     /// Rolling-window outflow accumulator for the per-token circuit breaker
     /// (issue #690).
     TokenCircuitBreaker(Address),
+    /// Value-weighted recruiter rating totals and recent average (issue #767).
+    RecruiterValueWeightedRating(Address),
+    /// Original rating value, weight and ledger for one-time edit accounting.
+    EngagementRating(String),
+    /// Set once an engagement's rating has been edited.
+    EngagementRatingEdited(String),
 }
 
 /// Third overflow storage key space: [`DataKey3`] would otherwise exceed the
@@ -767,6 +784,10 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
+    /// Optional mediator and mediation duration configured for an engagement.
+    EngagementMediation(String),
+    /// Company/recruiter acceptance state for a mediator settlement proposal.
+    MediatorSettlementAcceptances(String, u32),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

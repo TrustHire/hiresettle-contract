@@ -495,6 +495,8 @@ mod tests {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            mediator: None,
+            mediation_ledgers: 0,
         }
     }
 
