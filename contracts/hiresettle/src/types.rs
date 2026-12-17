@@ -425,12 +425,18 @@ pub struct EngagementConfig {
     /// retention milestone's earliest unlock when set. `None` keeps today's
     /// behaviour.
     pub end_ledger: Option<u32>,
-    /// Optional registered placement oracle (issue #667), e.g. an HRIS
-    /// integration, allowed to confirm this engagement's `Placement`
-    /// milestones via `oracle_confirm_milestone`. Must be in the admin
-    /// registry at creation. The company keeps its manual confirm and
-    /// dispute rights. `None` keeps manual-only confirmation.
-    pub placement_oracle: Option<Address>,
+    /// Registered placement oracles (issue #667, #787), e.g. HRIS
+    /// integrations, allowed to confirm this engagement's `Placement`
+    /// milestones via `oracle_confirm_milestone`. All must be in the admin
+    /// registry at creation, be distinct, and sit off the recruiter side.
+    /// The company keeps its manual confirm and dispute rights. Empty keeps
+    /// manual-only confirmation.
+    pub placement_oracles: Vec<Address>,
+    /// Distinct oracle votes needed to confirm a `Placement` milestone
+    /// (issue #787). Must be `0` when `placement_oracles` is empty, otherwise
+    /// between `1` and `placement_oracles.len()`. A quorum of `1` confirms on
+    /// the first vote.
+    pub oracle_quorum: u32,
     /// Optional ATS / job-board identifier (issue #572), at most 64
     /// characters and unique per company. Looked up with
     /// `get_engagement_by_external_ref`.
