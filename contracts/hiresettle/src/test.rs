@@ -16294,3 +16294,74 @@ fn test_candidate_evidence_rejected_after_window_closes() {
     advance_ledger(&env, 501);
     client.attach_candidate_evidence(&candidate, &eng_id, &0, &String::from_str(&env, "ipfs://late"));
 }
+
+// ----------------------------------------------------------
+// ISSUE #770 — ARBITER AVAILABILITY TOGGLE
+// ----------------------------------------------------------
+
+#[test]
+fn test_arbiter_availability_defaults_and_toggles() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let a = Address::generate(&env);
+    client.add_arbiter_pool_member(&company, &a);
+    assert!(client.is_arbiter_available(&a));
+
+    client.set_arbiter_available(&a, &false);
+    assert!(!client.is_arbiter_available(&a));
+
+    client.set_arbiter_available(&a, &true);
+    assert!(client.is_arbiter_available(&a));
+}
+
+#[test]
+#[should_panic(expected = "NotInPool")]
+fn test_set_arbiter_available_rejects_non_member() {
+    let (env, contract_id, _token_id, _company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_arbiter_available(&Address::generate(&env), &false);
+}
+
+#[test]
+fn test_random_panel_skips_unavailable_members() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    client.add_arbiter_pool_member(&company, &a);
+    client.add_arbiter_pool_member(&company, &b);
+    client.set_arbiter_available(&a, &false);
+
+    let id = create_random_panel_engagement(&env, &client, &token_id, &company, &recruiter, "AV-1", 1, 1);
+    assert_eq!(client.get_engagement(&id).arbiters, vec![&env, b]);
+}
+
+#[test]
+fn test_category_panel_skips_unavailable_matches() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let e1 = Address::generate(&env);
+    let g1 = Address::generate(&env);
+    client.add_arbiter_pool_member(&company, &e1);
+    client.add_arbiter_pool_member(&company, &g1);
+    client.set_arbiter_specializations(&company, &e1, &vec![&env, Symbol::new(&env, "engineering")]);
+    client.set_arbiter_available(&e1, &false);
+
+    let id = create_category_panel_engagement(
+        &env, &client, &token_id, &company, &recruiter, "AV-2", "engineering", 1, 1,
+    );
+    assert_eq!(client.get_engagement(&id).arbiters, vec![&env, g1]);
+}
+
+#[test]
+#[should_panic(expected = "ArbiterPoolTooSmall")]
+fn test_random_panel_panics_when_too_few_available() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    client.add_arbiter_pool_member(&company, &a);
+    client.add_arbiter_pool_member(&company, &b);
+    client.set_arbiter_available(&a, &false);
+    create_random_panel_engagement(&env, &client, &token_id, &company, &recruiter, "AV-3", 2, 1);
+}

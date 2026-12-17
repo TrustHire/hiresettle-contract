@@ -774,6 +774,9 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
+    /// Pool arbiter who has stepped away from new panel draws (issue #770).
+    /// Presence means unavailable; absent means available.
+    ArbiterUnavailable(Address),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

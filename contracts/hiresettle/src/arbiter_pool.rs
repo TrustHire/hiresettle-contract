@@ -68,6 +68,10 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .remove(&DataKey3::ArbiterSpecializations(address.clone()));
+        // Issue #770: availability likewise only means something for members.
+        env.storage()
+            .persistent()
+            .remove(&DataKey4::ArbiterUnavailable(address.clone()));
         env.events()
             .publish((Symbol::new(&env, "arbiter_pool_removed"),), address);
     }
@@ -155,6 +159,52 @@ impl HireSettleContract {
         until.is_some_and(|u| u > env.ledger().sequence())
     }
 
+    // ----------------------------------------------------------
+    // ISSUE #770 — ARBITER AVAILABILITY TOGGLE
+    // ----------------------------------------------------------
+
+    /// Pool member steps away from (`available = false`) or back into
+    /// (`available = true`) new panel draws. Unlike suspension, this is the
+    /// arbiter's own choice and needs no admin action. Unavailable members are
+    /// skipped by [`Self::create_engagement_random_panel`] and
+    /// [`Self::create_category_panel`]; panels already drawn are unaffected.
+    ///
+    /// # Panics
+    /// - `"NotInPool"` — the address is not a pool member.
+    ///
+    /// # Events
+    /// Emits `("arbiter_availability_set",)` with `(arbiter, available)`.
+    pub fn set_arbiter_available(env: Env, arbiter: Address, available: bool) {
+        arbiter.require_auth();
+        if !Self::get_arbiter_pool(env.clone()).contains(&arbiter) {
+            panic!("NotInPool");
+        }
+
+        let key = DataKey4::ArbiterUnavailable(arbiter.clone());
+        if available {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &true);
+            env.storage().persistent().extend_ttl(&key, 100_000, 6_300_000);
+        }
+        env.events().publish(
+            (Symbol::new(&env, "arbiter_availability_set"),),
+            (arbiter, available),
+        );
+    }
+
+    /// Whether `arbiter` is currently available for new panel draws. Members
+    /// default to available.
+    pub fn is_arbiter_available(env: Env, arbiter: Address) -> bool {
+        !Self::is_arbiter_unavailable(&env, &arbiter)
+    }
+
+    fn is_arbiter_unavailable(env: &Env, arbiter: &Address) -> bool {
+        env.storage()
+            .persistent()
+            .has(&DataKey4::ArbiterUnavailable(arbiter.clone()))
+    }
+
     fn set_arbiter_pool(env: &Env, pool: &Vec<Address>) {
         env.storage().persistent().set(&DataKey::ArbiterPool, pool);
         env.storage()
@@ -173,8 +223,9 @@ impl HireSettleContract {
     /// manipulability limits of the on-chain randomness source.
     ///
     /// # Panics
-    /// - `"ArbiterPoolTooSmall"` — the pool (excluding the company and
-    ///   recruiter) has fewer than `panel_size` members.
+    /// - `"ArbiterPoolTooSmall"` — fewer than `panel_size` members are
+    ///   eligible (the pool minus the company, the recruiter, suspended members
+    ///   and members marked unavailable).
     /// - Everything [`Self::create_engagement`] panics on, including
     ///   `"invalid quorum"` when `quorum` is 0 or exceeds `panel_size`.
     pub fn create_engagement_random_panel(
@@ -271,9 +322,11 @@ impl HireSettleContract {
         for member in pool.iter() {
             // Issue #562: suspended members sit out future draws but keep
             // their stats (and stay seated on already-drawn panels).
+            // Issue #770: so do members who have marked themselves unavailable.
             if member != *company
                 && member != *recruiter
                 && !Self::is_arbiter_suspended(env, &member)
+                && !Self::is_arbiter_unavailable(env, &member)
             {
                 let is_match = job_category
                     .is_some_and(|cat| Self::arbiter_has_specialization(env, &member, cat));
@@ -284,6 +337,8 @@ impl HireSettleContract {
                 }
             }
         }
+        // Suspended and unavailable members are already excluded above, so
+        // this counts only the members who can actually be seated.
         if matching.len() + general.len() < panel_size {
             panic!("ArbiterPoolTooSmall");
         }
