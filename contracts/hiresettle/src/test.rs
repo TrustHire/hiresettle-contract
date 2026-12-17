@@ -8971,6 +8971,120 @@ fn test_random_panel_never_draws_engagement_parties() {
 }
 
 // ============================================================
+// ISSUE #751 — COMPANY PREFERRED-ARBITER LIST
+// ============================================================
+
+#[test]
+fn test_preferred_arbiters_set_get_and_clear() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    assert_eq!(client.get_preferred_arbiters(&company), Vec::new(&env));
+
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    client.set_preferred_arbiters(&company, &vec![&env, a.clone(), b.clone()]);
+    assert!(has_event(&env, "preferred_arbiters_set"));
+    assert_eq!(client.get_preferred_arbiters(&company), vec![&env, a, b]);
+
+    client.set_preferred_arbiters(&company, &Vec::new(&env));
+    assert_eq!(client.get_preferred_arbiters(&company), Vec::new(&env));
+}
+
+#[test]
+fn test_preferred_arbiters_bounds_and_duplicates_rejected() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+
+    let mut eleven = Vec::new(&env);
+    for _ in 0..11 {
+        eleven.push_back(Address::generate(&env));
+    }
+    assert!(client.try_set_preferred_arbiters(&company, &eleven).is_err());
+
+    let a = Address::generate(&env);
+    let dup = vec![&env, a.clone(), a];
+    assert!(client.try_set_preferred_arbiters(&company, &dup).is_err());
+    assert_eq!(client.get_preferred_arbiters(&company), Vec::new(&env));
+}
+
+#[test]
+fn test_preferred_arbiters_narrow_the_draw() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let mut pool = Vec::new(&env);
+    for _ in 0..5 {
+        let m = Address::generate(&env);
+        client.add_arbiter_pool_member(&company, &m);
+        pool.push_back(m);
+    }
+    let p1 = pool.get(1).unwrap();
+    let p2 = pool.get(3).unwrap();
+    client.set_preferred_arbiters(&company, &vec![&env, p1.clone(), p2.clone()]);
+
+    for n in 0..5u32 {
+        let id = std::format!("PREF-{}", n);
+        let id = create_random_panel_engagement(
+            &env, &client, &token_id, &company, &recruiter, &id, 2, 1,
+        );
+        let drawn = client.get_engagement(&id).arbiters;
+        assert_eq!(drawn.len(), 2);
+        assert!(drawn.contains(&p1) && drawn.contains(&p2));
+    }
+}
+
+#[test]
+fn test_preferred_arbiters_fall_back_when_intersection_too_small() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let mut pool = Vec::new(&env);
+    for _ in 0..4 {
+        let m = Address::generate(&env);
+        client.add_arbiter_pool_member(&company, &m);
+        pool.push_back(m);
+    }
+    // Only one preferred member, but the panel needs two: the full pool is used.
+    client.set_preferred_arbiters(&company, &vec![&env, pool.get(0).unwrap()]);
+
+    let id = create_random_panel_engagement(
+        &env, &client, &token_id, &company, &recruiter, "PREF-F", 2, 1,
+    );
+    assert_eq!(client.get_engagement(&id).arbiters.len(), 2);
+}
+
+#[test]
+fn test_preferred_arbiters_never_draw_suspended() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let p1 = Address::generate(&env);
+    let p2 = Address::generate(&env);
+    let p3 = Address::generate(&env);
+    let p4 = Address::generate(&env);
+    for m in [&p1, &p2, &p3, &p4] {
+        client.add_arbiter_pool_member(&company, m);
+    }
+    client.set_preferred_arbiters(&company, &vec![&env, p1.clone(), p2.clone(), p3.clone()]);
+    let until = env.ledger().sequence() + 1_000;
+    client.suspend_arbiter_pool_member(&company, &p1, &until);
+
+    // Intersection without p1 is {p2, p3}: exactly enough for a panel of 2.
+    let id = create_random_panel_engagement(
+        &env, &client, &token_id, &company, &recruiter, "PREF-S1", 2, 1,
+    );
+    let drawn = client.get_engagement(&id).arbiters;
+    assert!(drawn.contains(&p2) && drawn.contains(&p3));
+
+    // Suspend p2 too: the intersection shrinks to {p3}, too small, so the
+    // full eligible pool {p3, p4} is used. p1 and p2 must still be excluded.
+    client.suspend_arbiter_pool_member(&company, &p2, &until);
+    let id = create_random_panel_engagement(
+        &env, &client, &token_id, &company, &recruiter, "PREF-S2", 2, 1,
+    );
+    let drawn = client.get_engagement(&id).arbiters;
+    assert_eq!(drawn.len(), 2);
+    assert!(drawn.contains(&p3) && drawn.contains(&p4));
+}
+
+// ============================================================
 // ISSUE #468 — RESPONSE-TIME-WEIGHTED PANEL BIAS
 // ============================================================
 

@@ -77,6 +77,7 @@
 //! | `DuplicateMilestoneIndex` | — | `disputes::batch_raise_dispute` | 1 |
 //! | `DuplicateMilestoneName` | — | `engagement::create_engagement_impl` | 1 |
 //! | `DuplicateProofHash` | — | `milestones::submit_proof_internal` | 1 |
+//! | `DuplicatePreferredArbiter` | — | `arbiter_pool::set_preferred_arbiters` | 1 |
 //! | `DuplicateSpecialization` | — | `arbiter_pool::set_arbiter_specializations` | 1 |
 //! | `DuplicateTreasury` | — | `admin::set_fee_treasuries` | 1 |
 //! | `DurationExceedsCap` | — | `engagement::create_engagement_impl` | 1 |
@@ -242,6 +243,7 @@
 //! | `too many IDs` | — | `queries::batch_get_engagement_summary` | 1 |
 //! | `TooManyEligibleRecruiters` | — | `offers::create_open_engagement` | 1 |
 //! | `TooManyMilestones` | — | `engagement::create_engagement_impl` | 1 |
+//! | `TooManyPreferredArbiters` | — | `arbiter_pool::set_preferred_arbiters` | 1 |
 //! | `TooManySpecializations` | — | `arbiter_pool::set_arbiter_specializations` | 1 |
 //! | `TooManyStakeTiers` | — | `staking::set_recruiter_stake_tiers` | 1 |
 //! | `TooManyTags` | — | `engagement::create_engagement_impl` | 1 |
