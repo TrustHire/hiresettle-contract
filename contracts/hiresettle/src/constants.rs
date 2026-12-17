@@ -75,6 +75,8 @@ pub(crate) const MAX_AMENDMENT_LOG_ENTRIES: u32 = 20;
 pub(crate) const MAX_DISPUTE_HISTORY_ENTRIES: u32 = 50;
 /// FIFO cap on per-engagement status history entries (issue #501).
 pub(crate) const MAX_STATUS_HISTORY_ENTRIES: u32 = 50;
+/// FIFO cap on per-engagement notes (issue #778).
+pub(crate) const MAX_ENGAGEMENT_NOTES: u32 = 50;
 /// Maximum number of sibling hashes accepted by `verify_proof_inclusion`
 /// (issue #486). 32 levels covers 2^32 evidence items, far beyond any real
 /// milestone, and bounds the hashing cost of the read-only helper.

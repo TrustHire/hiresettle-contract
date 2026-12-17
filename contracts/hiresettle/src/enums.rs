@@ -39,6 +39,8 @@ pub enum TimelineKind {
     Dispute,
     /// An engagement status transition (`get_status_history`).
     StatusChange,
+    /// An engagement note (`get_engagement_notes`, issue #778).
+    Note,
 }
 /// Who must act next on an engagement, as returned in a
 /// [`crate::NextAction`] by `get_next_action` (issue #556).
@@ -770,6 +772,8 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
+    /// FIFO-capped, append-only notes log for an engagement (issue #778).
+    EngagementNotes(String),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

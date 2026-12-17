@@ -742,8 +742,9 @@ pub struct TimelineEntry {
     /// Ledger at which the event happened.
     pub ledger: u32,
     /// Position of the event in its own history, for fetching full detail:
-    /// the index into `get_split_amendment_log`, `get_dispute_history` or
-    /// `get_status_history`, or the `replacement_index` for
+    /// the index into `get_split_amendment_log`, `get_dispute_history`,
+    /// `get_status_history` or `get_engagement_notes`, or the
+    /// `replacement_index` for
     /// `get_replacement_reason` / `get_replacement_record`.
     pub source_index: u32,
 }
@@ -1095,6 +1096,18 @@ pub struct MilestoneReceipt {
     /// Optional note hash (e.g. an IPFS CID) the company attached, recording
     /// why or with what caveats it confirmed (issue #665).
     pub note_hash: Option<String>,
+}
+
+/// One entry of `get_engagement_notes` (issue #778).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngagementNote {
+    /// Address that added the note.
+    pub author: Address,
+    /// Hash of the off-chain note (e.g. an IPFS CID).
+    pub note_hash: String,
+    /// Ledger at which the note was added.
+    pub ledger: u32,
 }
 
 /// One entry of `get_proof_history` (issue #666).
