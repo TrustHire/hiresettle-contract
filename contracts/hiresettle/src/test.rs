@@ -16066,3 +16066,6 @@ fn test_self_referencing_milestone_rejected() {
 // ============================================================
 // ADDITIONAL COMPREHENSIVE TESTS (Second Set)
 // ============================================================
+
+// Issues #788, #790, #791 and #793.
+mod oracle_refs;

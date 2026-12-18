@@ -205,6 +205,7 @@ impl HireSettleContract {
     ///   `ReplacementRequested`.
     /// - `"DuplicateExternalRef"` — the engagement has an external reference
     ///   that `new_company` already uses (issue #572).
+    /// - `"DuplicateInvoiceRef"` — likewise for an invoice reference (issue #790).
     ///
     /// The engagement's external reference, if any, is re-indexed under
     /// `new_company` (issue #572).
@@ -236,6 +237,12 @@ impl HireSettleContract {
         let old_company = engagement.company.clone();
         // Issue #572: move the external reference to the new company's index.
         Self::reindex_external_ref(&env, &engagement_id, &old_company, &new_company);
+        // Issue #790: same for milestone invoice references.
+        Self::reindex_invoice_refs(&env, &engagement, &engagement_id, &old_company, &new_company);
+        // Issue #791: the new company never agreed to a pending ref change.
+        env.storage()
+            .persistent()
+            .remove(&DataKey4::ExternalRefChange(engagement_id.clone()));
         engagement.company = new_company.clone();
         engagement.last_activity_ledger = env.ledger().sequence();
 

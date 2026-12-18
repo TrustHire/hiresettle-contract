@@ -1,5 +1,11 @@
 //! Contract enums (`#[contracttype]`), including the `DataKey`/`DataKey2`
 //! storage key space.
+//!
+//! The storage-key enums (`ConfigKey`, `DataKey`, `ExtKey`, `DataKey2`–`4`)
+//! are `#[contracttype(export = false)]`: they never appear in a contract
+//! function's interface, so leaving them (and their variant docs) out of the
+//! contract spec keeps the wasm under the CI size budget. Their storage
+//! encoding is unchanged.
 
 use soroban_sdk::{contracttype, Address, BytesN, String};
 
@@ -149,7 +155,7 @@ pub enum EngagementStatus {
 /// `DataKey::Config` so each setting is still its own distinct storage key.
 /// Grouped into one wrapper variant to keep `DataKey` itself under the
 /// contract-spec union case limit of 50 (soroban_sdk's `ScSpecUdtUnionV0`).
-#[contracttype]
+#[contracttype(export = false)]
 #[derive(Clone)]
 pub enum ConfigKey {
     /// Admin-configurable proof resubmission cooldown in ledgers (default 2 880).
@@ -296,7 +302,7 @@ pub enum AttesterScope {
 }
 /// Contract storage key space. Instance keys reset between transactions;
 /// persistent keys survive across ledgers.
-#[contracttype]
+#[contracttype(export = false)]
 pub enum DataKey {
     /// Full engagement record stored by engagement_id (persistent).
     Engagement(String),
@@ -441,7 +447,7 @@ pub enum TokenStatus {
 
 /// Secondary storage-key space nested under [`DataKey::Ext`] so the primary
 /// `DataKey` enum stays within Soroban's 50-variant union limit.
-#[contracttype]
+#[contracttype(export = false)]
 #[derive(Clone)]
 pub enum ExtKey {
     /// Accumulated star ratings received by a recruiter (issue #470).
@@ -478,7 +484,7 @@ pub enum ExtKey {
 
 /// Overflow storage key space kept under the Soroban 50-variant union limit
 /// on [`DataKey`]. Newer features land here.
-#[contracttype]
+#[contracttype(export = false)]
 pub enum DataKey2 {
     /// Split-vote tally for a disputed (engagement_id, milestone_index) (issue #462).
     ArbiterSplitVotes(String, u32),
@@ -602,7 +608,7 @@ pub enum DataKey2 {
 
 /// Second overflow storage key space: [`DataKey2`] is at the Soroban
 /// 50-variant union limit.
-#[contracttype]
+#[contracttype(export = false)]
 pub enum DataKey3 {
     /// Pending scheduled platform-fee change.
     ScheduledPlatformFee,
@@ -713,7 +719,7 @@ pub enum DataKey3 {
 
 /// Third overflow storage key space: [`DataKey3`] would otherwise exceed the
 /// Soroban 50-variant union limit.
-#[contracttype]
+#[contracttype(export = false)]
 #[derive(Clone)]
 pub enum DataKey4 {
     /// Admin-managed placement oracle registry (issue #667).
@@ -767,6 +773,32 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
+    /// (company, invoice_ref) → (engagement_id, milestone_index) (issue #790).
+    InvoiceRefIndex(Address, String),
+    /// Pending external reference change for an engagement (issue #791).
+    ExternalRefChange(String),
+    /// Engagement IDs that named an oracle at creation (issue #793).
+    OracleEngagements(Address),
+    /// Oracle stake token, minimum and unbonding delay (issue #788).
+    OracleStakeConfig,
+    /// An oracle's stake (issue #788).
+    OracleStake(Address),
+    /// Running total of oracle stake held in a token (issue #788).
+    TokenOracleStaked(Address),
+    /// Fraud case on an oracle-confirmed milestone (issue #788).
+    OracleFraudCase(String, u32),
+    /// Unslashed, undismissed fraud cases against an oracle (issue #788).
+    OracleOpenFraudCases(Address),
+}
+
+/// Lifecycle of an [`crate::OracleFraudCase`] (issue #788).
+#[contracttype]
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum OracleFraudStatus {
+    Reported,
+    Fraudulent,
+    Dismissed,
+    Slashed,
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

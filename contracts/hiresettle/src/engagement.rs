@@ -778,6 +778,8 @@ impl HireSettleContract {
             env.storage()
                 .persistent()
                 .extend_ttl(&key, 100_000, 6_300_000);
+            // Issue #793: list the engagement under its oracle.
+            Self::index_oracle_engagement(&env, oracle, &engagement_id);
         }
 
         // Issue #572: index the external reference under the company.
@@ -2335,10 +2337,10 @@ impl HireSettleContract {
             let (address, old_bps) = others.get(i).unwrap();
             let bps = if i + 1 == others.len() {
                 remaining - allocated
-            } else if old_other_bps == 0 {
-                remaining / others.len()
             } else {
-                (remaining * old_bps) / old_other_bps
+                (remaining * old_bps)
+                    .checked_div(old_other_bps)
+                    .unwrap_or(remaining / others.len())
             };
             allocated += bps;
             splits.push_back((address, bps));
