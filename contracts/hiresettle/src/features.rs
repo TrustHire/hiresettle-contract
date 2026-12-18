@@ -521,7 +521,7 @@ impl HireSettleContract {
                     .persistent()
                     .set(&DataKey::Config(ConfigKey::TokenOutflowLimits), &limits);
                 env.events().publish(
-                    (Symbol::new(&env, "token_outflow_limit_set"),),
+                    (Symbol::new(env, "token_outflow_limit_set"),),
                     (token, pending.i128_val),
                 );
             }

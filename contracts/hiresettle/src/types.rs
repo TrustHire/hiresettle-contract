@@ -2,8 +2,8 @@
 
 use soroban_sdk::{contracttype, Address, BytesN, Map, String, Symbol, Vec};
 use crate::{
-    ActionKind, ActorRole, DisputeCategory, EngagementStatus, MilestoneKind, MilestoneStatus, ProofAction,
-    TimelineKind,
+    ActionKind, ActorRole, DisputeCategory, EngagementStatus, MilestoneKind, MilestoneStatus,
+    OracleFraudStatus, ProofAction, TimelineKind,
 };
 
 /// Issue #668: how a milestone's gross payment is specified.
@@ -1198,4 +1198,49 @@ pub struct PayoutBreakdown {
     pub withholding: i128,
     pub net: i128,
     pub total_bps: u32,
+}
+
+/// Pending external reference change (issue #791).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternalRefChangeProposal {
+    pub proposer: Address,
+    pub proposed_by_company: bool,
+    pub new_external_ref: String,
+    /// Last ledger at which the proposal can be accepted.
+    pub expires_at_ledger: u32,
+}
+
+/// Admin oracle stake settings (issue #788).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct OracleStakeConfig {
+    pub token: Address,
+    /// Stake `add_placement_oracle` requires; `0` requires none.
+    pub min_stake: i128,
+    pub unbonding_ledgers: u32,
+}
+
+/// A placement oracle's stake (issue #788).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct OracleStake {
+    pub token: Address,
+    pub amount: i128,
+    pub unbonding: bool,
+    /// Ledger from which an unbonding stake can be withdrawn.
+    pub release_ledger: u32,
+}
+
+/// Fraud case on an oracle-confirmed milestone (issue #788).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct OracleFraudCase {
+    pub oracle: Address,
+    pub reporter: Address,
+    pub reported_at_ledger: u32,
+    pub status: OracleFraudStatus,
+    pub approvals: Vec<Address>,
+    pub rejections: Vec<Address>,
+    pub slashed_amount: i128,
 }
