@@ -756,6 +756,13 @@ impl HireSettleContract {
                     m.valid_after_ledger = 0;
                     m.status = MilestoneStatus::Pending;
                 }
+                MilestoneKind::Shortlist(required) => {
+                    if required == 0 {
+                        panic!("InvalidShortlistSize");
+                    }
+                    m.valid_after_ledger = 0;
+                    m.status = MilestoneStatus::Pending;
+                }
                 MilestoneKind::Retainer(interval_ledgers) => {
                     if interval_ledgers == 0 {
                         panic!("InvalidRetainerInterval");
@@ -815,14 +822,30 @@ impl HireSettleContract {
             }
         }
 
-        // Issue #472: draw from the company pool when requested; otherwise
-        // perform a fresh token transfer as before.
-        if config.fund_from_pool {
-            Self::debit_company_pool(&env, &company, &token, total_amount);
-            Self::mark_pool_funded(&env, &engagement_id);
+        // Issue #755: with `fund_on_accept` nothing is escrowed here. The
+        // escrow is pulled by `accept_engagement`, so only an offer that can
+        // wait for the recruiter may use it.
+        if config.fund_on_accept {
+            if !config.require_recruiter_acceptance {
+                panic!("FundOnAcceptRequiresOffer");
+            }
+            let key = DataKey4::FundOnAccept(engagement_id.clone());
+            env.storage().persistent().set(&key, &config.fund_from_pool);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
         } else {
-            let token_client = token::Client::new(&env, &token);
-            token_client.transfer(&company, &env.current_contract_address(), &total_amount);
+            // Issue #472: draw from the company pool when requested; otherwise
+            // perform a fresh token transfer as before.
+            if config.fund_from_pool {
+                Self::debit_company_pool(&env, &company, &token, total_amount);
+                Self::mark_pool_funded(&env, &engagement_id);
+            } else {
+                let token_client = token::Client::new(&env, &token);
+                token_client.transfer(&company, &env.current_contract_address(), &total_amount);
+            }
+            // Issue #578: new engagement escrow locked (pool funds were never in TVL).
+            Self::adjust_escrow(&env, &engagement_id, &token, total_amount);
         }
         // Issue #782: bind the engagement to its department before escrow is
         // locked so `adjust_escrow` checks and records against that budget.
@@ -844,6 +867,37 @@ impl HireSettleContract {
             (&config.co_recruiter, config.co_recruiter_bond_amount)
         {
             Self::escrow_co_recruiter_bond(&env, &engagement_id, co_recruiter, &token, bond_amount);
+        }
+
+        // Issue #759: redeem an optional promo code. The usage check and the
+        // increment happen in this one transaction, so a panic rolls back both
+        // and the cap cannot be overrun.
+        if let Some(ref code) = config.promo_code {
+            let code_key = DataKey4::PromoCode(Self::hash_promo_code(&env, code));
+            let mut promo: PromoCode = env
+                .storage()
+                .persistent()
+                .get(&code_key)
+                .unwrap_or_else(|| panic!("InvalidPromoCode"));
+            if promo.expiry_ledger != 0 && current_ledger >= promo.expiry_ledger {
+                panic!("PromoCodeExpired");
+            }
+            if promo.uses >= promo.max_uses {
+                panic!("PromoCodeExhausted");
+            }
+            promo.uses += 1;
+            env.storage().persistent().set(&code_key, &promo);
+            env.storage()
+                .persistent()
+                .extend_ttl(&code_key, 100_000, 6_300_000);
+
+            let discount_key = DataKey4::EngagementPromoDiscount(engagement_id.clone());
+            env.storage()
+                .persistent()
+                .set(&discount_key, &promo.discount_bps);
+            env.storage()
+                .persistent()
+                .extend_ttl(&discount_key, 100_000, 6_300_000);
         }
 
         let engagement = Engagement {
@@ -1112,6 +1166,10 @@ impl HireSettleContract {
             }
         }
 
+        // Issue #755: a `fund_on_accept` offer is escrowed now. If the company
+        // cannot fund it, this panics and the offer stays `Offered`.
+        Self::fund_pending_offer(&env, &engagement, &engagement_id);
+
         engagement.status = EngagementStatus::Active;
         engagement.last_activity_ledger = env.ledger().sequence();
         env.storage()
@@ -1165,8 +1223,15 @@ impl HireSettleContract {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 
-        let refund = engagement.total_amount - engagement.released_amount;
+        // Issue #755: an offer still awaiting its `fund_on_accept` escrow has
+        // nothing to refund.
+        let refund = if Self::is_pending_funding(&env, &engagement_id) {
+            0
+        } else {
+            engagement.total_amount - engagement.released_amount
+        };
         Self::refund_company_escrow(&env, &engagement, &engagement_id, refund);
+        Self::clear_offer_state(&env, &engagement_id);
 
         engagement.status = EngagementStatus::Cancelled;
             Self::clear_candidate_ownership(&env, &engagement);
@@ -1300,9 +1365,9 @@ impl HireSettleContract {
                         Self::mark_milestone_pending_since(&env, &engagement_id, i);
                     }
                 }
-                MilestoneKind::Retainer(_) => {
-                    // Retainer instalments are not tied to a candidate; a
-                    // replacement request leaves them untouched.
+                MilestoneKind::Retainer(_) | MilestoneKind::Shortlist(_) => {
+                    // Retainer instalments and shortlists are not tied to a
+                    // placed candidate; a replacement request leaves them untouched.
                 }
                 MilestoneKind::Retention => {
                     if m.status != MilestoneStatus::Confirmed

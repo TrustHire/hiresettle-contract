@@ -188,7 +188,9 @@ impl HireSettleContract {
     ) {
         for i in 0..engagement.milestones.len() {
             let m = engagement.milestones.get(i).unwrap();
-            if m.kind == MilestoneKind::Placement && m.status == MilestoneStatus::Pending {
+            if matches!(m.kind, MilestoneKind::Placement | MilestoneKind::Shortlist(_))
+                && m.status == MilestoneStatus::Pending
+            {
                 Self::mark_milestone_pending_since(env, engagement_id, i);
             }
         }
@@ -606,24 +608,27 @@ impl HireSettleContract {
         }
 
         // Nothing is released or refunded while `Offered`, so the escrow is
-        // exactly `total_amount`.
+        // exactly `total_amount`. An unfunded offer (issue #755) has no escrow
+        // yet, so only its terms change and it is funded below.
         let old_total = engagement.total_amount;
         let delta = counter.total_amount - old_total;
-        if delta > 0 {
-            if Self::is_pool_funded(&env, &engagement_id) {
-                Self::debit_company_pool(&env, &engagement.company, &engagement.token, delta);
-            } else {
-                token::Client::new(&env, &engagement.token).transfer(
-                    &company,
-                    &env.current_contract_address(),
-                    &delta,
-                );
+        if !Self::is_pending_funding(&env, &engagement_id) {
+            if delta > 0 {
+                if Self::is_pool_funded(&env, &engagement_id) {
+                    Self::debit_company_pool(&env, &engagement.company, &engagement.token, delta);
+                } else {
+                    token::Client::new(&env, &engagement.token).transfer(
+                        &company,
+                        &env.current_contract_address(),
+                        &delta,
+                    );
+                }
+            } else if delta < 0 {
+                Self::return_escrow_to_company(&env, &engagement, &engagement_id, -delta);
             }
-        } else if delta < 0 {
-            Self::return_escrow_to_company(&env, &engagement, &engagement_id, -delta);
-        }
-        if delta != 0 {
-            Self::adjust_escrow(&env, &engagement_id, &engagement.token, delta);
+            if delta != 0 {
+                Self::adjust_escrow(&env, &engagement_id, &engagement.token, delta);
+            }
         }
 
         engagement.total_amount = counter.total_amount;
