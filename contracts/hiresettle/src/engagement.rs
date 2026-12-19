@@ -472,6 +472,16 @@ impl HireSettleContract {
             }
         }
 
+        // Issue #782: department name must be non-empty and bounded when given.
+        if let Some(ref department) = config.department {
+            if department.is_empty() {
+                panic!("DepartmentEmpty");
+            }
+            if department.len() > MAX_DEPARTMENT_LENGTH {
+                panic!("DepartmentTooLong");
+            }
+        }
+
         if total_amount <= 0 {
             panic!("amount must be greater than zero");
         }
@@ -814,6 +824,14 @@ impl HireSettleContract {
             let token_client = token::Client::new(&env, &token);
             token_client.transfer(&company, &env.current_contract_address(), &total_amount);
         }
+        // Issue #782: bind the engagement to its department before escrow is
+        // locked so `adjust_escrow` checks and records against that budget.
+        if let Some(ref department) = config.department {
+            env.storage().persistent().set(
+                &DataKey4::EngagementDepartment(engagement_id.clone()),
+                &(company.clone(), department.clone()),
+            );
+        }
         // Issue #578: new engagement escrow locked (pool funds were never in TVL).
         Self::adjust_escrow(&env, &engagement_id, &token, total_amount);
 
@@ -861,6 +879,7 @@ impl HireSettleContract {
             candidate: config.candidate,
             withholding_address: config.withholding_address.clone(),
             withholding_bps: config.withholding_bps,
+            department: config.department.clone(),
         };
 
         env.storage()

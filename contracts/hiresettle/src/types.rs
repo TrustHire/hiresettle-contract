@@ -175,6 +175,9 @@ pub struct Engagement {
     pub withholding_address: Option<Address>,
     /// Withholding rate in basis points (issue #670).
     pub withholding_bps: u32,
+    /// Optional department the escrow is charged against (issue #782). Its
+    /// live escrow is capped by `set_department_budget`. `None` = no department.
+    pub department: Option<String>,
 }
 /// A lightweight read-only view of an engagement, suitable for list/dashboard APIs.
 ///
@@ -1160,6 +1163,9 @@ pub struct MilestoneReceipt {
     /// Optional note hash (e.g. an IPFS CID) the company attached, recording
     /// why or with what caveats it confirmed (issue #665).
     pub note_hash: Option<String>,
+    /// Gross performance bonus paid with the confirmation, before the platform
+    /// fee and withholding; `0` when none was paid (issue #777).
+    pub bonus: i128,
 }
 
 /// One entry of `get_proof_history` (issue #666).

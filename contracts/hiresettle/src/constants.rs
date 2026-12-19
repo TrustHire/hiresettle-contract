@@ -58,6 +58,8 @@ pub(crate) const DEFAULT_SUPER_ARBITER_RESPONSE_WINDOW_LEDGERS: u32 = 51_840;
 pub(crate) const MAX_TAGS: u32 = 10;
 /// Maximum length, in characters, of a single engagement tag (issue #248).
 pub(crate) const MAX_TAG_LENGTH: u32 = 32;
+/// Maximum length, in characters, of an engagement's department name (issue #782).
+pub(crate) const MAX_DEPARTMENT_LENGTH: u32 = 64;
 /// Selection weight given to arbiter-pool members with no dispute history yet
 /// (issue #468): the midpoint of the 1–100 weight range, so newcomers are
 /// neither favoured nor excluded.

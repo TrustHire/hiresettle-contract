@@ -116,6 +116,64 @@ impl HireSettleContract {
         );
     }
 
+    /// Cap the gross a team member may confirm in a single milestone (issue
+    /// #780). `Some(cap)` sets the cap; `None` removes it. The company and its
+    /// co-signer are never capped.
+    ///
+    /// # Panics
+    /// - `"amount must not be negative"` — `max_confirm_amount` is negative.
+    ///
+    /// # Events
+    /// `("member_confirm_cap_set", company)` with `(member, max_confirm_amount)`.
+    pub fn set_member_confirm_cap(
+        env: Env,
+        company: Address,
+        member: Address,
+        max_confirm_amount: Option<i128>,
+    ) {
+        company.require_auth();
+        let key = DataKey4::MemberConfirmCap(company.clone(), member.clone());
+        match max_confirm_amount {
+            Some(cap) => {
+                if cap < 0 {
+                    panic!("amount must not be negative");
+                }
+                env.storage().persistent().set(&key, &cap);
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, 100_000, 6_300_000);
+            }
+            None => env.storage().persistent().remove(&key),
+        }
+        env.events().publish(
+            (Symbol::new(&env, "member_confirm_cap_set"), company),
+            (member, max_confirm_amount),
+        );
+    }
+
+    /// Internal helper: reject a confirmation by a non-company caller whose
+    /// milestone gross exceeds their `max_confirm_amount` cap (issue #780).
+    /// The company and its co-signer bypass the cap.
+    pub(crate) fn assert_member_confirm_cap(
+        env: &Env,
+        caller: &Address,
+        engagement: &Engagement,
+        milestone_index: u32,
+    ) {
+        if Self::is_authorized_company(env, caller, &engagement.company) {
+            return;
+        }
+        let cap: Option<i128> = env.storage().persistent().get(&DataKey4::MemberConfirmCap(
+            engagement.company.clone(),
+            caller.clone(),
+        ));
+        if let Some(cap) = cap {
+            if Self::milestone_gross_amount(env, engagement, milestone_index) > cap {
+                panic!("{}", ERR_MEMBER_CONFIRM_CAP_EXCEEDED);
+            }
+        }
+    }
+
     /// Return the team role of `member` under `company`, or `None` if the
     /// address is not a member.
     pub fn get_company_member_role(
