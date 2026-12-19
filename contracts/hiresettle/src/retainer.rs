@@ -1,31 +1,5 @@
-//! Retained-search retainer milestones (issue #674), and auto-funded
-//! retainers (issue #801).
-//!
-//! # Auto-funded retainers (issue #801)
-//!
-//! With `EngagementConfig::retainer_auto_fund`, the share of every
-//! `Retainer` milestone is carved out at creation: only
-//! `total_amount - carve_out` is escrowed, and the carve-out is recorded in
-//! `released_amount` so every refund path (cancel, expire, withdraw,
-//! emergency exit) returns exactly what was escrowed. The carve-out is
-//! re-computed when a counter-offer is accepted.
-//!
-//! `claim_retainer_instalment` then debits each instalment from the
-//! company's pooled balance, moves it into the engagement's escrow (so the
-//! token TVL cap applies) and pays it out (so the outflow circuit breaker
-//! applies). The escrow balance is unchanged by the round trip and
-//! `released_amount` is not increased again. Extra panics on that path:
-//! `InsufficientCompanyBalance` when the pool is short,
-//! `TokenTvlCapExceeded` and `CircuitBreaker`. Each auto-funded claim emits
-//! `("retainer_auto_funded", engagement_id)` with
-//! `(company, milestone_index, gross)` before the usual
-//! `retainer_instalment_claimed`.
-//!
-//! When the pool keeps coming up short, the recruiter (or its co-signer)
-//! may stop the retainer with `recruiter_cancel_retainer`, which has the
-//! same notice semantics as the company's `cancel_retainer_future` and
-//! emits the same `retainer_cancelled` event. It panics with
-//! `RetainerNotAutoFunded` on an engagement that is not auto-funded.
+//! Retained-search retainer milestones (issue #674), with optional fixed
+//! instalment counts (issue #802).
 
 use soroban_sdk::{contractimpl, token, Address, Env, String, Symbol, Vec};
 use crate::*;
@@ -40,6 +14,17 @@ impl HireSettleContract {
     /// - `"RetainerCancelled"` once the company has cancelled future instalments.
     /// - `"RetainerAlreadyClaimed"` when the current instalment is still pending
     ///   proof-of-claim (the milestone stays `Pending` until the next interval).
+    /// - `"RetainerComplete"` once every instalment of a
+    ///   [`MilestoneKind::FixedRetainer`] has been claimed (issue #802).
+    ///
+    /// # Fixed instalment count (issue #802)
+    /// An unbounded [`MilestoneKind::Retainer`] pays
+    /// `total_amount * payment_percent / 100` per instalment, as before. A
+    /// [`MilestoneKind::FixedRetainer`] splits the milestone's share evenly
+    /// across `max_instalments` instalments; the last one pays whatever of
+    /// the share is still unreleased, so the instalments sum to the share
+    /// exactly. After the last instalment the milestone becomes `Confirmed`,
+    /// and the engagement completes if every milestone is now done.
     pub fn claim_retainer_instalment(
         env: Env,
         engagement_id: String,
@@ -53,10 +38,16 @@ impl HireSettleContract {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
         let mut milestone = Self::get_milestone_or_panic(&engagement, milestone_index);
-        let interval = match &milestone.kind {
-            MilestoneKind::Retainer(interval_ledgers) => *interval_ledgers,
-            _ => panic!("not a retainer milestone"),
-        };
+        let (interval, max_instalments) = milestone
+            .kind
+            .retainer_terms()
+            .unwrap_or_else(|| panic!("not a retainer milestone"));
+        let mut progress = Self::retainer_progress_internal(&env, &engagement_id, milestone_index);
+        if let Some(max) = max_instalments {
+            if progress.0 >= max {
+                panic!("RetainerComplete");
+            }
+        }
         if milestone.status != MilestoneStatus::Pending {
             panic!("RetainerAlreadyClaimed");
         }
@@ -82,7 +73,20 @@ impl HireSettleContract {
             panic!("RetainerNotUnlocked");
         }
 
-        let gross = (engagement.total_amount * milestone.payment_percent as i128) / 100;
+        let gross = match max_instalments {
+            // Unbounded retainer: today's per-instalment amount.
+            None => (engagement.total_amount * milestone.payment_percent as i128) / 100,
+            // Issue #802: the share is spread over the agreed instalments and
+            // the last one absorbs the rounding dust.
+            Some(max) => {
+                let share = Self::milestone_gross_amount(&env, &engagement, milestone_index);
+                if progress.0 + 1 >= max {
+                    (share - progress.1).max(0)
+                } else {
+                    share / max as i128
+                }
+            }
+        };
         let fee_bps = Self::payout_fee_bps(&env, &engagement_id, &engagement);
         let fee = Self::platform_fee_amount(&env, &engagement_id, gross, fee_bps);
         let net = gross - fee;
@@ -116,33 +120,149 @@ impl HireSettleContract {
         }
         Self::distribute_recruiter_payout(&env, &engagement, net, &token_client, true);
 
-        // Schedule the next instalment. The milestone never reaches a terminal
-        // status on its own; the company may cancel future instalments.
-        milestone.valid_after_ledger = now.saturating_add(interval);
+        progress.0 += 1;
+        progress.1 += gross;
+        Self::set_retainer_progress(&env, &engagement_id, milestone_index, progress);
+        let finished = max_instalments.is_some_and(|max| progress.0 >= max);
+
+        if !finished {
+            // Schedule the next instalment. An unbounded retainer never
+            // reaches a terminal status on its own; the company may cancel
+            // future instalments.
+            milestone.valid_after_ledger = now.saturating_add(interval);
+            engagement
+                .milestones
+                .set(milestone_index, milestone.clone());
+            env.storage()
+                .persistent()
+                .set(&DataKey::Engagement(engagement_id.clone()), &engagement);
+            Self::bump_engagement_ttl(&env, &engagement_id);
+            env.events().publish(
+                (
+                    Symbol::new(&env, "retainer_instalment_claimed"),
+                    engagement_id,
+                ),
+                (milestone_index, gross, net),
+            );
+            return net;
+        }
+
+        // Issue #802: the last agreed instalment makes the milestone terminal.
+        milestone.status = MilestoneStatus::Confirmed;
         engagement
             .milestones
             .set(milestone_index, milestone.clone());
         env.storage()
             .persistent()
+            .remove(&DataKey4::RetainerPausedAt(engagement_id.clone(), milestone_index));
+        let all_done = (0..engagement.milestones.len()).all(|i| {
+            let s = engagement.milestones.get(i).unwrap().status;
+            s == MilestoneStatus::Confirmed || s == MilestoneStatus::Resolved
+        });
+        let old_engagement_status = engagement.status.clone();
+        if all_done {
+            engagement.status = EngagementStatus::Completed;
+            Self::settle_bonds(&env, &engagement);
+            Self::refund_no_show_forfeit(&env, &engagement_id, &engagement);
+            Self::decrement_company_active_count(&env, &engagement.company);
+            Self::refund_split_withheld(&env, &engagement_id, &mut engagement);
+            Self::sweep_dust_on_completion(&env, &mut engagement);
+        }
+        engagement.last_activity_ledger = now;
+        env.storage()
+            .persistent()
             .set(&DataKey::Engagement(engagement_id.clone()), &engagement);
         Self::bump_engagement_ttl(&env, &engagement_id);
-        if auto_funded {
-            env.events().publish(
-                (
-                    Symbol::new(&env, "retainer_auto_funded"),
-                    engagement_id.clone(),
-                ),
-                (engagement.company.clone(), milestone_index, gross),
-            );
-        }
+
         env.events().publish(
             (
                 Symbol::new(&env, "retainer_instalment_claimed"),
-                engagement_id,
+                engagement_id.clone(),
             ),
             (milestone_index, gross, net),
         );
+        Self::emit_milestone_status_changed(
+            &env,
+            &engagement_id,
+            milestone_index,
+            MilestoneStatus::Pending,
+            MilestoneStatus::Confirmed,
+        );
+        env.events().publish(
+            (Symbol::new(&env, "retainer_completed"), engagement_id.clone()),
+            (milestone_index, progress.0, progress.1),
+        );
+        Self::emit_engagement_status_changed(
+            &env,
+            &engagement_id,
+            old_engagement_status,
+            engagement.status.clone(),
+            None,
+        );
+        if all_done {
+            env.events().publish(
+                (
+                    Symbol::new(&env, "engagement_completed"),
+                    engagement_id.clone(),
+                ),
+                (
+                    engagement_id.clone(),
+                    engagement.released_amount,
+                    env.ledger().sequence(),
+                ),
+            );
+        }
         net
+    }
+
+    /// Instalments claimed so far, the agreed total (`None` for an unbounded
+    /// retainer) and the gross released by those instalments (issue #802).
+    ///
+    /// # Panics
+    /// - `"invalid milestone index"` — `milestone_index` is out of bounds.
+    /// - `"not a retainer milestone"` — the milestone is not a retainer.
+    pub fn get_retainer_progress(
+        env: Env,
+        engagement_id: String,
+        milestone_index: u32,
+    ) -> RetainerProgress {
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        let milestone = Self::get_milestone_or_panic(&engagement, milestone_index);
+        let (_, total) = milestone
+            .kind
+            .retainer_terms()
+            .unwrap_or_else(|| panic!("not a retainer milestone"));
+        let (claimed, released) =
+            Self::retainer_progress_internal(&env, &engagement_id, milestone_index);
+        RetainerProgress {
+            claimed,
+            total,
+            released,
+        }
+    }
+
+    /// `(claimed, released)` for a retainer milestone; `(0, 0)` before the
+    /// first claim.
+    fn retainer_progress_internal(
+        env: &Env,
+        engagement_id: &String,
+        milestone_index: u32,
+    ) -> (u32, i128) {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::RetainerProgress(engagement_id.clone(), milestone_index))
+            .unwrap_or((0, 0))
+    }
+
+    fn set_retainer_progress(
+        env: &Env,
+        engagement_id: &String,
+        milestone_index: u32,
+        progress: (u32, i128),
+    ) {
+        let key = DataKey4::RetainerProgress(engagement_id.clone(), milestone_index);
+        env.storage().persistent().set(&key, &progress);
+        env.storage().persistent().extend_ttl(&key, 100_000, 6_300_000);
     }
 
     /// Company cancels all future instalments of a retainer milestone. With
@@ -257,7 +377,7 @@ impl HireSettleContract {
         notice_ledgers: u32,
     ) {
         let mut milestone = Self::get_milestone_or_panic(&engagement, milestone_index);
-        if !matches!(&milestone.kind, MilestoneKind::Retainer(_)) {
+        if !milestone.kind.is_retainer() {
             panic!("not a retainer milestone");
         }
         let cancel_at = env.ledger().sequence().saturating_add(notice_ledgers);
@@ -283,7 +403,7 @@ impl HireSettleContract {
         let now = env.ledger().sequence();
         for i in 0..engagement.milestones.len() {
             let m = engagement.milestones.get(i).unwrap();
-            if matches!(&m.kind, MilestoneKind::Retainer(_))
+            if m.kind.is_retainer()
                 && m.status == MilestoneStatus::Pending
             {
                 env.storage().persistent().set(
@@ -309,7 +429,7 @@ impl HireSettleContract {
                 env.storage()
                     .persistent()
                     .remove(&DataKey4::RetainerPausedAt(engagement.id.clone(), i));
-                if matches!(&m.kind, MilestoneKind::Retainer(_))
+                if m.kind.is_retainer()
                     && m.status == MilestoneStatus::Pending
                 {
                     m.valid_after_ledger = m.valid_after_ledger.saturating_add(paused_for);

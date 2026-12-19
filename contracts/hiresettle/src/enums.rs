@@ -1,7 +1,7 @@
 //! Contract enums (`#[contracttype]`), including the `DataKey`/`DataKey2`
 //! storage key space.
 
-use soroban_sdk::{contracttype, Address, BytesN, String};
+use soroban_sdk::{contracttype, Address, BytesN, String, Symbol};
 
 /// Lifecycle state of a single milestone.
 #[contracttype]
@@ -39,6 +39,8 @@ pub enum TimelineKind {
     Dispute,
     /// An engagement status transition (`get_status_history`).
     StatusChange,
+    /// An engagement note (`get_engagement_notes`, issue #778).
+    Note,
 }
 /// Who must act next on an engagement, as returned in a
 /// [`crate::NextAction`] by `get_next_action` (issue #556).
@@ -96,6 +98,11 @@ pub enum MilestoneKind {
     /// automatically every `interval_ledgers`, and is claimed by the recruiter
     /// without proof. Cannot be disputed after a claim.
     Retainer(u32),
+    /// Shortlist delivered before any placement (issue #754). The `u32` is the
+    /// minimum number of candidates the proof's Merkle root must commit to.
+    /// Starts `Pending`, is proven with `submit_proof_root`, and is confirmed
+    /// and disputed like a Placement milestone.
+    Shortlist(u32),
 }
 /// Top-level lifecycle state of an engagement.
 #[contracttype]
@@ -221,6 +228,9 @@ pub enum ConfigKey {
     /// engagement's recognised referrer instead of the treasury (issue #543).
     /// Absent or `0` ⇒ the whole fee goes to the treasury.
     ReferrerFeeShareBps,
+    /// Admin cap, in basis points, on the candidate referrer share an
+    /// engagement may grant (issue #752). Absent or `0` ⇒ no candidate referrers.
+    MaxCandidateReferralBps,
     /// Recency-weighted rating half-life in ledgers (issue #596). 0 ⇒ no decay.
     WeightedRatingHalfLife,
     /// When true, the proof cooldown discount uses the recency-weighted
@@ -256,6 +266,9 @@ pub enum ConfigKey {
     /// Role of a company team member, scoped to `(company, member)`
     /// (issue #575). Absent means the address is not a team member.
     CompanyMember(Address, Address),
+    /// Engagement IDs a scoped company team member may act on (issue #779).
+    /// Absent means the member has company-wide access.
+    CompanyMemberScope(Address, Address),
     /// Per-function pause flag for `fn_id` (issue #589). Present and `true`
     /// means the entry point is paused; absent means it runs normally.
     FunctionPaused(u32),
@@ -271,6 +284,10 @@ pub enum ConfigKey {
     /// Per-token maximum allowed outflow in stroops (issue #690); an absent
     /// entry means unlimited (no breaker).
     TokenOutflowLimits,
+    /// Ledgers after a dispute is raised within which the recruiter must
+    /// attach evidence, before the company may claim a default judgment
+    /// (issue #775). `0` (the default) disables `claim_default_judgment`.
+    DisputeResponseLedgers,
 }
 
 /// Role of a company team member (issue #575): which company-gated actions
@@ -468,6 +485,12 @@ pub enum ExtKey {
     SplitWithheld(String),
     /// Standing vote delegate for (engagement_id, arbiter) (issue #463).
     ArbiterVoteDelegate(String, Address),
+    /// Temporary proof-submission delegate for a recruiter: `(delegate, until_ledger)`.
+    RecruiterDelegate(Address),
+    /// Recruiters belonging to a registered agency account (issue #783).
+    AgencyMembers(Address),
+    /// The single agency a recruiter belongs to, if any (issue #783).
+    RecruiterAgency(Address),
     /// Address authorized to pause/unpause the contract (role-based admin).
     Pauser,
     /// Address authorized to manage platform fees and treasuries (role-based admin).
@@ -544,6 +567,8 @@ pub enum DataKey2 {
     FeeTierSnapshot(String),
     /// Co-recruiter collateral bond for an engagement (issue #506).
     CoRecruiterBond(String),
+    /// Candidate sign-on bonus escrowed for an engagement (issue #753).
+    CandidateBonus(String),
     /// Number of disputes raised on (engagement_id, milestone_index) (issue #481).
     DisputeCycles(String, u32),
     /// Recruiter's self-imposed active engagement cap (issue #482).
@@ -633,6 +658,9 @@ pub enum DataKey3 {
     /// Ledgers unstaked recruiter stake waits before it can be withdrawn
     /// (issue #663). Absent ⇒ `DEFAULT_STAKE_UNBONDING_DELAY_LEDGERS`.
     StakeUnbondingDelay,
+    /// Share of a recruiter's own stake, in basis points, slashed to the
+    /// company when a dispute resolves against them (issue #764). Absent ⇒ 0.
+    StakeSlashBps,
     /// A recruiter's stake record (issue #663).
     RecruiterStake(Address),
     /// Confirmation receipt for (engagement_id, milestone_index) (issue #665).
@@ -701,6 +729,9 @@ pub enum DataKey3 {
     /// Commitment submitted for an engagement's Placement milestone, keyed by
     /// `(engagement_id, milestone_index)` (issue #573).
     CandidateCommitment(String, u32),
+    /// Side the arbiter panel's majority backed when a dispute was escalated
+    /// (`true` = recruiter). Absent on a tie (issue #772).
+    EscalatedMajority(String, u32),
     /// Written-review hash anchored by `rate_recruiter_with_review`, keyed by
     /// engagement (issue #595). Value is `(stars, review_hash)`.
     EngagementReview(String),
@@ -709,6 +740,10 @@ pub enum DataKey3 {
     /// Rolling-window outflow accumulator for the per-token circuit breaker
     /// (issue #690).
     TokenCircuitBreaker(Address),
+    /// Ledger at which an engagement reached `Completed`, anchoring the
+    /// rating window (issue #768). Absent for engagements completed before
+    /// the window was introduced.
+    EngagementCompletedAt(String),
 }
 
 /// Third overflow storage key space: [`DataKey3`] would otherwise exceed the
@@ -716,10 +751,19 @@ pub enum DataKey3 {
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey4 {
-    /// Admin-managed placement oracle registry (issue #667).
+    /// Admin-managed placement oracle registry (issue #667). Value is the
+    /// oracle's registration generation (issue #787): re-registering assigns a
+    /// new one, so votes cast under a removed registration no longer count.
     PlacementOracle(Address),
-    /// Placement oracle an engagement opted into at creation (issue #667).
-    EngagementOracle(String),
+    /// Counter that issues `PlacementOracle` generations (issue #787).
+    PlacementOracleGen,
+    /// Placement oracles and quorum an engagement opted into at creation
+    /// (issue #667, #787). Value is `(oracles, quorum)`.
+    EngagementOracles(String),
+    /// A placement oracle's pending vote on a milestone (issue #787), keyed by
+    /// `(engagement_id, milestone_index, oracle)`. Value is
+    /// `(proof_submitted_at, registration_generation)` at the time it was cast.
+    OracleVote(String, u32, Address),
     /// Recruiter-supplied invoice reference for (engagement_id,
     /// milestone_index) (issue #669). Locked once the milestone is confirmed.
     MilestoneInvoiceRef(String, u32),
@@ -752,6 +796,11 @@ pub enum DataKey4 {
     EngagementInsurancePremiums(String, Address),
     /// Issue #662: whether an engagement opted into insurance at creation.
     EngagementInsured(String),
+    /// Issue #762: maximum cumulative insurance payout per company for a
+    /// token. Absent or 0 means unlimited.
+    MaxCoveragePerCompany(Address),
+    /// Issue #762: cumulative insurance claim payouts by (company, token).
+    CompanyInsuranceUsage(Address, Address),
     /// Current owner of `(company, commitment)` (issue #675).
     CandidateOwner(Address, String),
     /// Commitment hash registered by an engagement (issue #675).
@@ -767,24 +816,18 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
-    // The keys below are documented with plain comments: `///` docs on a
-    // `contracttype` are embedded in the contract spec and count against
-    // the wasm size budget.
-    //
-    // Issue #801: retainer share carved out of an auto-funded engagement's
-    // escrow at creation (held in `released_amount`). Present = auto-funded.
-    RetainerAutoFund(String),
-    // Issue #801: cumulative amount pulled from the company pool for an
-    // engagement's auto-funded retainer instalments.
-    RetainerAutoFunded(String),
-    // Issue #795: number of unclaimed open offers in the discovery index.
-    OpenOfferCount,
-    // Issue #795: open offer at a dense index position.
-    OpenOfferAt(u32),
-    // Issue #795: index position of an unclaimed open offer.
-    OpenOfferPos(String),
-    // Issue #797: permanently frozen config-parameter setter ids.
-    FrozenParameters,
+    /// Admin flag (instance storage): when `true`, open offers are claimed by
+    /// `select_applicant` from recruiters' applications instead of the
+    /// first-come `accept_engagement` (issue #757). Absent means first-come.
+    OpenOfferApplicationMode,
+    /// Applications an open offer has received, in arrival order, bounded by
+    /// `MAX_OPEN_OFFER_APPLICATIONS` (issue #757).
+    OpenOfferApplications(String),
+    /// Candidate referrer `(address, bps)` attached to an engagement at
+    /// creation (issue #752).
+    EngagementCandidateReferrer(String),
+    /// Hidden salary-percentage fee terms and reveal state (issue #748).
+    SalaryTerms(String),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

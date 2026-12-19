@@ -44,7 +44,12 @@ impl HireSettleContract {
             .persistent()
             .get(&DataKey3::EscrowBalance(engagement_id.clone()));
 
-        let balance_matches = escrow_balance == Some(expected_escrow);
+        // Issue #755: an offer still awaiting its `fund_on_accept` escrow holds none.
+        let balance_matches = if Self::is_pending_funding(&env, &engagement_id) {
+            escrow_balance.unwrap_or(0) == 0
+        } else {
+            escrow_balance == Some(expected_escrow)
+        };
         let amounts_in_range = released >= 0
             && refunded >= 0
             && released
@@ -66,7 +71,9 @@ impl HireSettleContract {
                 // into `released_amount` at creation.
                 released == Self::retainer_carve_out_internal(&env, &engagement_id)
                     && engagement.milestones.iter().all(|m| match m.kind {
-                        MilestoneKind::Placement | MilestoneKind::Retainer(_) => {
+                        MilestoneKind::Placement
+                        | MilestoneKind::Shortlist(_)
+                        | MilestoneKind::Retainer(_) => {
                             m.status == MilestoneStatus::Pending
                         }
                         MilestoneKind::Retention => m.status == MilestoneStatus::Locked,
@@ -148,6 +155,17 @@ impl HireSettleContract {
                     if !bond.settled {
                         summed_bonds += bond.amount;
                     }
+                }
+            }
+            // Issue #753: an unsettled candidate sign-on bonus is held in the
+            // same bucket as the other bonds.
+            if let Some(bonus) = env
+                .storage()
+                .persistent()
+                .get::<DataKey2, CandidateBonus>(&DataKey2::CandidateBonus(id.clone()))
+            {
+                if !bonus.settled {
+                    summed_bonds += bonus.amount;
                 }
             }
             let engagement = Self::get_engagement_internal(&env, &id);

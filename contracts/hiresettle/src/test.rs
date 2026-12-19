@@ -34,7 +34,7 @@ extern crate std;
 use super::*;
 use soroban_sdk::{
     testutils::{Address as _, Events, Ledger, MockAuth, MockAuthInvoke},
-    contract, contractimpl, token, vec, Address, Env, IntoVal, String, Symbol,
+    contract, contractimpl, token, vec, Address, BytesN, Env, IntoVal, String, Symbol,
     TryIntoVal,
     Vec,
 };
@@ -146,7 +146,7 @@ fn create_standard_engagement(
         &String::from_str(env, "Senior Engineer"),
         &build_milestones(env),
         &vec![env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -177,7 +177,7 @@ fn advance_ledger(env: &Env, extra: u32) {
     });
 }
 
-fn default_config() -> EngagementConfig {
+fn default_config(env: &Env) -> EngagementConfig {
     EngagementConfig {
         metadata_hash: None,
         co_recruiter: None,
@@ -191,18 +191,20 @@ fn default_config() -> EngagementConfig {
         bundle_id: None,
         insured: false,
         fund_from_pool: false,
+        fund_on_accept: false,
         snapshot_fee_tier: false,
+        promo_code: None,
         co_recruiter_bond_amount: None,
         pull_payouts: false,
         require_recruiter_acceptance: false,
         end_ledger: None,
-        placement_oracle: None,
+        placement_oracles: vec![&env], oracle_quorum: 0,
         external_ref: None,
         candidate: None,
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
-        retainer_auto_fund: false,
+        candidate_referrer: None,
     }
 }
 
@@ -290,7 +292,7 @@ fn test_create_engagement_invalid_percentages() {
         &String::from_str(&env, "Dev"),
         &bad_milestones,
         &vec![&env, 30u32],
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -559,6 +561,98 @@ fn test_request_replacement_before_placement() {
     client.request_replacement(&company, &eng_id, &String::from_str(&env, "performance"));
 }
 
+fn create_candidate_engagement(
+    env: &Env,
+    client: &HireSettleContractClient,
+    token_id: &Address,
+    company: &Address,
+    recruiter: &Address,
+    arbiter: &Address,
+    candidate: &Address,
+    id: &str,
+) {
+    let mut config = default_config(env);
+    config.candidate = Some(candidate.clone());
+    client.create_engagement(
+        &String::from_str(env, id),
+        company,
+        recruiter,
+        &ArbiterSetup {
+            arbiters: vec![env, arbiter.clone()],
+            quorum: 1,
+            weights: None,
+        },
+        token_id,
+        &1_000_000_000,
+        &String::from_str(env, "Senior Engineer"),
+        &build_milestones(env),
+        &vec![env, 30u32, 90u32],
+        &config,
+    );
+}
+
+#[test]
+#[should_panic(expected = "PlacementDeclined")]
+fn test_candidate_decline_blocks_placement_confirmation() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let candidate = Address::generate(&env);
+
+    let eng_id = String::from_str(&env, "ENG-DECLINE-BLOCK");
+    create_candidate_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, &candidate,
+        "ENG-DECLINE-BLOCK",
+    );
+
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://offer"));
+    client.candidate_decline(&candidate, &eng_id);
+    assert!(has_event(&env, "candidate_declined"));
+
+    client.confirm_milestone(&company, &eng_id, &0);
+}
+
+#[test]
+fn test_candidate_decline_allows_replacement_without_dispute() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let candidate = Address::generate(&env);
+
+    let eng_id = String::from_str(&env, "ENG-DECLINE-REPLACE");
+    create_candidate_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, &candidate,
+        "ENG-DECLINE-REPLACE",
+    );
+
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://offer"));
+    client.candidate_decline(&candidate, &eng_id);
+
+    client.request_replacement(&company, &eng_id, &String::from_str(&env, "candidate_declined"));
+
+    let eng = client.get_engagement(&eng_id);
+    assert_eq!(eng.status, EngagementStatus::ReplacementRequested);
+    assert_eq!(client.get_milestone(&eng_id, &0).status, MilestoneStatus::Pending);
+}
+
+#[test]
+#[should_panic(expected = "placement already confirmed")]
+fn test_candidate_decline_rejected_after_placement_confirmed() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let candidate = Address::generate(&env);
+
+    let eng_id = String::from_str(&env, "ENG-DECLINE-LATE");
+    create_candidate_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, &candidate,
+        "ENG-DECLINE-LATE",
+    );
+
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://offer"));
+    client.attest_placement(&candidate, &eng_id, &0);
+    client.confirm_milestone(&company, &eng_id, &0);
+
+    client.candidate_decline(&candidate, &eng_id);
+}
+
 #[test]
 fn test_cancel_engagement() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
@@ -714,7 +808,7 @@ fn test_two_milestone_engagement_50_50() {
         &String::from_str(&env, "CTO"),
         &milestones,
         &vec![&env, 30u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -1202,7 +1296,7 @@ fn test_arbiter_successor_cannot_double_vote_mid_dispute() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -1257,7 +1351,7 @@ fn test_arbiter_successor_seat_migrated_not_duplicated() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -1424,18 +1518,20 @@ fn test_metadata_hash_present() {
             bundle_id: None,
             insured: false,
         fund_from_pool: false,
+        fund_on_accept: false,
             snapshot_fee_tier: false,
+            promo_code: None,
             co_recruiter_bond_amount: None,
             pull_payouts: false,
             require_recruiter_acceptance: false,
             end_ledger: None,
-            placement_oracle: None,
+            placement_oracles: vec![&env], oracle_quorum: 0,
             external_ref: None,
             candidate: None,
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
-            retainer_auto_fund: false,
+            candidate_referrer: None,
         },
     );
 
@@ -1495,18 +1591,20 @@ fn test_metadata_hash_empty_string_rejected() {
             bundle_id: None,
             insured: false,
         fund_from_pool: false,
+        fund_on_accept: false,
             snapshot_fee_tier: false,
+            promo_code: None,
             co_recruiter_bond_amount: None,
             pull_payouts: false,
             require_recruiter_acceptance: false,
             end_ledger: None,
-            placement_oracle: None,
+            placement_oracles: vec![&env], oracle_quorum: 0,
             external_ref: None,
             candidate: None,
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
-            retainer_auto_fund: false,
+            candidate_referrer: None,
         },
     );
 }
@@ -1535,18 +1633,20 @@ fn test_co_recruiter_60_40_split() {
         bundle_id: None,
         insured: false,
         fund_from_pool: false,
+        fund_on_accept: false,
         snapshot_fee_tier: false,
+        promo_code: None,
         co_recruiter_bond_amount: None,
         pull_payouts: false,
         require_recruiter_acceptance: false,
         end_ledger: None,
-        placement_oracle: None,
+        placement_oracles: vec![&env], oracle_quorum: 0,
         external_ref: None,
         candidate: None,
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
-        retainer_auto_fund: false,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -1640,18 +1740,20 @@ fn test_split_bps_over_10000_rejected() {
         bundle_id: None,
         insured: false,
         fund_from_pool: false,
+        fund_on_accept: false,
         snapshot_fee_tier: false,
+        promo_code: None,
         co_recruiter_bond_amount: None,
         pull_payouts: false,
         require_recruiter_acceptance: false,
         end_ledger: None,
-        placement_oracle: None,
+        placement_oracles: vec![&env], oracle_quorum: 0,
         external_ref: None,
         candidate: None,
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
-        retainer_auto_fund: false,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -1693,18 +1795,20 @@ fn test_co_recruiter_gets_remainder() {
         bundle_id: None,
         insured: false,
         fund_from_pool: false,
+        fund_on_accept: false,
         snapshot_fee_tier: false,
+        promo_code: None,
         co_recruiter_bond_amount: None,
         pull_payouts: false,
         require_recruiter_acceptance: false,
         end_ledger: None,
-        placement_oracle: None,
+        placement_oracles: vec![&env], oracle_quorum: 0,
         external_ref: None,
         candidate: None,
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
-        retainer_auto_fund: false,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -1761,18 +1865,20 @@ fn test_co_recruiter_summary_fields() {
         bundle_id: None,
         insured: false,
         fund_from_pool: false,
+        fund_on_accept: false,
         snapshot_fee_tier: false,
+        promo_code: None,
         co_recruiter_bond_amount: None,
         pull_payouts: false,
         require_recruiter_acceptance: false,
         end_ledger: None,
-        placement_oracle: None,
+        placement_oracles: vec![&env], oracle_quorum: 0,
         external_ref: None,
         candidate: None,
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
-        retainer_auto_fund: false,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -1818,18 +1924,20 @@ fn test_split_bps_10000_accepted() {
         bundle_id: None,
         insured: false,
         fund_from_pool: false,
+        fund_on_accept: false,
         snapshot_fee_tier: false,
+        promo_code: None,
         co_recruiter_bond_amount: None,
         pull_payouts: false,
         require_recruiter_acceptance: false,
         end_ledger: None,
-        placement_oracle: None,
+        placement_oracles: vec![&env], oracle_quorum: 0,
         external_ref: None,
         candidate: None,
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
-        retainer_auto_fund: false,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -2089,7 +2197,7 @@ fn test_quorum_2_of_3_approve() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -2137,7 +2245,7 @@ fn test_quorum_2_of_3_reject() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -2185,7 +2293,7 @@ fn test_duplicate_vote_rejected() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -2260,7 +2368,7 @@ fn test_quorum_unanimous_requires_all_approvals() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -2317,7 +2425,7 @@ fn test_quorum_unanimous_single_reject_resets_milestone() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -2361,7 +2469,7 @@ fn test_quorum_unanimous_2_of_2_approve() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -2409,7 +2517,7 @@ fn test_quorum_unanimous_4_of_4_approve() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -2461,7 +2569,7 @@ fn test_quorum_unanimous_mixed_votes_reject_wins() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -2510,7 +2618,7 @@ fn test_quorum_unanimous_non_arbiter_cannot_vote() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -2553,7 +2661,7 @@ fn test_quorum_unanimous_vote_record_cleared_after_reset() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -2618,7 +2726,7 @@ fn test_quorum_unanimous_duplicate_vote_panics() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -2662,7 +2770,7 @@ fn test_quorum_unanimous_vote_after_resolution_panics() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -2710,7 +2818,7 @@ fn test_quorum_unanimous_vote_without_dispute_panics() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -2752,7 +2860,7 @@ fn test_quorum_unanimous_fee_paid_only_to_deciding_arbiter() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -2816,7 +2924,7 @@ fn test_quorum_unanimous_final_milestone_completes_engagement() {
             },
         ],
         &vec![&env],
-        &default_config(),
+        &default_config(&env),
     );
 
     let before_active = client.get_company_active_count(&company);
@@ -3727,7 +3835,7 @@ fn test_get_engagements_by_company_insertion_order() {
             &String::from_str(&env, "Engineer"),
             &build_milestones(&env),
             &vec![&env, 30u32, 90u32],
-            &default_config(),
+            &default_config(&env),
         );
     }
 
@@ -3828,7 +3936,7 @@ fn test_get_engagements_first_page_ten() {
             &String::from_str(&env, "Engineer"),
             &build_milestones(&env),
             &vec![&env, 30u32, 90u32],
-            &default_config(),
+            &default_config(&env),
         );
     }
 
@@ -3876,7 +3984,7 @@ fn test_get_engagements_by_recruiter_insertion_order() {
             &String::from_str(&env, "Engineer"),
             &build_milestones(&env),
             &vec![&env, 30u32, 90u32],
-            &default_config(),
+            &default_config(&env),
         );
     }
 
@@ -3940,7 +4048,7 @@ fn test_get_engagements_by_recruiter_multi_recruiter() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
     client.create_engagement(
         &String::from_str(&env, "ENG-R-MULTI-B0"),
@@ -3956,7 +4064,7 @@ fn test_get_engagements_by_recruiter_multi_recruiter() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     assert_eq!(client.get_recruiter_engagement_count(&recruiter), 1);
@@ -4596,7 +4704,7 @@ fn test_force_confirm_last_milestone_completes_engagement() {
         &String::from_str(&env, "CTO"),
         &milestones,
         &vec![&env],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -4855,7 +4963,7 @@ fn create_engagement_with_id(
         &String::from_str(env, "Engineer"),
         &build_milestones(env),
         &vec![env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -5263,7 +5371,7 @@ fn test_milestone_cap_at_cap() {
         &String::from_str(&env, "Job Title"),
         &milestones,
         &Vec::new(&env),
-        &default_config(),
+        &default_config(&env),
     );
 
     let eng = client.get_engagement(&String::from_str(&env, "ENG-10-MILESTONES"));
@@ -5320,7 +5428,7 @@ fn test_milestone_cap_over_cap() {
         &String::from_str(&env, "Job Title"),
         &milestones,
         &Vec::new(&env),
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -5344,7 +5452,7 @@ fn test_milestone_cap_zero_milestones() {
         &String::from_str(&env, "Job Title"),
         &Vec::new(&env),
         &Vec::new(&env),
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -5391,7 +5499,7 @@ fn test_milestone_name_64_char_accepted() {
         &String::from_str(&env, "Job Title"),
         &milestones,
         &Vec::new(&env),
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -5434,7 +5542,7 @@ fn test_milestone_name_65_char_rejected() {
         &String::from_str(&env, "Job Title"),
         &milestones,
         &Vec::new(&env),
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -5473,7 +5581,7 @@ fn test_milestone_name_empty_rejected() {
         &String::from_str(&env, "Job Title"),
         &milestones,
         &Vec::new(&env),
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -5527,7 +5635,7 @@ fn test_milestone_name_multi_milestone_partial_failure() {
         &String::from_str(&env, "Job Title"),
         &milestones,
         &Vec::new(&env),
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -5580,7 +5688,7 @@ fn test_milestone_name_uniqueness_happy_path() {
         &String::from_str(&env, "Job Title"),
         &milestones,
         &Vec::new(&env),
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -5630,7 +5738,7 @@ fn test_milestone_name_uniqueness_duplicate_detection() {
         &String::from_str(&env, "Job Title"),
         &milestones,
         &Vec::new(&env),
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -5679,7 +5787,7 @@ fn test_milestone_name_uniqueness_case_sensitivity() {
         &String::from_str(&env, "Job Title"),
         &milestones,
         &Vec::new(&env),
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -5707,7 +5815,7 @@ fn test_job_title_empty_rejected() {
         &String::from_str(&env, ""),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -5735,7 +5843,7 @@ fn test_job_title_64_char_accepted() {
         &title_64,
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -5764,7 +5872,7 @@ fn test_job_title_65_char_rejected() {
         &title_65,
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -5966,7 +6074,7 @@ fn test_cap_is_per_company_isolated() {
         &String::from_str(&env, "CTO"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     assert_eq!(client.get_company_active_count(&company), 1);
@@ -6013,7 +6121,7 @@ fn test_completion_frees_slot() {
         &String::from_str(&env, "Engineer"),
         &single_milestone,
         &vec![&env],
-        &default_config(),
+        &default_config(&env),
     );
 
     // At cap now — a second create would fail.
@@ -6062,7 +6170,7 @@ fn test_completion_frees_slot() {
             },
         ],
         &vec![&env],
-        &default_config(),
+        &default_config(&env),
     );
     assert_eq!(client.get_company_active_count(&company), 1);
 }
@@ -6193,7 +6301,7 @@ fn test_admin_decreasing_cap_blocks_new_while_over() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
     assert!(result.is_err());
 }
@@ -6346,7 +6454,7 @@ fn test_create_engagement_rejects_company_as_recruiter() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -6370,7 +6478,7 @@ fn test_create_engagement_rejects_company_as_arbiter() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -6394,7 +6502,7 @@ fn test_create_engagement_rejects_recruiter_as_arbiter() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -6419,7 +6527,7 @@ fn test_create_engagement_rejects_recruiter_as_one_of_several_arbiters() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -6508,7 +6616,7 @@ fn test_engagement_payout_math_is_decimal_agnostic_for_18_decimal_token() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -6559,7 +6667,7 @@ fn test_min_amount_is_raw_units_not_scaled_per_token_decimals() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     let eng = client.get_engagement(&eng_id);
@@ -6594,7 +6702,7 @@ fn test_request_replacement_clears_in_flight_dispute_on_retention_milestone() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     // Confirm placement so request_replacement becomes available.
@@ -6835,7 +6943,7 @@ fn test_create_engagement_below_updated_min_amount_rejected() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -7224,7 +7332,7 @@ fn test_multi_arbiter_quorum_with_three_arbiters_and_quorum_two() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -7440,7 +7548,7 @@ fn test_arbiter_fee_deducted_on_dispute_approval() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     // Recruiter submits proof for milestone 0 (30% = 300_000_000)
@@ -7711,7 +7819,7 @@ fn test_multiple_companies_independent_active_counts() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     assert_eq!(client.get_company_active_count(&company), 2);
@@ -7791,18 +7899,20 @@ fn test_co_recruiter_split_with_platform_fee() {
         bundle_id: None,
         insured: false,
         fund_from_pool: false,
+        fund_on_accept: false,
         snapshot_fee_tier: false,
+        promo_code: None,
         co_recruiter_bond_amount: None,
         pull_payouts: false,
         require_recruiter_acceptance: false,
         end_ledger: None,
-        placement_oracle: None,
+        placement_oracles: vec![&env], oracle_quorum: 0,
         external_ref: None,
         candidate: None,
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
-        retainer_auto_fund: false,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -8095,7 +8205,7 @@ fn test_token_allowlist_rejects_second_token_when_only_first_allowed() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -8170,7 +8280,7 @@ fn test_arbiter_votes_reach_quorum_in_different_order() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(
@@ -8217,18 +8327,20 @@ fn test_co_recruiter_split_with_odd_percentage_remainder() {
         bundle_id: None,
         insured: false,
         fund_from_pool: false,
+        fund_on_accept: false,
         snapshot_fee_tier: false,
+        promo_code: None,
         co_recruiter_bond_amount: None,
         pull_payouts: false,
         require_recruiter_acceptance: false,
         end_ledger: None,
-        placement_oracle: None,
+        placement_oracles: vec![&env], oracle_quorum: 0,
         external_ref: None,
         candidate: None,
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
-        retainer_auto_fund: false,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -8433,7 +8545,7 @@ fn test_create_engagement_rejects_99_percent_total() {
         &String::from_str(&env, "Engineer"),
         &bad_milestones,
         &vec![&env],
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -8597,7 +8709,7 @@ fn test_no_show_disabled_by_default() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
     let id = create_short_retention_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "NS-1", &default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "NS-1", &default_config(&env),
     );
     assert_eq!(client.get_no_show_deadline_ledgers(), 0);
     advance_ledger(&env, 1_000_000);
@@ -8612,7 +8724,7 @@ fn test_no_show_panics_before_deadline() {
     client.set_no_show_deadline_ledgers(&company, &100);
     assert_eq!(client.get_no_show_deadline_ledgers(), 100);
     let id = create_short_retention_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "NS-2", &default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "NS-2", &default_config(&env),
     );
     // Exactly at unlocked_at + deadline is still too early.
     advance_ledger(&env, 100);
@@ -8626,7 +8738,7 @@ fn test_no_show_panics_on_submitted_milestone() {
     let client = HireSettleContractClient::new(&env, &contract_id);
     client.set_no_show_deadline_ledgers(&company, &100);
     let id = create_short_retention_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "NS-3", &default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "NS-3", &default_config(&env),
     );
     client.submit_proof(&recruiter, &id, &0, &String::from_str(&env, "QmProof"));
     advance_ledger(&env, 101);
@@ -8640,7 +8752,7 @@ fn test_no_show_panics_on_retention_milestone() {
     let client = HireSettleContractClient::new(&env, &contract_id);
     client.set_no_show_deadline_ledgers(&company, &100);
     let id = create_short_retention_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "NS-4", &default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "NS-4", &default_config(&env),
     );
     advance_ledger(&env, LEDGERS_PER_DAY + 101);
     client.unlock_milestone(&id, &1);
@@ -8654,7 +8766,7 @@ fn test_no_show_forfeits_share_to_company_refund_path() {
     let token_client = token::Client::new(&env, &token_id);
     client.set_no_show_deadline_ledgers(&company, &100);
     let id = create_short_retention_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "NS-5", &default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "NS-5", &default_config(&env),
     );
     let company_before = token_client.balance(&company);
 
@@ -8681,7 +8793,7 @@ fn test_no_show_share_excluded_from_recruiter_payout_on_completion() {
     let token_client = token::Client::new(&env, &token_id);
     client.set_no_show_deadline_ledgers(&company, &100);
     let id = create_short_retention_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "NS-6", &default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "NS-6", &default_config(&env),
     );
     let company_before = token_client.balance(&company);
 
@@ -8712,7 +8824,7 @@ fn test_no_show_clock_restarts_after_rejected_dispute() {
     let client = HireSettleContractClient::new(&env, &contract_id);
     client.set_no_show_deadline_ledgers(&company, &100);
     let id = create_short_retention_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "NS-7", &default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "NS-7", &default_config(&env),
     );
     advance_ledger(&env, 90);
     client.submit_proof(&recruiter, &id, &0, &String::from_str(&env, "QmProof"));
@@ -8735,7 +8847,7 @@ fn test_no_show_clock_restarts_after_rejected_dispute() {
 // ============================================================
 
 fn stream_config(duration: u32) -> EngagementConfig {
-    let mut config = default_config();
+    let mut config = default_config(&env);
     config.stream_duration_ledgers = Some(duration);
     config
 }
@@ -8746,7 +8858,7 @@ fn test_unstreamed_milestone_pays_lump_sum() {
     let client = HireSettleContractClient::new(&env, &contract_id);
     let token_client = token::Client::new(&env, &token_id);
     let id = create_short_retention_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ST-1", &default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ST-1", &default_config(&env),
     );
     client.submit_proof(&recruiter, &id, &0, &String::from_str(&env, "QmProof"));
     client.confirm_milestone(&company, &id, &0);
@@ -8872,7 +8984,7 @@ fn create_random_panel_engagement(
         &String::from_str(env, "Engineer"),
         &build_milestones(env),
         &vec![env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     )
 }
 
@@ -8965,9 +9077,123 @@ fn test_random_panel_never_draws_engagement_parties() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
     assert!(too_big.is_err());
+}
+
+// ============================================================
+// ISSUE #751 — COMPANY PREFERRED-ARBITER LIST
+// ============================================================
+
+#[test]
+fn test_preferred_arbiters_set_get_and_clear() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    assert_eq!(client.get_preferred_arbiters(&company), Vec::new(&env));
+
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    client.set_preferred_arbiters(&company, &vec![&env, a.clone(), b.clone()]);
+    assert!(has_event(&env, "preferred_arbiters_set"));
+    assert_eq!(client.get_preferred_arbiters(&company), vec![&env, a, b]);
+
+    client.set_preferred_arbiters(&company, &Vec::new(&env));
+    assert_eq!(client.get_preferred_arbiters(&company), Vec::new(&env));
+}
+
+#[test]
+fn test_preferred_arbiters_bounds_and_duplicates_rejected() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+
+    let mut eleven = Vec::new(&env);
+    for _ in 0..11 {
+        eleven.push_back(Address::generate(&env));
+    }
+    assert!(client.try_set_preferred_arbiters(&company, &eleven).is_err());
+
+    let a = Address::generate(&env);
+    let dup = vec![&env, a.clone(), a];
+    assert!(client.try_set_preferred_arbiters(&company, &dup).is_err());
+    assert_eq!(client.get_preferred_arbiters(&company), Vec::new(&env));
+}
+
+#[test]
+fn test_preferred_arbiters_narrow_the_draw() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let mut pool = Vec::new(&env);
+    for _ in 0..5 {
+        let m = Address::generate(&env);
+        client.add_arbiter_pool_member(&company, &m);
+        pool.push_back(m);
+    }
+    let p1 = pool.get(1).unwrap();
+    let p2 = pool.get(3).unwrap();
+    client.set_preferred_arbiters(&company, &vec![&env, p1.clone(), p2.clone()]);
+
+    for n in 0..5u32 {
+        let id = std::format!("PREF-{}", n);
+        let id = create_random_panel_engagement(
+            &env, &client, &token_id, &company, &recruiter, &id, 2, 1,
+        );
+        let drawn = client.get_engagement(&id).arbiters;
+        assert_eq!(drawn.len(), 2);
+        assert!(drawn.contains(&p1) && drawn.contains(&p2));
+    }
+}
+
+#[test]
+fn test_preferred_arbiters_fall_back_when_intersection_too_small() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let mut pool = Vec::new(&env);
+    for _ in 0..4 {
+        let m = Address::generate(&env);
+        client.add_arbiter_pool_member(&company, &m);
+        pool.push_back(m);
+    }
+    // Only one preferred member, but the panel needs two: the full pool is used.
+    client.set_preferred_arbiters(&company, &vec![&env, pool.get(0).unwrap()]);
+
+    let id = create_random_panel_engagement(
+        &env, &client, &token_id, &company, &recruiter, "PREF-F", 2, 1,
+    );
+    assert_eq!(client.get_engagement(&id).arbiters.len(), 2);
+}
+
+#[test]
+fn test_preferred_arbiters_never_draw_suspended() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let p1 = Address::generate(&env);
+    let p2 = Address::generate(&env);
+    let p3 = Address::generate(&env);
+    let p4 = Address::generate(&env);
+    for m in [&p1, &p2, &p3, &p4] {
+        client.add_arbiter_pool_member(&company, m);
+    }
+    client.set_preferred_arbiters(&company, &vec![&env, p1.clone(), p2.clone(), p3.clone()]);
+    let until = env.ledger().sequence() + 1_000;
+    client.suspend_arbiter_pool_member(&company, &p1, &until);
+
+    // Intersection without p1 is {p2, p3}: exactly enough for a panel of 2.
+    let id = create_random_panel_engagement(
+        &env, &client, &token_id, &company, &recruiter, "PREF-S1", 2, 1,
+    );
+    let drawn = client.get_engagement(&id).arbiters;
+    assert!(drawn.contains(&p2) && drawn.contains(&p3));
+
+    // Suspend p2 too: the intersection shrinks to {p3}, too small, so the
+    // full eligible pool {p3, p4} is used. p1 and p2 must still be excluded.
+    client.suspend_arbiter_pool_member(&company, &p2, &until);
+    let id = create_random_panel_engagement(
+        &env, &client, &token_id, &company, &recruiter, "PREF-S2", 2, 1,
+    );
+    let drawn = client.get_engagement(&id).arbiters;
+    assert_eq!(drawn.len(), 2);
+    assert!(drawn.contains(&p3) && drawn.contains(&p4));
 }
 
 // ============================================================
@@ -9000,7 +9226,7 @@ fn build_arbiter_track_records(
         &String::from_str(env, "Engineer"),
         &build_milestones(env),
         &vec![env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
     client.submit_proof(recruiter, &id, &0, &String::from_str(env, "QmProof"));
     client.raise_dispute(company, &id, &0, &String::from_str(env, "check") , &DisputeCategory::ProofInvalid);
@@ -9215,7 +9441,7 @@ fn test_pool_deposit_create_withdraw_roundtrip() {
     client.deposit_company_balance(&company, &token_id, &deposit);
     assert_eq!(client.get_company_balance(&company, &token_id), deposit);
 
-    let mut config = default_config();
+    let mut config = default_config(&env);
     config.fund_from_pool = true;
     let amount = 1_000_000_000i128;
     client.create_engagement(
@@ -9252,7 +9478,7 @@ fn test_pool_funded_create_insufficient_panics() {
     client.deposit_company_balance(&company, &token_id, &500_000_000);
     let before = client.get_company_balance(&company, &token_id);
 
-    let mut config = default_config();
+    let mut config = default_config(&env);
     config.fund_from_pool = true;
     let _ = client.create_engagement(
         &String::from_str(&env, "POOL-INSUF"),
@@ -9282,7 +9508,7 @@ fn test_pool_insufficient_does_not_consume_balance() {
     client.deposit_company_balance(&company, &token_id, &500_000_000);
     assert_eq!(client.get_company_balance(&company, &token_id), 500_000_000);
 
-    let mut config = default_config();
+    let mut config = default_config(&env);
     config.fund_from_pool = true;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         client.create_engagement(
@@ -9642,18 +9868,20 @@ fn test_split_amendment_applies_to_future_not_past() {
             bundle_id: None,
             insured: false,
         fund_from_pool: false,
+        fund_on_accept: false,
             snapshot_fee_tier: false,
+            promo_code: None,
             co_recruiter_bond_amount: None,
             pull_payouts: false,
             require_recruiter_acceptance: false,
             end_ledger: None,
-            placement_oracle: None,
+            placement_oracles: vec![&env], oracle_quorum: 0,
             external_ref: None,
             candidate: None,
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
-            retainer_auto_fund: false,
+            candidate_referrer: None,
         },
     );
 
@@ -9707,18 +9935,20 @@ fn test_split_amendment_proposer_cannot_accept() {
             stream_duration_ledgers: None, recruiter_bond_amount: None, bundle_id: None,
             insured: false,
         fund_from_pool: false,
+        fund_on_accept: false,
             snapshot_fee_tier: false,
+            promo_code: None,
             co_recruiter_bond_amount: None,
             pull_payouts: false,
             require_recruiter_acceptance: false,
             end_ledger: None,
-            placement_oracle: None,
+            placement_oracles: vec![&env], oracle_quorum: 0,
             external_ref: None,
             candidate: None,
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
-            retainer_auto_fund: false,
+            candidate_referrer: None,
         },
     );
     client.propose_split_amendment(&recruiter, &eng_id, &5_000);
@@ -9743,18 +9973,20 @@ fn test_split_amendment_expires() {
             stream_duration_ledgers: None, recruiter_bond_amount: None, bundle_id: None,
             insured: false,
         fund_from_pool: false,
+        fund_on_accept: false,
             snapshot_fee_tier: false,
+            promo_code: None,
             co_recruiter_bond_amount: None,
             pull_payouts: false,
             require_recruiter_acceptance: false,
             end_ledger: None,
-            placement_oracle: None,
+            placement_oracles: vec![&env], oracle_quorum: 0,
             external_ref: None,
             candidate: None,
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
-            retainer_auto_fund: false,
+            candidate_referrer: None,
         },
     );
     client.set_amendment_ttl(&company, &100);
@@ -9827,7 +10059,7 @@ fn test_recused_arbiter_cannot_vote() {
             quorum: 2, weights: None,
         },
         &token_id, &1_000_000_000, &String::from_str(&env, "Engineer"),
-        &build_milestones(&env), &vec![&env, 30u32, 90u32], &default_config(),
+        &build_milestones(&env), &vec![&env, 30u32, 90u32], &default_config(&env),
     );
     client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://p0"));
     client.raise_dispute(&company, &eng_id, &0, &String::from_str(&env, "bad") , &DisputeCategory::ProofInvalid);
@@ -9853,7 +10085,7 @@ fn test_recuse_arbiter_reject_quorum_and_scope() {
         },
         &token_id, &1_000_000_000, &String::from_str(&env, "Engineer"),
         &build_milestones(&env), &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://p0"));
@@ -9933,7 +10165,7 @@ fn test_remove_token_min_amount_reverts_to_global_floor() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
     assert!(below_override.is_err());
 
@@ -9958,7 +10190,7 @@ fn test_remove_token_min_amount_reverts_to_global_floor() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     let below_global = client.try_create_engagement(
@@ -9975,7 +10207,7 @@ fn test_remove_token_min_amount_reverts_to_global_floor() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
     assert!(below_global.is_err());
 }
@@ -10033,7 +10265,7 @@ fn test_rating_attributed_to_incoming_recruiter_after_transfer() {
         &String::from_str(&env, "Transfer Rating"),
         &milestones,
         &vec![&env, 1u32],
-        &default_config(),
+        &default_config(&env),
     );
 
     // Pay out the placement milestone to the original recruiter before transfer.
@@ -10092,7 +10324,7 @@ fn test_get_public_engagement_ids_excludes_private() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
 
-    let mut public_cfg = default_config();
+    let mut public_cfg = default_config(&env);
     public_cfg.is_public = true;
 
     // Mix of public and private (default) engagements.
@@ -10110,7 +10342,7 @@ fn test_get_public_engagement_ids_excludes_private() {
         &String::from_str(&env, "Private One"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
     client.create_engagement(
         &String::from_str(&env, "ENG-PUB-1"),
@@ -10142,7 +10374,7 @@ fn test_get_public_engagement_ids_excludes_private() {
         &String::from_str(&env, "Private Two"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
     client.create_engagement(
         &String::from_str(&env, "ENG-PUB-2"),
@@ -10237,7 +10469,7 @@ fn test_create_engagement_max_tag_boundary_and_dedup() {
         s.push(char::from_u32('0' as u32 + i).unwrap());
         tags.push_back(String::from_str(&env, &s));
     }
-    let mut cfg = default_config();
+    let mut cfg = default_config(&env);
     cfg.tags = Some(tags);
 
     client.create_engagement(
@@ -10263,7 +10495,7 @@ fn test_create_engagement_max_tag_boundary_and_dedup() {
 
     // De-duplication: repeated tag indexes the engagement once.
     let dup_tag = String::from_str(&env, "backend-rust");
-    let mut dup_cfg = default_config();
+    let mut dup_cfg = default_config(&env);
     dup_cfg.tags = Some(vec![
         &env,
         dup_tag.clone(),
@@ -10302,7 +10534,7 @@ fn test_create_engagement_eleven_tags_rejected() {
             &std::format!("tag-{}", i),
         ));
     }
-    let mut cfg = default_config();
+    let mut cfg = default_config(&env);
     cfg.tags = Some(tags);
 
     client.create_engagement(
@@ -10329,7 +10561,7 @@ fn test_create_engagement_tag_33_chars_rejected() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
 
-    let mut cfg = default_config();
+    let mut cfg = default_config(&env);
     cfg.tags = Some(vec![&env, tag_of_len(&env, 33, 'x')]);
 
     client.create_engagement(
@@ -10356,7 +10588,7 @@ fn test_create_engagement_empty_tag_rejected() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
 
-    let mut cfg = default_config();
+    let mut cfg = default_config(&env);
     cfg.tags = Some(vec![&env, String::from_str(&env, "")]);
 
     client.create_engagement(
@@ -10544,7 +10776,7 @@ fn create_engagement_with_panel(
         &String::from_str(env, "Senior Engineer"),
         &build_milestones(env),
         &vec![env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     )
 }
 
@@ -10696,7 +10928,7 @@ fn test_min_quorum_ratio_non_round_ratio_boundary() {
         &String::from_str(&env, "Senior Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
     assert!(result.is_err());
 }
@@ -10772,7 +11004,7 @@ fn build_timeline_history(
 ) -> (String, Address) {
     let co = Address::generate(env);
     let eng_id = String::from_str(env, "ENG-TL");
-    let mut cfg = default_config();
+    let mut cfg = default_config(&env);
     cfg.co_recruiter = Some(co.clone());
     cfg.recruiter_split_bps = 7_000;
     client.create_engagement(
@@ -10970,7 +11202,7 @@ fn test_status_history_records_completion() {
     let client = HireSettleContractClient::new(&env, &contract_id);
     let eng_id = String::from_str(&env, "ENG-TL-DONE");
     create_single_milestone_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-TL-DONE", default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-TL-DONE", default_config(&env),
     );
     client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://p"));
     client.confirm_milestone(&company, &eng_id, &0);
@@ -10986,6 +11218,125 @@ fn test_status_history_records_completion() {
     let status = client.get_status_history(&eng_id).get(0).unwrap();
     assert_eq!(status.old_status, EngagementStatus::Active);
     assert_eq!(status.new_status, EngagementStatus::Completed);
+}
+
+// ============================================================
+// ISSUE #778 — APPEND-ONLY ENGAGEMENT NOTES LOG
+// ============================================================
+
+#[test]
+fn test_engagement_notes_paginate_and_appear_in_timeline() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eng_id = String::from_str(&env, "ENG-NOTE-PAGE");
+    create_standard_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-NOTE-PAGE",
+    );
+
+    client.add_engagement_note(&company, &eng_id, &String::from_str(&env, "ipfs://n1"));
+    client.add_engagement_note(&recruiter, &eng_id, &String::from_str(&env, "ipfs://n2"));
+    client.add_engagement_note(&arbiter, &eng_id, &String::from_str(&env, "ipfs://n3"));
+
+    let all = client.get_engagement_notes(&eng_id, &0, &10);
+    assert_eq!(all.len(), 3);
+    assert_eq!(all.get(0).unwrap().author, company);
+    assert_eq!(all.get(1).unwrap().author, recruiter);
+    assert_eq!(all.get(2).unwrap().note_hash, String::from_str(&env, "ipfs://n3"));
+
+    let page = client.get_engagement_notes(&eng_id, &1, &2);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page.get(0).unwrap(), all.get(2).unwrap());
+    assert_eq!(client.get_engagement_notes(&eng_id, &0, &0).len(), 0);
+    assert_eq!(client.get_engagement_notes(&eng_id, &2, &2).len(), 0);
+
+    let timeline = client.get_engagement_timeline(&eng_id, &0, &100);
+    let mut note_count = 0;
+    for entry in timeline.iter() {
+        if entry.kind == TimelineKind::Note {
+            note_count += 1;
+        }
+    }
+    assert_eq!(note_count, 3);
+    assert_eq!(timeline.len(), 3);
+    assert_eq!(
+        timeline.get(1).unwrap(),
+        timeline_entry(
+            TimelineKind::Note,
+            None,
+            Some(recruiter.clone()),
+            all.get(1).unwrap().ledger,
+            1,
+        )
+    );
+}
+
+#[test]
+fn test_engagement_notes_fifo_cap() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eng_id = String::from_str(&env, "ENG-NOTE-FIFO");
+    create_standard_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-NOTE-FIFO",
+    );
+
+    for i in 0..(MAX_ENGAGEMENT_NOTES + 1) {
+        let hash = String::from_str(&env, &std::format!("ipfs://note-{}", i));
+        client.add_engagement_note(&company, &eng_id, &hash);
+    }
+
+    let notes = client.get_engagement_notes(&eng_id, &0, &MAX_ENGAGEMENT_NOTES);
+    assert_eq!(notes.len(), MAX_ENGAGEMENT_NOTES);
+    assert_eq!(
+        notes.get(0).unwrap().note_hash,
+        String::from_str(&env, "ipfs://note-1")
+    );
+}
+
+#[test]
+#[should_panic(expected = "InvalidNoteHash")]
+fn test_engagement_note_rejects_empty_hash() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    create_standard_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-NOTE-EMPTY",
+    );
+    client.add_engagement_note(
+        &company,
+        &String::from_str(&env, "ENG-NOTE-EMPTY"),
+        &String::from_str(&env, ""),
+    );
+}
+
+#[test]
+#[should_panic(expected = "NoteHashTooLong")]
+fn test_engagement_note_rejects_overlong_hash() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    create_standard_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-NOTE-LONG",
+    );
+    let long = "a".repeat((MAX_PROOF_HASH_LENGTH + 1) as usize);
+    client.add_engagement_note(
+        &company,
+        &String::from_str(&env, "ENG-NOTE-LONG"),
+        &String::from_str(&env, &long),
+    );
+}
+
+#[test]
+#[should_panic(expected = "unauthorized")]
+fn test_engagement_note_rejects_outsider() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    create_standard_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-NOTE-OUT",
+    );
+    let outsider = Address::generate(&env);
+    client.add_engagement_note(
+        &outsider,
+        &String::from_str(&env, "ENG-NOTE-OUT"),
+        &String::from_str(&env, "ipfs://x"),
+    );
 }
 
 // ============================================================
@@ -11108,7 +11459,7 @@ fn test_fee_tier_snapshot_ignores_later_tier_changes() {
     let token_client = token::Client::new(&env, &token_id);
     let treasury = setup_fee_tiers(&env, &client, &company);
 
-    let mut cfg = default_config();
+    let mut cfg = default_config(&env);
     cfg.snapshot_fee_tier = true;
     client.create_engagement(
         &String::from_str(&env, "ENG-FT-SNAP"),
@@ -11147,7 +11498,7 @@ fn test_fee_tier_snapshot_freezes_base_rate_when_no_tier_matches() {
     let treasury = Address::generate(&env);
     client.set_platform_fee(&company, &500, &treasury);
 
-    let mut cfg = default_config();
+    let mut cfg = default_config(&env);
     cfg.snapshot_fee_tier = true;
     create_single_milestone_engagement(
         &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-FT-BASE", cfg,
@@ -11173,7 +11524,7 @@ fn test_fee_tier_snapshot_composes_with_referral_discount() {
     client.add_referrer(&company, &referrer);
     client.set_referral_discount_bps(&company, &50);
 
-    let mut cfg = default_config();
+    let mut cfg = default_config(&env);
     cfg.snapshot_fee_tier = true;
     cfg.referrer = Some(referrer);
     create_single_milestone_engagement(
@@ -11188,6 +11539,131 @@ fn test_fee_tier_snapshot_composes_with_referral_discount() {
     // Snapshot 300 bps − live 100 bps discount = 200 bps of 1B.
     assert_eq!(token_client.balance(&treasury), 20_000_000);
     assert_eq!(token_client.balance(&recruiter), 980_000_000);
+}
+
+// ============================================================
+// ISSUE #759 — PROMO-CODE FEE DISCOUNTS
+// ============================================================
+
+/// Registers `code` by its sha256 hash, as marketing would off-chain.
+fn register_promo(
+    env: &Env,
+    client: &HireSettleContractClient,
+    admin: &Address,
+    code: &str,
+    discount_bps: u32,
+    max_uses: u32,
+    expiry_ledger: u32,
+) {
+    let hash = env
+        .crypto()
+        .sha256(&soroban_sdk::Bytes::from_slice(env, code.as_bytes()))
+        .to_bytes();
+    client.register_promo_code(admin, &hash, &discount_bps, &max_uses, &expiry_ledger);
+}
+
+fn promo_config(env: &Env, code: &str) -> EngagementConfig {
+    let mut cfg = default_config();
+    cfg.promo_code = Some(String::from_str(env, code));
+    cfg
+}
+
+#[test]
+fn test_promo_code_discounts_platform_fee() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    let treasury = Address::generate(&env);
+    client.set_platform_fee(&company, &500, &treasury);
+    register_promo(&env, &client, &company, "SPRING", 200, 5, 0);
+
+    create_single_milestone_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PROMO-1",
+        promo_config(&env, "SPRING"),
+    );
+    submit_and_confirm_placement(&env, &client, &company, &recruiter, "ENG-PROMO-1");
+
+    // 500 bps fee − 200 bps promo = 300 bps of 1B.
+    assert_eq!(token_client.balance(&treasury), 30_000_000);
+    assert_eq!(token_client.balance(&recruiter), 970_000_000);
+}
+
+#[test]
+fn test_promo_stacks_with_referral_up_to_admin_cap() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    let treasury = Address::generate(&env);
+    client.set_platform_fee(&company, &500, &treasury);
+    let referrer = Address::generate(&env);
+    client.add_referrer(&company, &referrer);
+    client.set_referral_discount_bps(&company, &100);
+    client.set_max_stacked_discount_bps(&company, &250);
+    assert_eq!(client.get_max_stacked_discount_bps(), 250);
+    register_promo(&env, &client, &company, "STACK", 200, 5, 0);
+
+    let mut cfg = promo_config(&env, "STACK");
+    cfg.referrer = Some(referrer);
+    create_single_milestone_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PROMO-2", cfg,
+    );
+    submit_and_confirm_placement(&env, &client, &company, &recruiter, "ENG-PROMO-2");
+
+    // 100 referral + 200 promo = 300, capped at 250 → 500 − 250 = 250 bps.
+    assert_eq!(token_client.balance(&treasury), 25_000_000);
+    assert_eq!(token_client.balance(&recruiter), 975_000_000);
+}
+
+#[test]
+#[should_panic(expected = "PromoCodeExhausted")]
+fn test_promo_code_exhausted_panics() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    register_promo(&env, &client, &company, "ONCE", 100, 1, 0);
+
+    create_single_milestone_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PROMO-3",
+        promo_config(&env, "ONCE"),
+    );
+    create_single_milestone_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PROMO-4",
+        promo_config(&env, "ONCE"),
+    );
+}
+
+#[test]
+#[should_panic(expected = "PromoCodeExpired")]
+fn test_expired_promo_code_panics() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    // Expiry at the current ledger means the code is already expired.
+    let now = env.ledger().sequence();
+    register_promo(&env, &client, &company, "OLD", 100, 5, now);
+
+    create_single_milestone_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PROMO-5",
+        promo_config(&env, "OLD"),
+    );
+}
+
+#[test]
+#[should_panic(expected = "InvalidPromoCode")]
+fn test_unknown_promo_code_panics() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    create_single_milestone_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PROMO-6",
+        promo_config(&env, "NOPE"),
+    );
+}
+
+#[test]
+#[should_panic(expected = "PromoCodeExists")]
+fn test_duplicate_promo_registration_panics() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    register_promo(&env, &client, &company, "DUP", 100, 5, 0);
+    register_promo(&env, &client, &company, "DUP", 100, 50, 0);
 }
 
 // ============================================================
@@ -11214,7 +11690,7 @@ fn create_co_bonded_engagement(
     minter.mint(recruiter, &BOND_FUNDS);
     minter.mint(&co, &BOND_FUNDS);
 
-    let mut cfg = default_config();
+    let mut cfg = default_config(&env);
     cfg.co_recruiter = Some(co.clone());
     cfg.recruiter_split_bps = 7_000;
     cfg.recruiter_bond_amount = Some(RECRUITER_BOND);
@@ -11244,7 +11720,7 @@ fn test_co_bond_ignored_without_co_recruiter() {
     let token_client = token::Client::new(&env, &token_id);
     let eng_id = String::from_str(&env, "ENG-CB-NONE");
 
-    let mut cfg = default_config();
+    let mut cfg = default_config(&env);
     cfg.co_recruiter_bond_amount = Some(CO_BOND);
     create_single_milestone_engagement(
         &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-CB-NONE", cfg,
@@ -11378,7 +11854,7 @@ fn test_co_bond_returned_when_rejected_proof_later_approved_by_arbiter() {
 fn test_co_bond_rejects_non_positive_amount() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    let mut cfg = default_config();
+    let mut cfg = default_config(&env);
     cfg.co_recruiter = Some(Address::generate(&env));
     cfg.recruiter_split_bps = 7_000;
     cfg.co_recruiter_bond_amount = Some(0);
@@ -11411,7 +11887,7 @@ fn create_panel_engagement(
         &String::from_str(env, "Panel"),
         &build_milestones(env),
         &vec![env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
     eng_id
 }
@@ -11727,7 +12203,7 @@ fn create_parallel_engagement(
         &String::from_str(env, "Senior Engineer"),
         &build_parallel_milestones(env),
         &Vec::new(env),
-        &default_config(),
+        &default_config(&env),
     )
 }
 
@@ -12405,7 +12881,7 @@ fn test_recruiter_self_cap_allows_up_to_cap_and_ignores_other_recruiters() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
     assert!(res.is_err());
 }
@@ -12472,7 +12948,7 @@ fn test_completing_engagement_frees_recruiter_slot() {
 
     let first = String::from_str(&env, "DONE-1");
     create_single_milestone_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "DONE-1", default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "DONE-1", default_config(&env),
     );
     client.submit_proof(&recruiter, &first, &0, &String::from_str(&env, "ipfs://done"));
     client.confirm_milestone(&company, &first, &0);
@@ -12555,7 +13031,7 @@ fn create_split_vote_engagement(
             },
         ],
         &Vec::new(env),
-        &default_config(),
+        &default_config(&env),
     );
     eng_id
 }
@@ -13410,6 +13886,118 @@ fn test_missed_vote_deadline_lowers_selection_weight() {
 }
 
 // ============================================================
+// #775 — default judgment when the recruiter never responds
+// ============================================================
+
+#[test]
+fn test_dispute_response_ledgers_defaults_to_disabled_and_is_admin_settable() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    assert_eq!(client.get_dispute_response_ledgers(), 0);
+    client.set_dispute_response_ledgers(&company, &500);
+    assert!(has_event(&env, "dispute_response_ledgers_set"));
+    assert_eq!(client.get_dispute_response_ledgers(), 500);
+    client.set_dispute_response_ledgers(&company, &0);
+    assert_eq!(client.get_dispute_response_ledgers(), 0);
+}
+
+#[test]
+#[should_panic(expected = "DefaultJudgmentDisabled")]
+fn test_claim_default_judgment_panics_when_disabled() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let (eng_id, ..) = vote_deadline_dispute(
+        &env, &client, &token_id, &company, &recruiter, "DJ-OFF", false,
+    );
+    advance_ledger(&env, VOTE_DEADLINE + 1);
+    client.claim_default_judgment(&company, &eng_id, &0);
+}
+
+#[test]
+#[should_panic(expected = "ResponseWindowOpen")]
+fn test_claim_default_judgment_panics_before_response_window() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let (eng_id, ..) = vote_deadline_dispute(
+        &env, &client, &token_id, &company, &recruiter, "DJ-EARLY", false,
+    );
+    client.set_dispute_response_ledgers(&company, &VOTE_DEADLINE);
+    // Exactly at `raised_at + response` the window has not passed yet.
+    advance_ledger(&env, VOTE_DEADLINE);
+    client.claim_default_judgment(&company, &eng_id, &0);
+}
+
+#[test]
+fn test_claim_default_judgment_rejects_milestone_after_response_window() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let (eng_id, ..) = vote_deadline_dispute(
+        &env, &client, &token_id, &company, &recruiter, "DJ-WIN", false,
+    );
+    client.set_dispute_response_ledgers(&company, &VOTE_DEADLINE);
+    advance_ledger(&env, VOTE_DEADLINE + 1);
+    client.claim_default_judgment(&company, &eng_id, &0);
+
+    assert!(has_event(&env, "default_judgment_claimed"));
+    // Same outcome as a rejection by vote: proof cleared, nothing paid out.
+    let milestone = client.get_milestone(&eng_id, &0);
+    assert_eq!(milestone.status, MilestoneStatus::Pending);
+    assert_eq!(milestone.proof_hash, String::from_str(&env, ""));
+    assert_eq!(client.get_engagement(&eng_id).released_amount, 0);
+}
+
+#[test]
+#[should_panic(expected = "RecruiterEvidenceAttached")]
+fn test_claim_default_judgment_blocked_by_recruiter_evidence() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let (eng_id, ..) = vote_deadline_dispute(
+        &env, &client, &token_id, &company, &recruiter, "DJ-EVID", false,
+    );
+    client.set_evidence_window(&company, &500);
+    client.set_dispute_response_ledgers(&company, &VOTE_DEADLINE);
+    client.attach_dispute_evidence(
+        &recruiter,
+        &eng_id,
+        &0,
+        &String::from_str(&env, "ipfs://defence"),
+    );
+    advance_ledger(&env, VOTE_DEADLINE + 1);
+    client.claim_default_judgment(&company, &eng_id, &0);
+}
+
+#[test]
+fn test_default_judgment_forfeits_recruiter_bond_like_a_rejection() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let bond = 10_000_000i128;
+    let mut config = default_config();
+    config.recruiter_bond_amount = Some(bond);
+    let eng_id = String::from_str(&env, "DJ-BOND");
+    client.create_engagement(
+        &eng_id,
+        &company,
+        &recruiter,
+        &single_arbiter(&env, &arbiter),
+        &token_id,
+        &100_000_000,
+        &String::from_str(&env, "Engineer"),
+        &build_milestones(&env),
+        &vec![&env, 30u32],
+        &config,
+    );
+    client.set_dispute_response_ledgers(&company, &VOTE_DEADLINE);
+    submit_and_dispute(&env, &client, &company, &recruiter, &eng_id);
+    advance_ledger(&env, VOTE_DEADLINE + 1);
+    client.claim_default_judgment(&company, &eng_id, &0);
+
+    // The rejection marks the bond, so cancelling forfeits it at the
+    // configured bps (100 % by default) to the company.
+    client.cancel_engagement(&company, &recruiter, &eng_id);
+    assert_eq!(client.get_recruiter_bond(&eng_id), Some((bond, true)));
+}
+
+// ============================================================
 // CONFIG CHANGE PROPOSALS (CO-SIGNED ADMIN FUNCTIONS)
 // ============================================================
 
@@ -13838,7 +14426,7 @@ fn setup_referred_engagement(
     client.set_platform_fee(company, &500, &treasury);
     let referrer = Address::generate(env);
     client.add_referrer(company, &referrer);
-    let mut cfg = default_config();
+    let mut cfg = default_config(&env);
     cfg.referrer = Some(referrer.clone());
     create_single_milestone_engagement(env, client, token_id, company, recruiter, arbiter, id, cfg);
     (treasury, referrer)
@@ -13917,7 +14505,7 @@ fn test_recruiter_payout_destination_receives_payout() {
     let client = HireSettleContractClient::new(&env, &contract_id);
     let token_client = token::Client::new(&env, &token_id);
     create_single_milestone_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-DEST", default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-DEST", default_config(&env),
     );
 
     let wallet = Address::generate(&env);
@@ -13935,7 +14523,7 @@ fn test_clearing_recruiter_payout_destination_pays_recruiter() {
     let client = HireSettleContractClient::new(&env, &contract_id);
     let token_client = token::Client::new(&env, &token_id);
     create_single_milestone_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-DEST-CLR", default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-DEST-CLR", default_config(&env),
     );
 
     let wallet = Address::generate(&env);
@@ -13954,7 +14542,7 @@ fn test_recruiter_transfer_does_not_carry_payout_destination() {
     let client = HireSettleContractClient::new(&env, &contract_id);
     let token_client = token::Client::new(&env, &token_id);
     create_single_milestone_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-DEST-XFER", default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-DEST-XFER", default_config(&env),
     );
     let eng_id = String::from_str(&env, "ENG-DEST-XFER");
 
@@ -13979,7 +14567,7 @@ fn test_partial_confirmation_releases_and_refunds_exactly() {
     let client = HireSettleContractClient::new(&env, &contract_id);
     let token_client = token::Client::new(&env, &token_id);
     create_single_milestone_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PARTIAL", default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PARTIAL", default_config(&env),
     );
     let eng_id = String::from_str(&env, "ENG-PARTIAL");
     let company_before = token_client.balance(&company);
@@ -14004,7 +14592,7 @@ fn test_rejected_partial_confirmation_leaves_proof_submitted() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
     create_single_milestone_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PARTIAL-REJ", default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PARTIAL-REJ", default_config(&env),
     );
     let eng_id = String::from_str(&env, "ENG-PARTIAL-REJ");
 
@@ -14022,7 +14610,7 @@ fn test_partial_confirmation_requires_proof_submitted() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
     create_single_milestone_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PARTIAL-PEND", default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PARTIAL-PEND", default_config(&env),
     );
     let eng_id = String::from_str(&env, "ENG-PARTIAL-PEND");
     client.propose_partial_confirmation(&company, &eng_id, &0, &4_000);
@@ -14034,7 +14622,7 @@ fn test_partial_confirmation_expires_after_amendment_ttl() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
     create_single_milestone_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PARTIAL-TTL", default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-PARTIAL-TTL", default_config(&env),
     );
     let eng_id = String::from_str(&env, "ENG-PARTIAL-TTL");
 
@@ -14055,7 +14643,7 @@ fn test_dispute_settlement_splits_without_arbiter_fee() {
     let token_client = token::Client::new(&env, &token_id);
     client.set_arbiter_fee(&company, &100u32);
     create_single_milestone_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SETTLE", default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SETTLE", default_config(&env),
     );
     let eng_id = String::from_str(&env, "ENG-SETTLE");
     let company_before = token_client.balance(&company);
@@ -14079,7 +14667,7 @@ fn test_dispute_settlement_invalidated_by_vote_resolution() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
     create_single_milestone_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SETTLE-VOTE", default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SETTLE-VOTE", default_config(&env),
     );
     let eng_id = String::from_str(&env, "ENG-SETTLE-VOTE");
 
@@ -14100,7 +14688,7 @@ fn test_dispute_settlement_cannot_be_accepted_by_proposer_side() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
     create_single_milestone_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SETTLE-SELF", default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SETTLE-SELF", default_config(&env),
     );
     let eng_id = String::from_str(&env, "ENG-SETTLE-SELF");
 
@@ -14152,7 +14740,7 @@ fn test_close_engagement_at_end_pays_submitted_and_refunds_rest() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
     let token_client = token::Client::new(&env, &token_id);
-    let mut cfg = default_config();
+    let mut cfg = default_config(&env);
     cfg.end_ledger = Some(2_000_000);
     let eng_id = create_standard_engagement_with_config(
         &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-END", cfg,
@@ -14179,7 +14767,7 @@ fn test_close_engagement_at_end_pays_submitted_and_refunds_rest() {
 fn test_close_engagement_at_end_before_deadline_panics() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    let mut cfg = default_config();
+    let mut cfg = default_config(&env);
     cfg.end_ledger = Some(2_000_000);
     let eng_id = create_standard_engagement_with_config(
         &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-END-EARLY", cfg,
@@ -14193,7 +14781,7 @@ fn test_close_engagement_at_end_before_deadline_panics() {
 fn test_end_ledger_before_retention_unlock_rejected() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    let mut cfg = default_config();
+    let mut cfg = default_config(&env);
     cfg.end_ledger = Some(100 + 31 * 17_280);
     create_standard_engagement_with_config(
         &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-END-BAD", cfg,
@@ -14207,7 +14795,7 @@ fn test_emergency_exit_refunds_company_after_escape_delay() {
     let client = HireSettleContractClient::new(&env, &contract_id);
     let token_client = token::Client::new(&env, &token_id);
     let eng_id = create_standard_engagement_with_config(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-ESCAPE", default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-ESCAPE", default_config(&env),
     );
     let company_before = token_client.balance(&company);
 
@@ -14229,7 +14817,7 @@ fn test_emergency_exit_timer_resets_on_unpause() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
     let eng_id = create_standard_engagement_with_config(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-ESCAPE-RESET", default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-ESCAPE-RESET", default_config(&env),
     );
     let reason = String::from_str(&env, "frozen");
 
@@ -14249,10 +14837,10 @@ fn test_company_confirmer_member_can_confirm_until_removed() {
     let client = HireSettleContractClient::new(&env, &contract_id);
     let member = Address::generate(&env);
     let eng_id = create_standard_engagement_with_config(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-TEAM", default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-TEAM", default_config(&env),
     );
 
-    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer);
+    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer, &0, &None);
     assert_eq!(
         client.get_company_member_role(&company, &member),
         Some(CompanyMemberRole::Confirmer)
@@ -14265,6 +14853,38 @@ fn test_company_confirmer_member_can_confirm_until_removed() {
     assert_eq!(client.get_company_member_role(&company, &member), None);
 }
 
+/// Issue #781: a membership with `expires_at_ledger` stops applying at that
+/// ledger, `0` never expires, and re-adding a member resets the expiry.
+#[test]
+fn test_company_member_role_expires_and_readd_resets() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let member = Address::generate(&env);
+    let forever = Address::generate(&env);
+
+    let now = env.ledger().sequence();
+    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer, &(now + 100), &None);
+    client.add_company_member(&company, &forever, &CompanyMemberRole::Disputer, &0, &None);
+
+    assert_eq!(
+        client.get_company_member_role(&company, &member),
+        Some(CompanyMemberRole::Confirmer)
+    );
+    advance_ledger(&env, 100);
+    assert_eq!(client.get_company_member_role(&company, &member), None);
+    assert_eq!(
+        client.get_company_member_role(&company, &forever),
+        Some(CompanyMemberRole::Disputer)
+    );
+
+    // Re-adding resets the expiry.
+    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer, &0, &None);
+    assert_eq!(
+        client.get_company_member_role(&company, &member),
+        Some(CompanyMemberRole::Confirmer)
+    );
+}
+
 /// A `Disputer` cannot confirm milestones.
 #[test]
 #[should_panic(expected = "unauthorized")]
@@ -14273,14 +14893,68 @@ fn test_company_disputer_member_cannot_confirm() {
     let client = HireSettleContractClient::new(&env, &contract_id);
     let member = Address::generate(&env);
     let eng_id = create_standard_engagement_with_config(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-TEAM-D", default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-TEAM-D", default_config(&env),
     );
 
-    client.add_company_member(&company, &member, &CompanyMemberRole::Disputer);
+    client.add_company_member(&company, &member, &CompanyMemberRole::Disputer, &0, &None);
     client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://p"));
     client.raise_dispute(&member, &eng_id, &0, &String::from_str(&env, "dispute") , &DisputeCategory::ProofInvalid);
     assert!(has_event(&env, "dispute_raised_by_member"));
     client.confirm_milestone(&member, &eng_id, &0);
+}
+
+/// Issue #780: a capped member's single confirmation above the cap panics.
+#[test]
+#[should_panic(expected = "MemberConfirmCapExceeded")]
+fn test_member_confirm_cap_blocks_single_confirm() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let member = Address::generate(&env);
+    let eng_id = String::from_str(&env, "CAP-1");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "CAP-1");
+
+    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer);
+    client.set_member_confirm_cap(&company, &member, &Some(1));
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://p"));
+    client.confirm_milestone(&member, &eng_id, &0);
+}
+
+/// Issue #780: batch confirmation evaluates each milestone against the cap.
+#[test]
+#[should_panic(expected = "MemberConfirmCapExceeded")]
+fn test_member_confirm_cap_blocks_batch_confirm() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let member = Address::generate(&env);
+    let eng_id = String::from_str(&env, "CAP-B");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "CAP-B");
+
+    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer);
+    client.set_member_confirm_cap(&company, &member, &Some(1));
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://p"));
+    client.batch_confirm_milestones(&member, &eng_id, &vec![&env, 0u32]);
+}
+
+/// Issue #780: a member within the cap confirms; removing the cap lifts it,
+/// and every cap change emits `member_confirm_cap_set`. The company itself is
+/// never capped.
+#[test]
+fn test_member_confirm_cap_allows_within_cap_and_company_uncapped() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let member = Address::generate(&env);
+    let eng_id = String::from_str(&env, "CAP-OK");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "CAP-OK");
+
+    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer);
+    client.set_member_confirm_cap(&company, &member, &Some(1));
+    assert!(has_event(&env, "member_confirm_cap_set"));
+    client.set_member_confirm_cap(&company, &member, &None);
+    client.set_member_confirm_cap(&company, &company, &Some(1));
+
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://p"));
+    client.confirm_milestone(&company, &eng_id, &0);
+    assert!(has_event(&env, "milestone_confirmed"));
 }
 
 /// Pausing `create_engagement` blocks only that entry point.
@@ -14289,7 +14963,7 @@ fn test_function_pause_blocks_only_that_entry_point() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
     let eng_id = create_standard_engagement_with_config(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-FNP", default_config(),
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-FNP", default_config(&env),
     );
 
     client.set_function_paused(&company, &FN_CREATE_ENGAGEMENT, &true);
@@ -14308,7 +14982,7 @@ fn test_function_pause_blocks_only_that_entry_point() {
         &String::from_str(&env, "Senior Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
     assert!(blocked.is_err());
 
@@ -14392,7 +15066,7 @@ fn test_stake_lets_recruiter_exceed_base_cap() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
     assert!(blocked.is_err());
 
@@ -14580,6 +15254,233 @@ fn test_clearing_stake_tiers_removes_bonus_but_allows_unstake() {
 
     client.unstake_recruiter(&recruiter, &1_000);
     assert_eq!(client.withdraw_unbonded_stake(&recruiter), 1_000);
+}
+
+// ============================================================
+// ISSUE #765 — RECRUITER STAKE SPONSORSHIP
+// ============================================================
+
+fn fund_sponsor(env: &Env, token_id: &Address, amount: i128) -> Address {
+    let sponsor = Address::generate(env);
+    token::StellarAssetClient::new(env, token_id).mint(&sponsor, &amount);
+    sponsor
+}
+
+#[test]
+fn test_sponsored_stake_counts_toward_tier() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    let sponsor = fund_sponsor(&env, &token_id, 10_000);
+
+    client.sponsor_stake(&sponsor, &recruiter, &token_id, &5_000);
+    assert_eq!(client.get_recruiter_stake_bonus(&recruiter), 5);
+    assert_eq!(client.get_recruiter_effective_cap(&recruiter), 6);
+    assert_eq!(client.get_recruiter_stake(&recruiter).unwrap().amount, 5_000);
+
+    let sponsors = client.get_stake_sponsors(&recruiter);
+    assert_eq!(sponsors.len(), 1);
+    let (addr, record) = sponsors.get(0).unwrap();
+    assert_eq!(addr, sponsor);
+    assert_eq!(record.amount, 5_000);
+    assert_eq!(record.unbonding_amount, 0);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&sponsor), 5_000);
+}
+
+#[test]
+#[should_panic(expected = "InsufficientStake")]
+fn test_recruiter_cannot_unstake_sponsored_stake() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    client.stake_recruiter(&recruiter, &token_id, &1_000);
+    let sponsor = fund_sponsor(&env, &token_id, 10_000);
+    client.sponsor_stake(&sponsor, &recruiter, &token_id, &5_000);
+
+    // Only the recruiter's own 1_000 is unstakeable.
+    client.unstake_recruiter(&recruiter, &1_001);
+}
+
+#[test]
+fn test_sponsor_unstake_then_withdraw_after_delay() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    client.set_stake_unbonding_delay(&company, &1_000);
+    let sponsor = fund_sponsor(&env, &token_id, 10_000);
+
+    client.sponsor_stake(&sponsor, &recruiter, &token_id, &3_000);
+    client.unstake_sponsor_stake(&sponsor, &recruiter, &3_000);
+    // Unbonding sponsored stake earns no bonus.
+    assert_eq!(client.get_recruiter_stake_bonus(&recruiter), 0);
+
+    assert!(client.try_withdraw_sponsor_stake(&sponsor, &recruiter).is_err());
+    advance_ledger(&env, 1_000);
+
+    assert_eq!(client.withdraw_sponsor_stake(&sponsor, &recruiter), 3_000);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&sponsor), 10_000);
+    assert_eq!(client.get_stake_sponsors(&recruiter).len(), 0);
+}
+
+#[test]
+#[should_panic(expected = "NoUnbondingStake")]
+fn test_only_sponsor_can_withdraw_its_stake() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    client.set_stake_unbonding_delay(&company, &0);
+    let sponsor = fund_sponsor(&env, &token_id, 10_000);
+    client.sponsor_stake(&sponsor, &recruiter, &token_id, &3_000);
+    client.unstake_sponsor_stake(&sponsor, &recruiter, &3_000);
+
+    let other = Address::generate(&env);
+    client.withdraw_sponsor_stake(&other, &recruiter);
+}
+
+// ============================================================
+// ISSUE #764 — RECRUITER STAKE SLASHING ON LOST DISPUTES
+// ============================================================
+
+/// Create a standard engagement, submit a proof and raise a dispute on it.
+/// The caller then casts the arbiter vote.
+fn open_disputed_proof(
+    env: &Env,
+    client: &HireSettleContractClient,
+    token_id: &Address,
+    company: &Address,
+    recruiter: &Address,
+    arbiter: &Address,
+    id: &str,
+) {
+    create_standard_engagement(env, client, token_id, company, recruiter, arbiter, id);
+    let eng_id = String::from_str(env, id);
+    client.submit_proof(recruiter, &eng_id, &0, &String::from_str(env, "ipfs://bad"));
+    client.raise_dispute(
+        company,
+        &eng_id,
+        &0,
+        &String::from_str(env, "not_hired"),
+        &DisputeCategory::ProofInvalid,
+    );
+}
+
+#[test]
+fn test_lost_dispute_slashes_stake_to_company() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    let token_client = token::Client::new(&env, &token_id);
+    client.set_stake_slash_bps(&company, &5_000);
+    assert_eq!(client.get_stake_slash_bps(), 5_000);
+
+    client.stake_recruiter(&recruiter, &token_id, &5_000);
+    assert_eq!(client.get_recruiter_stake_bonus(&recruiter), 5);
+    open_disputed_proof(&env, &client, &token_id, &company, &recruiter, &arbiter, "SLASH-1");
+    let company_before = token_client.balance(&company);
+
+    client.cast_arbiter_vote(&arbiter, &String::from_str(&env, "SLASH-1"), &0, &false, &None);
+
+    // 50% of 5_000 slashed to the company; the tier drops from 5 to 2 slots.
+    assert_eq!(token_client.balance(&company), company_before + 2_500);
+    assert_eq!(client.get_recruiter_stake(&recruiter).unwrap().amount, 2_500);
+    assert_eq!(client.get_recruiter_stake_bonus(&recruiter), 2);
+}
+
+#[test]
+fn test_zero_bps_disables_stake_slashing() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    let token_client = token::Client::new(&env, &token_id);
+    assert_eq!(client.get_stake_slash_bps(), 0);
+
+    client.stake_recruiter(&recruiter, &token_id, &5_000);
+    client.set_stake_slash_bps(&company, &10_000);
+    client.set_stake_slash_bps(&company, &0);
+    open_disputed_proof(&env, &client, &token_id, &company, &recruiter, &arbiter, "SLASH-0");
+    let company_before = token_client.balance(&company);
+
+    client.cast_arbiter_vote(&arbiter, &String::from_str(&env, "SLASH-0"), &0, &false, &None);
+
+    assert_eq!(token_client.balance(&company), company_before);
+    assert_eq!(client.get_recruiter_stake(&recruiter).unwrap().amount, 5_000);
+}
+
+#[test]
+fn test_won_dispute_does_not_slash_stake() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    client.set_stake_slash_bps(&company, &10_000);
+    client.stake_recruiter(&recruiter, &token_id, &5_000);
+
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "SLASH-W");
+    let eng_id = String::from_str(&env, "SLASH-W");
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://ok"));
+    client.raise_dispute(
+        &company,
+        &eng_id,
+        &0,
+        &String::from_str(&env, "disagree"),
+        &DisputeCategory::ProofInvalid,
+    );
+    client.cast_arbiter_vote(&arbiter, &eng_id, &0, &true, &None);
+
+    assert_eq!(client.get_recruiter_stake(&recruiter).unwrap().amount, 5_000);
+}
+
+#[test]
+fn test_slash_applies_to_unbonding_stake() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    let token_client = token::Client::new(&env, &token_id);
+    client.set_stake_unbonding_delay(&company, &1_000);
+    client.set_stake_slash_bps(&company, &5_000);
+
+    client.stake_recruiter(&recruiter, &token_id, &5_000);
+    client.unstake_recruiter(&recruiter, &2_000);
+    open_disputed_proof(&env, &client, &token_id, &company, &recruiter, &arbiter, "SLASH-U");
+    let company_before = token_client.balance(&company);
+
+    client.cast_arbiter_vote(&arbiter, &String::from_str(&env, "SLASH-U"), &0, &false, &None);
+
+    // 50% of active 3_000 plus 50% of unbonding 2_000.
+    assert_eq!(token_client.balance(&company), company_before + 2_500);
+    let stake = client.get_recruiter_stake(&recruiter).unwrap();
+    assert_eq!(stake.amount, 1_500);
+    assert_eq!(stake.unbonding_amount, 1_000);
+
+    advance_ledger(&env, 1_000);
+    assert_eq!(client.withdraw_unbonded_stake(&recruiter), 1_000);
+}
+
+#[test]
+fn test_slash_spares_sponsored_stake() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    client.set_stake_slash_bps(&company, &10_000);
+    client.stake_recruiter(&recruiter, &token_id, &1_000);
+    let sponsor = fund_sponsor(&env, &token_id, 10_000);
+    client.sponsor_stake(&sponsor, &recruiter, &token_id, &4_000);
+
+    open_disputed_proof(&env, &client, &token_id, &company, &recruiter, &arbiter, "SLASH-S");
+    client.cast_arbiter_vote(&arbiter, &String::from_str(&env, "SLASH-S"), &0, &false, &None);
+
+    // Only the recruiter's own 1_000 is slashed; the sponsor's 4_000 remains.
+    assert_eq!(client.get_recruiter_stake(&recruiter).unwrap().amount, 4_000);
+    let sponsors = client.get_stake_sponsors(&recruiter);
+    assert_eq!(sponsors.get(0).unwrap().1.amount, 4_000);
+}
+
+#[test]
+#[should_panic(expected = "InvalidStakeSlashBps")]
+fn test_stake_slash_bps_above_full_rejected() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    client.set_stake_slash_bps(&company, &10_001);
 }
 
 // ============================================================
@@ -14988,7 +15889,7 @@ fn create_category_panel_engagement(
         &String::from_str(env, "Engineer"),
         &build_milestones(env),
         &vec![env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     )
 }
 
@@ -15235,7 +16136,7 @@ fn test_category_panel_too_small_rejected() {
         &String::from_str(&env, "Engineer"),
         &build_milestones(&env),
         &vec![&env, 30u32, 90u32],
-        &default_config(),
+        &default_config(&env),
     );
     assert!(too_big.is_err());
 }
@@ -15277,7 +16178,7 @@ fn test_max_duration_defaults_to_unlimited() {
     let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
     assert_eq!(client.get_max_duration_ledgers(), 0);
-    let mut config = default_config();
+    let mut config = default_config(&env);
     config.end_ledger = Some(env.ledger().sequence() + 10_000_000);
     let id = create_with_duration_config(
         &env,
@@ -15318,7 +16219,7 @@ fn test_max_duration_rejects_end_ledger_past_cap() {
     client.set_max_duration_ledgers(&company, &600_000);
     // The end date clears the 1- and 2-day retention unlocks but lies 1M
     // ledgers out, past the 600k cap.
-    let mut config = default_config();
+    let mut config = default_config(&env);
     config.end_ledger = Some(env.ledger().sequence() + 1_000_000);
     create_with_duration_config(
         &env,
@@ -15347,7 +16248,7 @@ fn test_max_duration_counts_retention_windows() {
         &recruiter,
         "DUR-3",
         vec![&env, 30u32, 90u32],
-        default_config(),
+        default_config(&env),
     );
 }
 
@@ -15356,7 +16257,7 @@ fn test_max_duration_allows_engagement_within_cap() {
     let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
     client.set_max_duration_ledgers(&company, &2_000_000);
-    let mut config = default_config();
+    let mut config = default_config(&env);
     config.end_ledger = Some(env.ledger().sequence() + 1_900_000);
     let id = create_with_duration_config(
         &env,
@@ -15386,7 +16287,7 @@ fn test_max_duration_zero_removes_cap() {
         &recruiter,
         "DUR-5",
         vec![&env, 30u32, 90u32],
-        default_config(),
+        default_config(&env),
     );
     assert_eq!(client.get_engagement(&id).status, EngagementStatus::Active);
 }
@@ -15495,8 +16396,8 @@ fn test_cancel_with_reason_wrong_recruiter_rejected() {
 // ISSUE #685 — PUBLIC RATING RESPONSE
 // ============================================================
 
-/// Drive a standard engagement to `Completed` and rate it with `stars`.
-fn complete_and_rate(
+/// Drive a standard engagement to `Completed` without rating it.
+fn complete_only(
     env: &Env,
     client: &HireSettleContractClient,
     token_id: &Address,
@@ -15504,7 +16405,6 @@ fn complete_and_rate(
     recruiter: &Address,
     arbiter: &Address,
     id: &str,
-    stars: u32,
 ) -> String {
     let eng_id = String::from_str(env, id);
     create_standard_engagement(env, client, token_id, company, recruiter, arbiter, id);
@@ -15523,6 +16423,21 @@ fn complete_and_rate(
     client.unlock_milestone(&eng_id, &2);
     client.submit_proof(recruiter, &eng_id, &2, &String::from_str(env, "ipfs://90d"));
     client.confirm_milestone(company, &eng_id, &2);
+    eng_id
+}
+
+/// Drive a standard engagement to `Completed` and rate it with `stars`.
+fn complete_and_rate(
+    env: &Env,
+    client: &HireSettleContractClient,
+    token_id: &Address,
+    company: &Address,
+    recruiter: &Address,
+    arbiter: &Address,
+    id: &str,
+    stars: u32,
+) -> String {
+    let eng_id = complete_only(env, client, token_id, company, recruiter, arbiter, id);
     client.rate_recruiter(company, &eng_id, &stars);
     eng_id
 }
@@ -15638,6 +16553,76 @@ fn test_rating_response_rejects_empty_hash() {
 }
 
 // ============================================================
+// ISSUE #768 — RATING SUBMISSION WINDOW
+// ============================================================
+
+#[test]
+fn test_rating_window_default_is_unlimited() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    assert_eq!(client.get_rating_window_ledgers(), 0);
+    let eng_id = complete_only(&env, &client, &token_id, &company, &recruiter, &arbiter, "RW-0");
+    advance_ledger(&env, 100 * 17_280);
+    client.rate_recruiter(&company, &eng_id, &4);
+    assert_eq!(client.get_recruiter_rating(&recruiter).unwrap().rating_count, 1);
+}
+
+#[test]
+fn test_rating_window_measured_from_completion_ledger() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_rating_window_ledgers(&company, &100);
+    assert_eq!(client.get_rating_window_ledgers(), 100);
+    // Creation to completion takes ~91 days, far beyond the 100-ledger window,
+    // yet the rating is still accepted because the window starts at completion.
+    let eng_id = complete_only(&env, &client, &token_id, &company, &recruiter, &arbiter, "RW-1");
+    advance_ledger(&env, 100);
+    client.rate_recruiter(&company, &eng_id, &5);
+    assert_eq!(client.get_recruiter_rating(&recruiter).unwrap().total_stars, 5);
+}
+
+#[test]
+#[should_panic(expected = "RatingWindowClosed")]
+fn test_rating_window_closed_after_completion_ledgers() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_rating_window_ledgers(&company, &100);
+    let eng_id = complete_only(&env, &client, &token_id, &company, &recruiter, &arbiter, "RW-2");
+    advance_ledger(&env, 101);
+    client.rate_recruiter(&company, &eng_id, &3);
+}
+
+#[test]
+#[should_panic(expected = "RatingWindowClosed")]
+fn test_rating_with_review_respects_window() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_rating_window_ledgers(&company, &100);
+    let eng_id = complete_only(&env, &client, &token_id, &company, &recruiter, &arbiter, "RW-3");
+    advance_ledger(&env, 101);
+    client.rate_recruiter_with_review(
+        &company,
+        &eng_id,
+        &3,
+        &String::from_str(&env, "ipfs://review"),
+    );
+}
+
+#[test]
+fn test_existing_ratings_unaffected_by_window_change() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eng_id = complete_and_rate(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "RW-4", 4,
+    );
+    client.set_rating_window_ledgers(&company, &1);
+    advance_ledger(&env, 1_000);
+    let detail = client.get_rating_detail(&eng_id).unwrap();
+    assert_eq!(detail.stars, 4);
+    assert_eq!(client.get_recruiter_rating(&recruiter).unwrap().total_stars, 4);
+}
+
+// ============================================================
 // ADDITIONAL COMPREHENSIVE TEST COVERAGE (5 NEW TESTS)
 // ============================================================
 
@@ -15667,18 +16652,20 @@ fn test_fees_with_co_recruiter_split_distribution() {
         bundle_id: None,
         insured: false,
         fund_from_pool: false,
+        fund_on_accept: false,
         snapshot_fee_tier: false,
+        promo_code: None,
         co_recruiter_bond_amount: None,
         pull_payouts: false,
         require_recruiter_acceptance: false,
         end_ledger: None,
-        placement_oracle: None,
+        placement_oracles: vec![&env], oracle_quorum: 0,
         external_ref: None,
         candidate: None,
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
-        retainer_auto_fund: false,
+        candidate_referrer: None,
     };
 
     let eng_id = String::from_str(&env, "ENG-FEE-CO");
@@ -15777,7 +16764,7 @@ fn test_milestone_prerequisites_enforcement() {
         &String::from_str(&env, "Multi-Phase"),
         &milestones,
         &Vec::new(&env),
-        &default_config(),
+        &default_config(&env),
     );
 
     // Complete milestone 0 but not 1
@@ -15854,7 +16841,7 @@ fn test_arbiter_selection_weight_multiple_failures() {
             &String::from_str(&env, "Engineer"),
             &build_milestones(&env),
             &vec![&env, 30u32, 90u32],
-            &default_config(),
+            &default_config(&env),
         );
         
         client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://proof"));
@@ -15931,7 +16918,7 @@ fn test_cyclic_milestone_dependencies_rejected() {
         &String::from_str(&env, "Engineer"),
         &milestones_with_cycle,
         &vec![&env],
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -16003,7 +16990,7 @@ fn test_valid_complex_dependency_graph_accepted() {
         &String::from_str(&env, "Senior Engineer"),
         &complex_milestones,
         &vec![&env],
-        &default_config(),
+        &default_config(&env),
     );
 
     let engagement = client.get_engagement(&String::from_str(&env, "DIAMOND-001"));
@@ -16045,7 +17032,7 @@ fn test_self_referencing_milestone_rejected() {
         &String::from_str(&env, "Engineer"),
         &self_ref_milestones,
         &vec![&env],
-        &default_config(),
+        &default_config(&env),
     );
 }
 
@@ -16078,316 +17065,176 @@ fn test_self_referencing_milestone_rejected() {
 // ============================================================
 
 // ============================================================
-// ADDITIONAL COMPREHENSIVE TESTS (Second Set)
+// ISSUE #785 — TEMPORARY RECRUITER DELEGATE
 // ============================================================
 
-// ============================================================
-// ISSUE #801 — AUTO TOP-UP RETAINERS FROM THE POOLED BALANCE
-// ============================================================
-
-const RETAINER_INTERVAL: u32 = 100;
-
-/// A 50% placement milestone plus a 50% retainer paying every
-/// `RETAINER_INTERVAL` ledgers.
-fn build_retainer_milestones(env: &Env) -> Vec<Milestone> {
-    vec![
-        env,
-        Milestone {
-            name: String::from_str(env, "Candidate Placed"),
-            payment_percent: 50,
-            kind: MilestoneKind::Placement,
-            valid_after_ledger: 0,
-            proof_hash: String::from_str(env, ""),
-            status: MilestoneStatus::Pending,
-            proof_submitted_at: 0,
-            replacement_paid_out: 0,
-            prerequisites: Vec::new(env),
-        },
-        Milestone {
-            name: String::from_str(env, "Monthly Retainer"),
-            payment_percent: 50,
-            kind: MilestoneKind::Retainer(RETAINER_INTERVAL),
-            valid_after_ledger: 0,
-            proof_hash: String::from_str(env, ""),
-            status: MilestoneStatus::Pending,
-            proof_submitted_at: 0,
-            replacement_paid_out: 0,
-            prerequisites: Vec::new(env),
-        },
-    ]
-}
-
-fn create_retainer_engagement(
-    env: &Env,
-    client: &HireSettleContractClient,
-    token_id: &Address,
-    company: &Address,
-    recruiter: &Address,
-    arbiter: &Address,
-    id: &str,
-    config: EngagementConfig,
-) -> String {
-    client.create_engagement(
-        &String::from_str(env, id),
-        company,
-        recruiter,
-        &ArbiterSetup {
-            arbiters: vec![env, arbiter.clone()],
-            quorum: 1,
-            weights: None,
-        },
-        token_id,
-        &1_000_000_000,
-        &String::from_str(env, "Retained Search"),
-        &build_retainer_milestones(env),
-        &Vec::new(env),
-        &config,
-    )
-}
-
-fn auto_fund_config() -> EngagementConfig {
-    let mut config = default_config();
-    config.retainer_auto_fund = true;
-    config
-}
-
 #[test]
-fn test_retainer_auto_fund_escrows_only_non_retainer_share() {
+fn test_recruiter_delegate_submits_and_withdraws_proof() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    let token = token::Client::new(&env, &token_id);
-    let before = token.balance(&company);
+    let eng_id = String::from_str(&env, "DLG-1");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "DLG-1");
 
-    let id = create_retainer_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "AF-1", auto_fund_config(),
+    let delegate = Address::generate(&env);
+    let until = env.ledger().sequence() + 1_000;
+    client.set_recruiter_delegate(&recruiter, &delegate, &until);
+    assert_eq!(client.get_recruiter_delegate(&recruiter), Some((delegate.clone(), until)));
+
+    client.submit_proof(&delegate, &eng_id, &0, &String::from_str(&env, "ipfs://dlg"));
+    assert_eq!(
+        client.get_milestone(&eng_id, &0).status,
+        MilestoneStatus::ProofSubmitted
     );
 
-    assert_eq!(before - token.balance(&company), 500_000_000);
-    assert_eq!(client.get_escrow_balance(&id), 500_000_000);
-    assert_eq!(client.get_retainer_auto_funded(&id), Some(0));
-    assert!(client.check_escrow_invariants(&id).ok);
-}
+    client.withdraw_proof(&delegate, &eng_id, &0);
+    assert_eq!(client.get_milestone(&eng_id, &0).status, MilestoneStatus::Pending);
 
-#[test]
-fn test_retainer_without_auto_fund_escrows_everything() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let token = token::Client::new(&env, &token_id);
-    let before = token.balance(&company);
-
-    let id = create_retainer_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "AF-2", default_config(),
-    );
-
-    assert_eq!(before - token.balance(&company), 1_000_000_000);
-    assert_eq!(client.get_retainer_auto_funded(&id), None);
-}
-
-#[test]
-#[should_panic(expected = "RetainerAutoFundWithoutRetainer")]
-fn test_retainer_auto_fund_requires_retainer_milestone() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    client.create_engagement(
-        &String::from_str(&env, "AF-3"),
-        &company,
-        &recruiter,
-        &ArbiterSetup {
-            arbiters: vec![&env, arbiter.clone()],
-            quorum: 1,
-            weights: None,
-        },
-        &token_id,
-        &1_000_000_000,
-        &String::from_str(&env, "Senior Engineer"),
-        &build_milestones(&env),
-        &vec![&env, 30u32, 90u32],
-        &auto_fund_config(),
-    );
-}
-
-#[test]
-fn test_retainer_auto_fund_claim_pulls_each_instalment_from_pool() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let token = token::Client::new(&env, &token_id);
-    let id = create_retainer_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "AF-4", auto_fund_config(),
-    );
-    client.deposit_company_balance(&company, &token_id, &1_200_000_000);
-
-    advance_ledger(&env, RETAINER_INTERVAL);
-    let net = client.claim_retainer_instalment(&id, &1);
-    assert!(has_event(&env, "retainer_auto_funded"));
-    assert_eq!(net, 500_000_000);
-    assert_eq!(token.balance(&recruiter), 500_000_000);
-    assert_eq!(client.get_company_balance(&company, &token_id), 700_000_000);
-    assert_eq!(client.get_escrow_balance(&id), 500_000_000);
-    assert_eq!(client.get_token_tvl(&token_id), 500_000_000);
-    assert!(client.check_escrow_invariants(&id).ok);
-
-    advance_ledger(&env, RETAINER_INTERVAL);
-    client.claim_retainer_instalment(&id, &1);
-    assert_eq!(token.balance(&recruiter), 1_000_000_000);
-    assert_eq!(client.get_company_balance(&company, &token_id), 200_000_000);
-    assert_eq!(client.get_retainer_auto_funded(&id), Some(1_000_000_000));
-    // The escrowed placement share is untouched by retainer claims.
-    assert_eq!(client.get_escrow_balance(&id), 500_000_000);
-    assert!(client.check_escrow_invariants(&id).ok);
-}
-
-#[test]
-#[should_panic(expected = "InsufficientCompanyBalance")]
-fn test_retainer_auto_fund_claim_panics_when_pool_short() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let id = create_retainer_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "AF-5", auto_fund_config(),
-    );
-    client.deposit_company_balance(&company, &token_id, &499_999_999);
-
-    advance_ledger(&env, RETAINER_INTERVAL);
-    client.claim_retainer_instalment(&id, &1);
-}
-
-#[test]
-#[should_panic(expected = "TokenTvlCapExceeded")]
-fn test_retainer_auto_fund_claim_respects_tvl_cap() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let id = create_retainer_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "AF-6", auto_fund_config(),
-    );
-    client.deposit_company_balance(&company, &token_id, &1_000_000_000);
-    // Room for the escrowed placement share, but not for the instalment
-    // passing through escrow on top of it.
-    client.set_token_tvl_cap(&company, &token_id, &600_000_000);
-
-    advance_ledger(&env, RETAINER_INTERVAL);
-    client.claim_retainer_instalment(&id, &1);
-}
-
-#[test]
-#[should_panic(expected = "CircuitBreaker")]
-fn test_retainer_auto_fund_claim_respects_outflow_limit() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let id = create_retainer_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "AF-7", auto_fund_config(),
-    );
-    client.deposit_company_balance(&company, &token_id, &1_000_000_000);
-    client.set_token_outflow_limit(&company, &token_id, &100_000_000);
-
-    advance_ledger(&env, RETAINER_INTERVAL);
-    client.claim_retainer_instalment(&id, &1);
-}
-
-#[test]
-fn test_recruiter_cancels_auto_funded_retainer_with_notice() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let id = create_retainer_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "AF-8", auto_fund_config(),
-    );
-
-    client.recruiter_cancel_retainer(&recruiter, &id, &1, &50);
-    assert!(has_event(&env, "retainer_cancelled"));
-    let m = client.get_engagement(&id).milestones.get(1).unwrap();
-    assert_eq!(m.status, MilestoneStatus::Pending);
-    assert_eq!(m.valid_after_ledger, env.ledger().sequence() + 50);
-
-    client.recruiter_cancel_retainer(&recruiter, &id, &1, &0);
-    let m = client.get_engagement(&id).milestones.get(1).unwrap();
-    assert_eq!(m.status, MilestoneStatus::Confirmed);
-}
-
-#[test]
-#[should_panic(expected = "RetainerCancelled")]
-fn test_claim_after_recruiter_cancel_rejected() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let id = create_retainer_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "AF-9", auto_fund_config(),
-    );
-    client.deposit_company_balance(&company, &token_id, &1_000_000_000);
-    client.recruiter_cancel_retainer(&recruiter, &id, &1, &50);
-
-    advance_ledger(&env, RETAINER_INTERVAL);
-    client.claim_retainer_instalment(&id, &1);
-}
-
-#[test]
-#[should_panic(expected = "RetainerNotAutoFunded")]
-fn test_recruiter_cancel_requires_auto_fund() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let id = create_retainer_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "AF-10", default_config(),
-    );
-    client.recruiter_cancel_retainer(&recruiter, &id, &1, &50);
+    // Payouts still belong to the recruiter, not the delegate.
+    assert_eq!(client.get_engagement(&eng_id).recruiter, recruiter);
 }
 
 #[test]
 #[should_panic(expected = "unauthorized")]
-fn test_recruiter_cancel_rejects_stranger() {
+fn test_recruiter_delegate_cannot_propose_recruiter_transfer() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    let id = create_retainer_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "AF-11", auto_fund_config(),
-    );
-    client.recruiter_cancel_retainer(&Address::generate(&env), &id, &1, &50);
+    let eng_id = String::from_str(&env, "DLG-XFER");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "DLG-XFER");
+
+    let delegate = Address::generate(&env);
+    let new_recruiter = Address::generate(&env);
+    client.set_recruiter_delegate(&recruiter, &delegate, &(env.ledger().sequence() + 1_000));
+    client.propose_recruiter_transfer(&delegate, &eng_id, &new_recruiter);
 }
 
 #[test]
-fn test_retainer_auto_fund_withdrawn_offer_refunds_only_escrow() {
+#[should_panic(expected = "unauthorized")]
+fn test_recruiter_delegate_expires_automatically() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    let token = token::Client::new(&env, &token_id);
-    let before = token.balance(&company);
-    let mut config = auto_fund_config();
-    config.require_recruiter_acceptance = true;
-    let id = create_retainer_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "AF-12", config,
-    );
-    assert!(client.check_escrow_invariants(&id).ok);
+    let eng_id = String::from_str(&env, "DLG-EXP");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "DLG-EXP");
 
-    client.withdraw_offer(&company, &id);
-    assert_eq!(token.balance(&company), before);
-    assert_eq!(client.get_token_tvl(&token_id), 0);
-    assert!(client.check_escrow_invariants(&id).ok);
+    let delegate = Address::generate(&env);
+    client.set_recruiter_delegate(&recruiter, &delegate, &(env.ledger().sequence() + 5));
+    advance_ledger(&env, 6);
+    client.submit_proof(&delegate, &eng_id, &0, &String::from_str(&env, "ipfs://late"));
 }
 
 #[test]
-fn test_retainer_auto_fund_counter_offer_recarves_share() {
+#[should_panic(expected = "unauthorized")]
+fn test_recruiter_delegate_revoked_loses_access() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    let token = token::Client::new(&env, &token_id);
-    let before = token.balance(&company);
-    let mut config = auto_fund_config();
-    config.require_recruiter_acceptance = true;
-    let id = create_retainer_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "AF-13", config,
-    );
+    let eng_id = String::from_str(&env, "DLG-REV");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "DLG-REV");
 
-    // New terms: 2 000 000 000 split 80 / 20, so 1 600 000 000 is escrowed
-    // and 400 000 000 per instalment comes from the pool.
-    client.counter_offer(&recruiter, &id, &2_000_000_000, &vec![&env, 80u32, 20u32]);
-    client.accept_counter_offer(&company, &id);
-
-    assert_eq!(before - token.balance(&company), 1_600_000_000);
-    assert_eq!(client.get_escrow_balance(&id), 1_600_000_000);
-    assert_eq!(client.get_engagement(&id).released_amount, 400_000_000);
-    assert!(client.check_escrow_invariants(&id).ok);
-
-    client.deposit_company_balance(&company, &token_id, &400_000_000);
-    advance_ledger(&env, RETAINER_INTERVAL);
-    assert_eq!(client.claim_retainer_instalment(&id, &1), 400_000_000);
-    assert_eq!(client.get_company_balance(&company, &token_id), 0);
-    assert!(client.check_escrow_invariants(&id).ok);
+    let delegate = Address::generate(&env);
+    client.set_recruiter_delegate(&recruiter, &delegate, &(env.ledger().sequence() + 1_000));
+    client.revoke_recruiter_delegate(&recruiter);
+    assert_eq!(client.get_recruiter_delegate(&recruiter), None);
+    client.submit_proof(&delegate, &eng_id, &0, &String::from_str(&env, "ipfs://revoked"));
 }
 
 // ============================================================
-// ISSUE #795 — OPEN OFFER DISCOVERY INDEX
+// ISSUE #783 — RECRUITER AGENCY ACCOUNTS
+// ============================================================
+
+#[test]
+fn test_agency_register_add_and_stats() {
+    let (env, contract_id, _token_id, _company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let agency = Address::generate(&env);
+
+    client.register_agency(&agency);
+    assert_eq!(client.get_agency_members(&agency).len(), 0);
+
+    client.add_agency_recruiter(&agency, &recruiter);
+    assert_eq!(client.get_recruiter_agency(&recruiter), Some(agency.clone()));
+    assert_eq!(client.get_agency_members(&agency).get(0), Some(recruiter.clone()));
+
+    let stats = client.get_agency_stats(&agency);
+    assert_eq!(stats.member_count, 1);
+    assert_eq!(stats.total_stars, 0);
+    assert_eq!(stats.rating_count, 0);
+}
+
+#[test]
+#[should_panic(expected = "AgencyAlreadyRegistered")]
+fn test_agency_double_registration_rejected() {
+    let (env, contract_id, _token_id, _company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let agency = Address::generate(&env);
+    client.register_agency(&agency);
+    client.register_agency(&agency);
+}
+
+#[test]
+#[should_panic(expected = "AgencyNotFound")]
+fn test_agency_add_recruiter_requires_registered_agency() {
+    let (env, contract_id, _token_id, _company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let agency = Address::generate(&env);
+    client.add_agency_recruiter(&agency, &recruiter);
+}
+
+#[test]
+#[should_panic(expected = "AlreadyInAgency")]
+fn test_recruiter_cannot_belong_to_two_agencies() {
+    let (env, contract_id, _token_id, _company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let agency_a = Address::generate(&env);
+    let agency_b = Address::generate(&env);
+    client.register_agency(&agency_a);
+    client.register_agency(&agency_b);
+    client.add_agency_recruiter(&agency_a, &recruiter);
+    client.add_agency_recruiter(&agency_b, &recruiter);
+}
+
+#[test]
+fn test_leave_agency_keeps_in_flight_engagement() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eng_id = String::from_str(&env, "AGY-LEAVE");
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "AGY-LEAVE");
+
+    let agency = Address::generate(&env);
+    client.register_agency(&agency);
+    client.add_agency_recruiter(&agency, &recruiter);
+    client.leave_agency(&recruiter);
+
+    assert_eq!(client.get_recruiter_agency(&recruiter), None);
+    assert_eq!(client.get_agency_members(&agency).len(), 0);
+    assert_eq!(client.get_agency_stats(&agency).member_count, 0);
+
+    // The engagement is untouched: same recruiter, still active, and the
+    // recruiter can still submit proof on it.
+    let eng = client.get_engagement(&eng_id);
+    assert_eq!(eng.recruiter, recruiter);
+    assert_eq!(eng.status, EngagementStatus::Active);
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://agy"));
+    assert_eq!(
+        client.get_milestone(&eng_id, &0).status,
+        MilestoneStatus::ProofSubmitted
+    );
+}
+
+#[test]
+#[should_panic(expected = "NotInAgency")]
+fn test_leave_agency_without_membership_rejected() {
+    let (env, contract_id, _token_id, _company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.leave_agency(&recruiter);
+}
+
+// ============================================================
+
+// ============================================================
+// ADDITIONAL COMPREHENSIVE TESTS (Second Set)
+// ============================================================
+
+// ============================================================
+// ISSUE #757 — OPEN OFFER APPLICATIONS
 // ============================================================
 
 fn create_open_offer(
@@ -16395,14 +17242,14 @@ fn create_open_offer(
     client: &HireSettleContractClient,
     token_id: &Address,
     company: &Address,
+    eligible: &Vec<Address>,
     arbiter: &Address,
     id: &str,
-    eligible: Vec<Address>,
-) -> String {
+) {
     client.create_open_engagement(
         &String::from_str(env, id),
         company,
-        &eligible,
+        eligible,
         &ArbiterSetup {
             arbiters: vec![env, arbiter.clone()],
             quorum: 1,
@@ -16414,340 +17261,259 @@ fn create_open_offer(
         &build_milestones(env),
         &vec![env, 30u32, 90u32],
         &default_config(),
-    )
-}
-
-#[test]
-fn test_open_offers_listed_after_creation() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    assert_eq!(client.get_open_offers(&0, &10).len(), 0);
-
-    let a = create_open_offer(&env, &client, &token_id, &company, &arbiter, "OO-A", vec![&env, recruiter.clone()]);
-    let b = create_open_offer(&env, &client, &token_id, &company, &arbiter, "OO-B", vec![&env, recruiter.clone()]);
-
-    assert_eq!(client.get_open_offers(&0, &10), vec![&env, a.clone(), b.clone()]);
-
-    // Ordinary engagements are never listed.
-    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "PLAIN-1");
-    assert_eq!(client.get_open_offers(&0, &10), vec![&env, a, b]);
-}
-
-#[test]
-fn test_open_offers_pagination_is_bounded() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let a = create_open_offer(&env, &client, &token_id, &company, &arbiter, "PG-A", vec![&env, recruiter.clone()]);
-    let b = create_open_offer(&env, &client, &token_id, &company, &arbiter, "PG-B", vec![&env, recruiter.clone()]);
-    let c = create_open_offer(&env, &client, &token_id, &company, &arbiter, "PG-C", vec![&env, recruiter.clone()]);
-
-    assert_eq!(client.get_open_offers(&0, &2), vec![&env, a.clone(), b.clone()]);
-    assert_eq!(client.get_open_offers(&1, &2), vec![&env, c.clone()]);
-    assert_eq!(client.get_open_offers(&2, &2).len(), 0);
-    assert_eq!(client.get_open_offers(&0, &0).len(), 0);
-    assert_eq!(client.get_open_offers(&u32::MAX, &u32::MAX).len(), 0);
-    // An oversized page is clamped rather than rejected.
-    assert_eq!(client.get_open_offers(&0, &10_000), vec![&env, a, b, c]);
-}
-
-#[test]
-fn test_open_offers_page_size_clamped_to_max() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    client.set_max_active_per_company(&company, &(MAX_OPEN_OFFERS_PAGE_SIZE + 1));
-    for i in 0..(MAX_OPEN_OFFERS_PAGE_SIZE + 1) {
-        let id = std::format!("CL-{}", i);
-        create_open_offer(&env, &client, &token_id, &company, &arbiter, &id, vec![&env, recruiter.clone()]);
-    }
-    assert_eq!(client.get_open_offers(&0, &1_000).len(), MAX_OPEN_OFFERS_PAGE_SIZE);
-    assert_eq!(client.get_open_offers(&1, &1_000).len(), 1);
-    assert_eq!(
-        client.get_open_offers_for_recruiter(&recruiter, &0, &1_000).len(),
-        MAX_OPEN_OFFERS_PAGE_SIZE
     );
 }
 
 #[test]
-fn test_open_offer_removed_on_claim() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let a = create_open_offer(&env, &client, &token_id, &company, &arbiter, "CLM-A", vec![&env, recruiter.clone()]);
-    let b = create_open_offer(&env, &client, &token_id, &company, &arbiter, "CLM-B", vec![&env, recruiter.clone()]);
-
-    client.accept_engagement(&recruiter, &a);
-
-    assert!(!client.is_open_offer(&a));
-    assert_eq!(client.get_eligible_recruiters(&a).len(), 0);
-    assert_eq!(client.get_open_offers(&0, &10), vec![&env, b]);
-}
-
-#[test]
-fn test_open_offer_removed_on_counter_offer_acceptance() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let a = create_open_offer(&env, &client, &token_id, &company, &arbiter, "CTR-A", vec![&env, recruiter.clone()]);
-
-    client.counter_offer(&recruiter, &a, &1_200_000_000, &vec![&env, 30u32, 40u32, 30u32]);
-    client.accept_counter_offer(&company, &a);
-
-    assert!(!client.is_open_offer(&a));
-    assert_eq!(client.get_open_offers(&0, &10).len(), 0);
-}
-
-#[test]
-fn test_open_offer_removed_on_withdrawal() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let a = create_open_offer(&env, &client, &token_id, &company, &arbiter, "WD-A", vec![&env, recruiter.clone()]);
-    let b = create_open_offer(&env, &client, &token_id, &company, &arbiter, "WD-B", vec![&env, recruiter.clone()]);
-    let c = create_open_offer(&env, &client, &token_id, &company, &arbiter, "WD-C", vec![&env, recruiter.clone()]);
-
-    // Removing from the front moves the last entry into the freed slot.
-    client.withdraw_offer(&company, &a);
-
-    assert!(!client.is_open_offer(&a));
-    assert_eq!(client.get_open_offers(&0, &10), vec![&env, c.clone(), b.clone()]);
-
-    client.withdraw_offer(&company, &b);
-    client.withdraw_offer(&company, &c);
-    assert_eq!(client.get_open_offers(&0, &10).len(), 0);
-    assert_eq!(client.get_open_offers(&0, &10).len(), 0);
-}
-
-#[test]
-fn test_open_offer_removed_on_expiry() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let a = create_open_offer(&env, &client, &token_id, &company, &arbiter, "EXP-A", vec![&env, recruiter.clone()]);
-
-    advance_ledger(&env, DEFAULT_INACTIVITY_TIMEOUT_LEDGERS + 1);
-    client.expire_engagement(&a);
-
-    assert!(!client.is_open_offer(&a));
-    assert_eq!(client.get_open_offers(&0, &10).len(), 0);
-}
-
-#[test]
-fn test_open_offers_for_recruiter_filters_by_allowlist() {
+fn test_open_offer_first_come_default_unchanged() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
     let other = Address::generate(&env);
-    let stranger = Address::generate(&env);
-    let a = create_open_offer(&env, &client, &token_id, &company, &arbiter, "FLT-A", vec![&env, recruiter.clone(), other.clone()]);
-    let b = create_open_offer(&env, &client, &token_id, &company, &arbiter, "FLT-B", vec![&env, other.clone()]);
-    let c = create_open_offer(&env, &client, &token_id, &company, &arbiter, "FLT-C", vec![&env, recruiter.clone()]);
+    let eligible = vec![&env, recruiter.clone(), other];
+    let id = String::from_str(&env, "OPEN-FCFS");
 
-    assert_eq!(
-        client.get_open_offers_for_recruiter(&recruiter, &0, &10),
-        vec![&env, a.clone(), c.clone()]
-    );
-    assert_eq!(
-        client.get_open_offers_for_recruiter(&other, &0, &10),
-        vec![&env, a.clone(), b.clone()]
-    );
-    assert_eq!(client.get_open_offers_for_recruiter(&stranger, &0, &10).len(), 0);
+    assert!(!client.get_open_offer_application_mode());
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-FCFS");
+    client.accept_engagement(&recruiter, &id);
 
-    // Pagination counts matching offers only.
-    assert_eq!(client.get_open_offers_for_recruiter(&recruiter, &0, &1), vec![&env, a.clone()]);
-    assert_eq!(client.get_open_offers_for_recruiter(&recruiter, &1, &1), vec![&env, c.clone()]);
-    assert_eq!(client.get_open_offers_for_recruiter(&recruiter, &2, &1).len(), 0);
-    assert_eq!(client.get_open_offers_for_recruiter(&recruiter, &0, &0).len(), 0);
-
-    // A claimed offer drops out of every recruiter's listing.
-    client.accept_engagement(&other, &a);
-    assert_eq!(client.get_open_offers_for_recruiter(&recruiter, &0, &10), vec![&env, c]);
+    let eng = client.get_engagement(&id);
+    assert_eq!(eng.status, EngagementStatus::Active);
+    assert_eq!(eng.recruiter, recruiter);
 }
 
 #[test]
-fn test_open_offers_for_recruiter_includes_cosigner() {
+fn test_open_offer_application_mode_select_applicant_binds_choice() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    let cosigner = Address::generate(&env);
-    client.set_recruiter_cosigner(&recruiter, &cosigner);
-    let a = create_open_offer(&env, &client, &token_id, &company, &arbiter, "COS-A", vec![&env, recruiter.clone()]);
+    let other = Address::generate(&env);
+    let eligible = vec![&env, recruiter.clone(), other.clone()];
+    let id = String::from_str(&env, "OPEN-APPLY");
 
-    assert_eq!(client.get_open_offers_for_recruiter(&cosigner, &0, &10), vec![&env, a]);
-}
+    client.set_open_offer_application_mode(&company, &true);
+    assert!(client.get_open_offer_application_mode());
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-APPLY");
 
-// ============================================================
-// ISSUE #797 — PERMANENTLY FROZEN CONFIG PARAMETERS
-// ============================================================
+    client.apply_to_open_offer(&recruiter, &id, &String::from_str(&env, "pitch-1"));
+    client.apply_to_open_offer(&other, &id, &String::from_str(&env, "pitch-2"));
+    let applications = client.get_open_offer_applications(&id);
+    assert_eq!(applications.len(), 2);
+    assert_eq!(applications.get(0).unwrap().applicant, recruiter);
 
-#[test]
-fn test_freeze_parameter_records_and_emits() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    assert_eq!(client.get_frozen_parameters().len(), 0);
+    client.select_applicant(&company, &id, &other);
 
-    client.freeze_parameter(&company, &FN_SET_PLATFORM_FEE);
-    assert!(has_event(&env, "parameter_frozen"));
-    client.freeze_parameter(&company, &FN_SET_MIN_AMOUNT);
-
-    assert_eq!(
-        client.get_frozen_parameters(),
-        vec![&env, FN_SET_PLATFORM_FEE, FN_SET_MIN_AMOUNT]
-    );
+    let eng = client.get_engagement(&id);
+    assert_eq!(eng.status, EngagementStatus::Active);
+    assert_eq!(eng.recruiter, other);
+    assert!(!client.is_open_offer(&id));
+    assert_eq!(client.get_open_offer_applications(&id).len(), 0);
 }
 
 #[test]
-#[should_panic(expected = "ParameterFrozen")]
-fn test_frozen_platform_fee_setter_panics() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+#[should_panic(expected = "OpenOfferApplicationModeEnabled")]
+fn test_open_offer_accept_engagement_blocked_in_application_mode() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    client.freeze_parameter(&company, &FN_SET_PLATFORM_FEE);
-    client.set_platform_fee(&company, &100, &company);
+    let eligible = vec![&env, recruiter.clone()];
+    let id = String::from_str(&env, "OPEN-BLOCK");
+
+    client.set_open_offer_application_mode(&company, &true);
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-BLOCK");
+    client.accept_engagement(&recruiter, &id);
 }
 
 #[test]
-#[should_panic(expected = "ParameterFrozen")]
-fn test_frozen_platform_fee_cannot_be_scheduled() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+#[should_panic(expected = "OpenOfferApplicationModeDisabled")]
+fn test_open_offer_apply_rejected_when_mode_off() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    client.freeze_parameter(&company, &FN_SET_PLATFORM_FEE);
-    client.schedule_platform_fee(&company, &100, &company);
+    let eligible = vec![&env, recruiter.clone()];
+    let id = String::from_str(&env, "OPEN-OFF");
+
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-OFF");
+    client.apply_to_open_offer(&recruiter, &id, &String::from_str(&env, "pitch"));
 }
 
 #[test]
-fn test_freezing_platform_fee_discards_scheduled_change() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+#[should_panic(expected = "RecruiterNotEligible")]
+fn test_open_offer_apply_rejected_for_non_allowlisted_recruiter() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    client.set_fee_change_delay(&company, &10);
-    client.schedule_platform_fee(&company, &100, &company);
-    assert!(client.get_scheduled_fee().is_some());
+    let outsider = Address::generate(&env);
+    let eligible = vec![&env, recruiter.clone()];
+    let id = String::from_str(&env, "OPEN-OUT");
 
-    client.freeze_parameter(&company, &FN_SET_PLATFORM_FEE);
-    assert!(client.get_scheduled_fee().is_none());
-
-    advance_ledger(&env, 10);
-    assert!(client.try_apply_scheduled_fee().is_err());
-    assert_eq!(client.get_platform_fee().0, 0);
+    client.set_open_offer_application_mode(&company, &true);
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-OUT");
+    client.apply_to_open_offer(&outsider, &id, &String::from_str(&env, "pitch"));
 }
 
 #[test]
-fn test_each_freezable_setter_panics_once_frozen() {
-    let (env, contract_id, token_id, company, _recruiter, _arbiter) = setup();
+#[should_panic(expected = "AlreadyApplied")]
+fn test_open_offer_duplicate_application_rejected() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    for fn_id in [
-        FN_SET_TOKEN_ALLOWLIST_ENABLED,
-        FN_SET_REFERRAL_DISCOUNT_BPS,
-        FN_SET_ARBITER_FEE,
-        FN_SET_MIN_AMOUNT,
-        FN_SET_FEE_REBATE_BPS,
-        FN_SET_TOKEN_OUTFLOW_LIMIT,
-    ] {
-        client.freeze_parameter(&company, &fn_id);
-    }
-    assert!(client.try_set_token_allowlist_enabled(&company, &true).is_err());
-    assert!(client.try_set_referral_discount_bps(&company, &10).is_err());
-    assert!(client.try_set_arbiter_fee(&company, &10).is_err());
-    assert!(client.try_set_min_amount(&company, &10).is_err());
-    assert!(client.try_set_fee_rebate_bps(&company, &10).is_err());
-    assert!(client.try_set_token_outflow_limit(&company, &token_id, &10).is_err());
-    // Unfrozen parameters keep working.
-    client.set_platform_fee(&company, &100, &company);
-    assert_eq!(client.get_platform_fee().0, 100);
+    let eligible = vec![&env, recruiter.clone()];
+    let id = String::from_str(&env, "OPEN-DUP");
+
+    client.set_open_offer_application_mode(&company, &true);
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-DUP");
+    client.apply_to_open_offer(&recruiter, &id, &String::from_str(&env, "pitch"));
+    client.apply_to_open_offer(&recruiter, &id, &String::from_str(&env, "pitch"));
 }
 
 #[test]
-#[should_panic(expected = "ParameterFrozen")]
-fn test_frozen_min_amount_setter_panics() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+#[should_panic(expected = "NoApplication")]
+fn test_open_offer_select_without_application_rejected() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    client.freeze_parameter(&company, &FN_SET_MIN_AMOUNT);
-    client.set_min_amount(&company, &10);
-}
+    let eligible = vec![&env, recruiter.clone()];
+    let id = String::from_str(&env, "OPEN-NOAPP");
 
-#[test]
-#[should_panic(expected = "ParameterAlreadyFrozen")]
-fn test_freeze_parameter_twice_rejected() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    client.freeze_parameter(&company, &FN_SET_ARBITER_FEE);
-    client.freeze_parameter(&company, &FN_SET_ARBITER_FEE);
-}
-
-#[test]
-fn test_freeze_parameter_rejects_unknown_ids() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    for fn_id in [FN_CONFIG_CHANGE_NOOP, FN_RECOVER_STRAY_TOKENS, FN_CREATE_ENGAGEMENT, 999u32] {
-        assert!(client.try_freeze_parameter(&company, &fn_id).is_err());
-    }
-    assert_eq!(client.get_frozen_parameters().len(), 0);
+    client.set_open_offer_application_mode(&company, &true);
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-NOAPP");
+    client.select_applicant(&company, &id, &recruiter);
 }
 
 #[test]
 #[should_panic(expected = "unauthorized")]
-fn test_freeze_parameter_admin_only() {
-    let (env, contract_id, _token_id, _company, recruiter, _arbiter) = setup();
+fn test_open_offer_select_by_non_company_rejected() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    client.freeze_parameter(&recruiter, &FN_SET_PLATFORM_FEE);
+    let stranger = Address::generate(&env);
+    let eligible = vec![&env, recruiter.clone()];
+    let id = String::from_str(&env, "OPEN-STRANGER");
+
+    client.set_open_offer_application_mode(&company, &true);
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-STRANGER");
+    client.apply_to_open_offer(&recruiter, &id, &String::from_str(&env, "pitch"));
+    client.select_applicant(&stranger, &id, &recruiter);
 }
 
-#[test]
-fn test_freeze_parameter_requires_config_cosigner() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let cosigner = Address::generate(&env);
-    client.set_config_cosigner(&company, &Some(cosigner.clone()));
+// ====================================================================
+// ISSUE #748 — SALARY-PERCENTAGE ENGAGEMENTS
+// ====================================================================
 
-    client.freeze_parameter(&company, &FN_SET_PLATFORM_FEE);
-    let auths = env.auths();
-    assert!(auths.iter().any(|(addr, _)| *addr == cosigner));
-    assert!(auths.iter().any(|(addr, _)| *addr == company));
-}
-
-#[test]
-#[should_panic]
-fn test_freeze_parameter_without_cosigner_signature_rejected() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let cosigner = Address::generate(&env);
-    client.set_config_cosigner(&company, &Some(cosigner));
-
-    // Only the admin signs.
-    env.mock_auths(&[MockAuth {
-        address: &company,
-        invoke: &MockAuthInvoke {
-            contract: &contract_id,
-            fn_name: "freeze_parameter",
-            args: (&company, FN_SET_PLATFORM_FEE).into_val(&env),
-            sub_invokes: &[],
+fn create_salary_engagement_for_test(
+    env: &Env,
+    client: &HireSettleContractClient,
+    token_id: &Address,
+    company: &Address,
+    recruiter: &Address,
+    arbiter: &Address,
+    id: &str,
+    salary_commitment: BytesN<32>,
+    escrow_estimate: i128,
+) {
+    client.create_salary_engagement(
+        &String::from_str(env, id),
+        company,
+        recruiter,
+        &ArbiterSetup {
+            arbiters: vec![env, arbiter.clone()],
+            quorum: 1,
+            weights: None,
         },
-    }]);
-    client.freeze_parameter(&company, &FN_SET_PLATFORM_FEE);
+        &SalaryEngagementParams {
+            token: token_id.clone(),
+            fee_bps: 2_000,
+            salary_commitment,
+            escrow_estimate,
+            job_title: String::from_str(env, "Senior Engineer"),
+            milestones: build_milestones(env),
+            retention_days: vec![env, 30u32, 90u32],
+            config: default_config(),
+        },
+    );
 }
 
 #[test]
-fn test_pending_cosigned_change_for_frozen_parameter_cannot_apply() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+fn test_salary_reveal_settles_shortfall_and_pays_fee() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    let cosigner = Address::generate(&env);
-    client.set_config_cosigner(&company, &Some(cosigner.clone()));
-    client.set_sensitive_functions(&company, &vec![&env, FN_SET_MIN_AMOUNT]);
+    let token_client = token::Client::new(&env, &token_id);
+    let salary: i128 = 4_000_000_000;
+    let salt = BytesN::from_array(&env, &[7u8; 32]);
+    let commitment = client.hash_salary_commitment(&salary, &salt);
 
-    client.set_min_amount(&company, &42);
-    assert!(client.get_pending_config_change(&1).is_some());
+    // Estimate 500M is below the real fee of 20% * 4B = 800M.
+    create_salary_engagement_for_test(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SAL-SHORT",
+        commitment, 500_000_000,
+    );
+    let eng_id = String::from_str(&env, "ENG-SAL-SHORT");
+    assert_eq!(client.get_engagement(&eng_id).total_amount, 500_000_000);
 
-    client.freeze_parameter(&company, &FN_SET_MIN_AMOUNT);
-    assert!(client.try_accept_config_change(&cosigner, &1).is_err());
-    assert_ne!(client.get_effective_min_amount(&Address::generate(&env)), 42);
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://QmPlaced"));
+    client.confirm_placement_with_salary(&company, &eng_id, &0, &salary, &salt);
+
+    let eng = client.get_engagement(&eng_id);
+    assert_eq!(eng.total_amount, 800_000_000);
+    // Placement milestone is 30% of the revealed total.
+    assert_eq!(eng.released_amount, 240_000_000);
+    assert_eq!(token_client.balance(&recruiter), 240_000_000);
+    // Escrow now holds the revealed total minus what was paid out.
+    assert_eq!(token_client.balance(&contract_id), 560_000_000);
+    assert!(has_event(&env, "salary_revealed"));
 }
 
 #[test]
-fn test_migration_cannot_unfreeze_parameters() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+fn test_salary_reveal_refunds_excess_escrow() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    client.freeze_parameter(&company, &FN_SET_PLATFORM_FEE);
+    let token_client = token::Client::new(&env, &token_id);
+    let salary: i128 = 2_000_000_000;
+    let salt = BytesN::from_array(&env, &[9u8; 32]);
+    let commitment = client.hash_salary_commitment(&salary, &salt);
 
-    // Pretend the contract was upgraded from a pre-versioning WASM.
-    env.as_contract(&contract_id, || {
-        env.storage()
-            .persistent()
-            .set(&DataKey::StorageSchemaVersion, &LEGACY_STORAGE_SCHEMA_VERSION);
-    });
-    client.migrate(&company, &EXPECTED_STORAGE_SCHEMA_VERSION);
+    // Estimate 1B is above the real fee of 20% * 2B = 400M.
+    let before = token_client.balance(&company);
+    create_salary_engagement_for_test(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SAL-EXCESS",
+        commitment, 1_000_000_000,
+    );
+    let eng_id = String::from_str(&env, "ENG-SAL-EXCESS");
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://QmPlaced"));
+    client.confirm_placement_with_salary(&company, &eng_id, &0, &salary, &salt);
 
-    assert_eq!(client.get_frozen_parameters(), vec![&env, FN_SET_PLATFORM_FEE]);
-    assert!(client.try_set_platform_fee(&company, &100, &company).is_err());
+    assert_eq!(client.get_engagement(&eng_id).total_amount, 400_000_000);
+    // 600M excess refunded, so the company is out 400M net. The contract still
+    // holds 400M less the 120M (30%) Placement payout to the recruiter.
+    assert_eq!(token_client.balance(&company), before - 400_000_000);
+    assert_eq!(token_client.balance(&recruiter), 120_000_000);
+    assert_eq!(token_client.balance(&contract_id), 280_000_000);
+}
+
+#[test]
+#[should_panic(expected = "SalaryCommitmentMismatch")]
+fn test_salary_reveal_wrong_salt_panics() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let salt = BytesN::from_array(&env, &[1u8; 32]);
+    let commitment = client.hash_salary_commitment(&4_000_000_000i128, &salt);
+
+    create_salary_engagement_for_test(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SAL-BADSALT",
+        commitment, 1_000_000_000,
+    );
+    let eng_id = String::from_str(&env, "ENG-SAL-BADSALT");
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://QmPlaced"));
+    let wrong_salt = BytesN::from_array(&env, &[2u8; 32]);
+    client.confirm_placement_with_salary(&company, &eng_id, &0, &4_000_000_000i128, &wrong_salt);
+}
+
+#[test]
+#[should_panic(expected = "SalaryNotRevealed")]
+fn test_salary_engagement_cannot_pay_before_reveal() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let salt = BytesN::from_array(&env, &[3u8; 32]);
+    let commitment = client.hash_salary_commitment(&4_000_000_000i128, &salt);
+
+    create_salary_engagement_for_test(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SAL-NOREVEAL",
+        commitment, 1_000_000_000,
+    );
+    let eng_id = String::from_str(&env, "ENG-SAL-NOREVEAL");
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://QmPlaced"));
+    client.confirm_milestone(&company, &eng_id, &0);
 }
