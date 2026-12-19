@@ -1,4 +1,4 @@
-use soroban_sdk::{contractimpl, token, Address, Env, String, Symbol, Vec};
+use soroban_sdk::{contractimpl, token, Address, Bytes, BytesN, Env, String, Symbol, Vec};
 use crate::*;
 
 #[contractimpl]
@@ -45,8 +45,12 @@ impl HireSettleContract {
     ///   [`Self::set_min_quorum_ratio_bps`] (issue #502). Never raised at the default ratio of 0.
     /// - `"InvalidPrerequisiteIndex"` / `"PrerequisiteCycle"` — a milestone's `prerequisites`
     ///   reference an out-of-range index or form a cycle (issue #461).
-    /// - `"OracleNotRegistered"` / `"OracleRecruiterCollision"` — `config.placement_oracle`
-    ///   is not in the oracle registry, or is the recruiter or co-recruiter (issue #667).
+    /// - `"OracleNotRegistered"` / `"OracleRecruiterCollision"` — an entry of
+    ///   `config.placement_oracles` is not in the oracle registry, or is the recruiter or
+    ///   co-recruiter (issue #667).
+    /// - `"InvalidOracleQuorum"` / `"DuplicatePlacementOracle"` / `"TooManyPlacementOracles"` —
+    ///   `config.oracle_quorum` does not fit `config.placement_oracles`, an oracle is listed
+    ///   twice, or the list is longer than the maximum (issue #787).
     /// - `"ExternalRefEmpty"` / `"ExternalRefTooLong"` / `"DuplicateExternalRef"` —
     ///   `config.external_ref` is empty, longer than 64 characters, or already used by
     ///   this company (issue #572).
@@ -183,6 +187,77 @@ impl HireSettleContract {
             .persistent()
             .extend_ttl(&key, 100_000, 6_300_000);
         id
+    }
+
+    /// Issue #748: create an engagement whose recruiter fee is a percentage of
+    /// the candidate's salary. The salary stays hidden: `salary_commitment` must
+    /// be `sha256(salary || salt)` (see [`Self::hash_salary_commitment`]). The
+    /// company escrows `escrow_estimate` now; [`Self::confirm_placement_with_salary`]
+    /// reveals the salary and settles the escrow to `salary * fee_bps / 10_000`.
+    ///
+    /// # Panics
+    /// - `"InvalidSalaryFeeBps"` — `fee_bps` is 0 or above 10 000.
+    /// - Everything [`Self::create_engagement`] panics on, with `escrow_estimate`
+    ///   as its `total_amount`.
+    pub fn create_salary_engagement(
+        env: Env,
+        engagement_id: String,
+        company: Address,
+        recruiter: Address,
+        arbiter_setup: ArbiterSetup,
+        params: SalaryEngagementParams,
+    ) -> String {
+        let SalaryEngagementParams {
+            token,
+            fee_bps,
+            salary_commitment,
+            escrow_estimate,
+            job_title,
+            milestones,
+            retention_days,
+            config,
+        } = params;
+        Self::assert_not_paused(&env);
+        company.require_auth();
+        if fee_bps == 0 || fee_bps > FULL_SPLIT_BPS {
+            panic!("InvalidSalaryFeeBps");
+        }
+        let id = Self::create_engagement_impl(
+            env.clone(),
+            engagement_id.clone(),
+            company,
+            recruiter,
+            arbiter_setup,
+            token,
+            escrow_estimate,
+            job_title,
+            milestones,
+            retention_days,
+            config,
+            false,
+        );
+        let key = DataKey4::SalaryTerms(engagement_id);
+        env.storage().persistent().set(
+            &key,
+            &SalaryTerms {
+                fee_bps,
+                commitment: salary_commitment,
+                revealed: false,
+            },
+        );
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+        id
+    }
+
+    /// Issue #748: hash a salary and salt exactly as `create_salary_engagement`
+    /// expects: `sha256(salary as 16-byte big-endian || salt)`.
+    pub fn hash_salary_commitment(env: Env, salary: i128, salt: BytesN<32>) -> BytesN<32> {
+        let mut preimage = Bytes::new(&env);
+        preimage.extend_from_array(&salary.to_be_bytes());
+        preimage.extend_from_array(&salt.to_array());
+        env.crypto().sha256(&preimage).to_bytes()
     }
 
     /// Shared engagement-creation logic behind `create_engagement`, factored
@@ -397,6 +472,16 @@ impl HireSettleContract {
             }
         }
 
+        // Issue #782: department name must be non-empty and bounded when given.
+        if let Some(ref department) = config.department {
+            if department.is_empty() {
+                panic!("DepartmentEmpty");
+            }
+            if department.len() > MAX_DEPARTMENT_LENGTH {
+                panic!("DepartmentTooLong");
+            }
+        }
+
         if total_amount <= 0 {
             panic!("amount must be greater than zero");
         }
@@ -520,11 +605,15 @@ impl HireSettleContract {
             }
         }
 
-        // Issue #667: an opted-in placement oracle must be registered and
-        // must not sit on the recruiter side.
-        if let Some(ref oracle) = config.placement_oracle {
-            Self::validate_placement_oracle(&env, oracle, &recruiter, &config.co_recruiter);
-        }
+        // Issue #667 / #787: opted-in placement oracles must be registered,
+        // distinct, and off the recruiter side; the quorum must fit the list.
+        Self::validate_placement_oracles(
+            &env,
+            &config.placement_oracles,
+            config.oracle_quorum,
+            &recruiter,
+            &config.co_recruiter,
+        );
 
         // Issue #572: bounded external reference, unique per company.
         if let Some(ref external_ref) = config.external_ref {
@@ -585,6 +674,17 @@ impl HireSettleContract {
             }
         }
 
+        // Issue #752: the candidate referrer share is capped by the admin
+        // maximum (0 disables it) and cannot be the company or the recruiter.
+        if let Some((referrer, bps)) = &config.candidate_referrer {
+            if *bps == 0 || *bps > Self::get_max_candidate_referral_bps(env.clone()) {
+                panic!("InvalidCandidateReferralBps");
+            }
+            if *referrer == company || *referrer == recruiter {
+                panic!("CandidateReferrerCollision");
+            }
+        }
+
         let mut total_percent: u32 = 0;
         for i in 0..milestones.len() {
             total_percent += milestones.get(i).unwrap().payment_percent;
@@ -598,6 +698,14 @@ impl HireSettleContract {
             env.storage()
                 .persistent()
                 .set(&DataKey4::EngagementInsured(engagement_id.clone()), &true);
+        }
+
+        // Issue #752: persist the candidate referrer; it is paid at Placement payouts.
+        if let Some(referrer) = &config.candidate_referrer {
+            env.storage().persistent().set(
+                &DataKey4::EngagementCandidateReferrer(engagement_id.clone()),
+                referrer,
+            );
         }
 
         // Issue #461: prerequisite indices must be in range and acyclic.
@@ -645,6 +753,13 @@ impl HireSettleContract {
             let mut m = milestones.get(i).unwrap();
             match m.kind {
                 MilestoneKind::Placement => {
+                    m.valid_after_ledger = 0;
+                    m.status = MilestoneStatus::Pending;
+                }
+                MilestoneKind::Shortlist(required) => {
+                    if required == 0 {
+                        panic!("InvalidShortlistSize");
+                    }
                     m.valid_after_ledger = 0;
                     m.status = MilestoneStatus::Pending;
                 }
@@ -707,14 +822,38 @@ impl HireSettleContract {
             }
         }
 
-        // Issue #472: draw from the company pool when requested; otherwise
-        // perform a fresh token transfer as before.
-        if config.fund_from_pool {
-            Self::debit_company_pool(&env, &company, &token, total_amount);
-            Self::mark_pool_funded(&env, &engagement_id);
+        // Issue #755: with `fund_on_accept` nothing is escrowed here. The
+        // escrow is pulled by `accept_engagement`, so only an offer that can
+        // wait for the recruiter may use it.
+        if config.fund_on_accept {
+            if !config.require_recruiter_acceptance {
+                panic!("FundOnAcceptRequiresOffer");
+            }
+            let key = DataKey4::FundOnAccept(engagement_id.clone());
+            env.storage().persistent().set(&key, &config.fund_from_pool);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
         } else {
-            let token_client = token::Client::new(&env, &token);
-            token_client.transfer(&company, &env.current_contract_address(), &total_amount);
+            // Issue #472: draw from the company pool when requested; otherwise
+            // perform a fresh token transfer as before.
+            if config.fund_from_pool {
+                Self::debit_company_pool(&env, &company, &token, total_amount);
+                Self::mark_pool_funded(&env, &engagement_id);
+            } else {
+                let token_client = token::Client::new(&env, &token);
+                token_client.transfer(&company, &env.current_contract_address(), &total_amount);
+            }
+            // Issue #578: new engagement escrow locked (pool funds were never in TVL).
+            Self::adjust_escrow(&env, &engagement_id, &token, total_amount);
+        }
+        // Issue #782: bind the engagement to its department before escrow is
+        // locked so `adjust_escrow` checks and records against that budget.
+        if let Some(ref department) = config.department {
+            env.storage().persistent().set(
+                &DataKey4::EngagementDepartment(engagement_id.clone()),
+                &(company.clone(), department.clone()),
+            );
         }
         // Issue #578: new engagement escrow locked (pool funds were never in TVL).
         Self::adjust_escrow(&env, &engagement_id, &token, total_amount);
@@ -728,6 +867,37 @@ impl HireSettleContract {
             (&config.co_recruiter, config.co_recruiter_bond_amount)
         {
             Self::escrow_co_recruiter_bond(&env, &engagement_id, co_recruiter, &token, bond_amount);
+        }
+
+        // Issue #759: redeem an optional promo code. The usage check and the
+        // increment happen in this one transaction, so a panic rolls back both
+        // and the cap cannot be overrun.
+        if let Some(ref code) = config.promo_code {
+            let code_key = DataKey4::PromoCode(Self::hash_promo_code(&env, code));
+            let mut promo: PromoCode = env
+                .storage()
+                .persistent()
+                .get(&code_key)
+                .unwrap_or_else(|| panic!("InvalidPromoCode"));
+            if promo.expiry_ledger != 0 && current_ledger >= promo.expiry_ledger {
+                panic!("PromoCodeExpired");
+            }
+            if promo.uses >= promo.max_uses {
+                panic!("PromoCodeExhausted");
+            }
+            promo.uses += 1;
+            env.storage().persistent().set(&code_key, &promo);
+            env.storage()
+                .persistent()
+                .extend_ttl(&code_key, 100_000, 6_300_000);
+
+            let discount_key = DataKey4::EngagementPromoDiscount(engagement_id.clone());
+            env.storage()
+                .persistent()
+                .set(&discount_key, &promo.discount_bps);
+            env.storage()
+                .persistent()
+                .extend_ttl(&discount_key, 100_000, 6_300_000);
         }
 
         let engagement = Engagement {
@@ -763,6 +933,7 @@ impl HireSettleContract {
             candidate: config.candidate,
             withholding_address: config.withholding_address.clone(),
             withholding_bps: config.withholding_bps,
+            department: config.department.clone(),
         };
 
         env.storage()
@@ -771,10 +942,12 @@ impl HireSettleContract {
 
         Self::bump_engagement_ttl(&env, &engagement_id);
 
-        // Issue #667: remember the opted-in placement oracle.
-        if let Some(ref oracle) = config.placement_oracle {
-            let key = DataKey4::EngagementOracle(engagement_id.clone());
-            env.storage().persistent().set(&key, oracle);
+        // Issue #667 / #787: remember the opted-in placement oracles and quorum.
+        if !config.placement_oracles.is_empty() {
+            let key = DataKey4::EngagementOracles(engagement_id.clone());
+            env.storage()
+                .persistent()
+                .set(&key, &(config.placement_oracles.clone(), config.oracle_quorum));
             env.storage()
                 .persistent()
                 .extend_ttl(&key, 100_000, 6_300_000);
@@ -956,6 +1129,8 @@ impl HireSettleContract {
     /// - `"ContractPaused"` / `"EngagementPaused"`
     /// - `"EngagementNotOffered"` — the engagement is not in `Offered` status.
     /// - `"unauthorized"` — caller is not the recruiter or their co-signer.
+    /// - `"OpenOfferApplicationModeEnabled"` — open offer while application
+    ///   mode is on (issue #757); the company claims it with `select_applicant`.
     /// - `"RecruiterNotEligible"` — open offer, and the caller is not an
     ///   eligible recruiter or the co-signer of one.
     /// - `"RecruiterActiveLimitReached"` — open offer, and the recruiter is at
@@ -977,6 +1152,10 @@ impl HireSettleContract {
         let open_offer = Self::eligible_recruiters_internal(&env, &engagement_id);
         match &open_offer {
             Some(eligible) => {
+                // Issue #757: in application mode the company picks the claimant.
+                if Self::is_open_offer_application_mode(&env) {
+                    panic!("OpenOfferApplicationModeEnabled");
+                }
                 let bound = Self::resolve_eligible_recruiter(&env, eligible, &recruiter);
                 Self::bind_open_offer_recruiter(&env, &mut engagement, &engagement_id, &bound);
             }
@@ -986,6 +1165,10 @@ impl HireSettleContract {
                 }
             }
         }
+
+        // Issue #755: a `fund_on_accept` offer is escrowed now. If the company
+        // cannot fund it, this panics and the offer stays `Offered`.
+        Self::fund_pending_offer(&env, &engagement, &engagement_id);
 
         engagement.status = EngagementStatus::Active;
         engagement.last_activity_ledger = env.ledger().sequence();
@@ -1040,8 +1223,15 @@ impl HireSettleContract {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 
-        let refund = engagement.total_amount - engagement.released_amount;
+        // Issue #755: an offer still awaiting its `fund_on_accept` escrow has
+        // nothing to refund.
+        let refund = if Self::is_pending_funding(&env, &engagement_id) {
+            0
+        } else {
+            engagement.total_amount - engagement.released_amount
+        };
         Self::refund_company_escrow(&env, &engagement, &engagement_id, refund);
+        Self::clear_offer_state(&env, &engagement_id);
 
         engagement.status = EngagementStatus::Cancelled;
             Self::clear_candidate_ownership(&env, &engagement);
@@ -1113,8 +1303,13 @@ impl HireSettleContract {
             let m0 = engagement.milestones.get(0).unwrap();
             m0.status == MilestoneStatus::Confirmed || m0.status == MilestoneStatus::Resolved
         };
+        // Issue #786: a candidate decline also allows a replacement, without a dispute.
+        let placement_declined = env
+            .storage()
+            .persistent()
+            .has(&DataKey4::PlacementDeclined(engagement_id.clone(), 0));
 
-        if !placement_confirmed {
+        if !placement_confirmed && !placement_declined {
             panic!("placement not yet confirmed — use cancel_engagement instead");
         }
 
@@ -1134,9 +1329,24 @@ impl HireSettleContract {
             let mut m = engagement.milestones.get(i).unwrap();
             match m.kind {
                 MilestoneKind::Placement => {
-                    if m.status == MilestoneStatus::Confirmed
+                    let declined = env
+                        .storage()
+                        .persistent()
+                        .has(&DataKey4::PlacementDeclined(engagement_id.clone(), i));
+                    if declined
+                        || m.status == MilestoneStatus::Confirmed
                         || m.status == MilestoneStatus::Resolved
                     {
+                        if declined {
+                            // Issue #786: the declined candidate's decline and
+                            // co-signature do not carry over to the replacement.
+                            env.storage()
+                                .persistent()
+                                .remove(&DataKey4::PlacementDeclined(engagement_id.clone(), i));
+                            env.storage()
+                                .persistent()
+                                .remove(&DataKey3::PlacementAttestation(engagement_id.clone(), i));
+                        }
                         let old_status = m.status.clone();
                         m.status = MilestoneStatus::Pending;
                         m.proof_hash = String::from_str(&env, "");
@@ -1155,9 +1365,9 @@ impl HireSettleContract {
                         Self::mark_milestone_pending_since(&env, &engagement_id, i);
                     }
                 }
-                MilestoneKind::Retainer(_) => {
-                    // Retainer instalments are not tied to a candidate; a
-                    // replacement request leaves them untouched.
+                MilestoneKind::Retainer(_) | MilestoneKind::Shortlist(_) => {
+                    // Retainer instalments and shortlists are not tied to a
+                    // placed candidate; a replacement request leaves them untouched.
                 }
                 MilestoneKind::Retention => {
                     if m.status != MilestoneStatus::Confirmed

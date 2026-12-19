@@ -589,7 +589,7 @@ mod tests {
         ]
     }
 
-    fn default_config() -> EngagementConfig {
+    fn default_config(env: &Env) -> EngagementConfig {
         EngagementConfig {
             metadata_hash: None,
             co_recruiter: None,
@@ -603,17 +603,20 @@ mod tests {
             bundle_id: None,
             insured: false,
             fund_from_pool: false,
+            fund_on_accept: false,
             snapshot_fee_tier: false,
+            promo_code: None,
             co_recruiter_bond_amount: None,
             pull_payouts: false,
             require_recruiter_acceptance: false,
             end_ledger: None,
-            placement_oracle: None,
+            placement_oracles: vec![&env], oracle_quorum: 0,
             external_ref: None,
             candidate: None,
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            candidate_referrer: None,
         }
     }
 
@@ -633,7 +636,7 @@ mod tests {
         let co_recruiter_bond = 5_000_000i128;
         let recruiter_split_bps = 7000u32; // Recruiter gets 70%, co-recruiter gets 30%
 
-        let mut config = default_config();
+        let mut config = default_config(&env);
         config.recruiter_bond_amount = Some(recruiter_bond);
         config.co_recruiter = Some(co_recruiter.clone());
         config.co_recruiter_bond_amount = Some(co_recruiter_bond);
@@ -727,7 +730,7 @@ mod tests {
         assert_eq!(bundle_data.arbiters.len(), 2);
 
         // Create engagements under the bundle
-        let mut config = default_config();
+        let mut config = default_config(&env);
         config.bundle_id = Some(String::from_str(&env, "bundle-alpha"));
 
         for i in 0..3 {
