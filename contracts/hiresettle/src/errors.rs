@@ -48,6 +48,7 @@
 //! | `cancellation_expired` | — | `engagement::accept_cancellation` | 1 |
 //! | `CancelReasonEmpty` | — | `engagement::cancel_engagement_with_reason` | 1 |
 //! | `CancelReasonTooLong` | — | `engagement::cancel_engagement_with_reason` | 1 |
+//! | `CandidateReferrerCollision` | — | `engagement::create_engagement_impl` | 1 |
 //! | `Cannot expire completed engagement` | — | `admin::expire_engagement` | 1 |
 //! | `CompanyActiveLimitReached` | — | `engagement::create_engagement_impl` | 1 |
 //! | `CompanyAlreadyActed` | — | `milestones::withdraw_proof` | 1 |
@@ -77,6 +78,7 @@
 //! | `DuplicateEmergencySigner` | — | `features::rotate_emergency_signer`, `features::set_emergency_signers` | 2 |
 //! | `DuplicateMilestoneIndex` | — | `disputes::batch_raise_dispute` | 1 |
 //! | `DuplicateMilestoneName` | — | `engagement::create_engagement_impl` | 1 |
+//! | `DuplicatePlacementOracle` | — | `integrations::validate_placement_oracles` | 1 |
 //! | `DuplicateProofHash` | — | `milestones::submit_proof_internal` | 1 |
 //! | `DuplicateSpecialization` | — | `arbiter_pool::set_arbiter_specializations` | 1 |
 //! | `DuplicateTreasury` | — | `admin::set_fee_treasuries` | 1 |
@@ -113,6 +115,7 @@
 //! | `InvalidBondAmount` | — | `bonds::escrow_bond` | 1 |
 //! | `InvalidBondForfeitBps` | — | `bonds::set_bond_forfeit_bps` | 1 |
 //! | `InvalidBundleId` | — | `bonds::create_engagement_bundle` | 1 |
+//! | `InvalidCandidateReferralBps` | — | `admin::set_max_candidate_referral_bps`, `engagement::create_engagement_impl` | 2 |
 //! | `InvalidCancellationBps` | — | `engagement::propose_cancellation` | 1 |
 //! | `InvalidContractPdfHash` | — | `engagement::create_engagement_impl` | 1 |
 //! | `InvalidDelegate` | — | `disputes::set_arbiter_vote_delegate` | 1 |
@@ -126,6 +129,7 @@
 //! | `InvalidMetadataHash` | — | `engagement::create_engagement_impl` | 1 |
 //! | `InvalidMinAmount` | — | `admin::set_token_min_amount` | 1 |
 //! | `InvalidNoteHash` | — | `milestones::confirm_milestone_with_note` | 1 |
+//! | `InvalidOracleQuorum` | — | `integrations::validate_placement_oracles` | 2 |
 //! | `InvalidPrerequisiteIndex` | — | `helpers::validate_milestone_prerequisites` | 1 |
 //! | `InvalidProofHash` | — | `milestones::submit_proof` | 1 |
 //! | `InvalidQuorumRatio` | — | `admin::set_min_quorum_ratio_bps` | 1 |
@@ -151,8 +155,7 @@
 //! | `milestone is not locked` | — | `milestones::unlock_milestone` | 1 |
 //! | `milestone is not pending` | — | `milestones::submit_proof_internal`, `milestones::trigger_no_show` | 2 |
 //! | `milestone percentages must sum to 100` | — | `engagement::create_engagement_impl` | 1 |
-//! | `milestone proof not yet submitted` | — | `milestones::accept_partial_confirmation`, `milestones::batch_confirm_milestones`, `milestones::confirm_milestone_internal`, `milestones::propose_partial_confirmation` | 4 |
-//! | `MemberConfirmCapExceeded` | `ERR_MEMBER_CONFIRM_CAP_EXCEEDED` | `transfers::assert_member_confirm_cap` | 1 |
+//! | `milestone proof not yet submitted` | — | `integrations::oracle_confirm_milestone`, `milestones::accept_partial_confirmation`, `milestones::batch_confirm_milestones`, `milestones::confirm_milestone_internal`, `milestones::propose_partial_confirmation` | 5 |
 //! | `MilestoneDisputed` | — | `engagement::assert_negotiated_cancellation_allowed` | 1 |
 //! | `MilestoneNameEmpty` | — | `engagement::create_engagement_impl` | 1 |
 //! | `MilestoneNameTooLong` | — | `engagement::create_engagement_impl` | 1 |
@@ -197,8 +200,8 @@
 //! | `only placement milestones can be forfeited` | — | `milestones::trigger_no_show` | 1 |
 //! | `only retention milestones can be unlocked this way` | — | `milestones::unlock_milestone` | 1 |
 //! | `OracleNotPlacementMilestone` | — | `integrations::oracle_confirm_milestone` | 1 |
-//! | `OracleNotRegistered` | — | `integrations::oracle_confirm_milestone`, `integrations::validate_placement_oracle` | 2 |
-//! | `OracleRecruiterCollision` | — | `integrations::validate_placement_oracle` | 1 |
+//! | `OracleNotRegistered` | — | `integrations::oracle_confirm_milestone`, `integrations::validate_placement_oracles` | 2 |
+//! | `OracleRecruiterCollision` | — | `integrations::validate_placement_oracles` | 1 |
 //! | `PanelChangeDuringDispute` | — | `transfers::get_engagement_for_panel_change` | 1 |
 //! | `PartialConfirmationExpired` | — | `milestones::accept_partial_confirmation` | 1 |
 //! | `PauseReasonTooLong` | — | `admin::pause_engagement` | 1 |
@@ -222,8 +225,8 @@
 //! | `ResubmitTooSoon` | — | `milestones::submit_proof_internal` | 1 |
 //! | `retention window has not elapsed yet` | — | `milestones::unlock_milestone` | 1 |
 //! | `retention window has not elapsed — cannot confirm yet` | — | `milestones::accept_partial_confirmation`, `milestones::batch_confirm_milestones`, `milestones::confirm_milestone_internal` | 3 |
-//! | `RetentionDaysTooLarge` | — | `engagement::create_engagement_impl` | 1 |
-//! | `RetentionDaysZero` | — | `engagement::create_engagement_impl` | 1 |
+//! | `RetentionDaysTooLarge` | — | `engagement::create_engagement_impl`, `offers::counter_offer` | 1 |
+//! | `RetentionDaysZero` | — | `engagement::create_engagement_impl`, `offers::counter_offer` | 1 |
 //! | `signer rotation vote already in progress` | — | `admin::propose_signer_rotation` | 1 |
 //! | `SplitVotingDisabled` | — | `disputes::cast_arbiter_split_vote` | 1 |
 //! | `StakeTiersNotAscending` | — | `staking::set_recruiter_stake_tiers` | 1 |
@@ -241,6 +244,7 @@
 //! | `too many IDs` | — | `queries::batch_get_engagement_summary` | 1 |
 //! | `TooManyEligibleRecruiters` | — | `offers::create_open_engagement` | 1 |
 //! | `TooManyMilestones` | — | `engagement::create_engagement_impl` | 1 |
+//! | `TooManyPlacementOracles` | — | `integrations::validate_placement_oracles` | 1 |
 //! | `TooManySpecializations` | — | `arbiter_pool::set_arbiter_specializations` | 1 |
 //! | `TooManyStakeTiers` | — | `staking::set_recruiter_stake_tiers` | 1 |
 //! | `TooManyTags` | — | `engagement::create_engagement_impl` | 1 |

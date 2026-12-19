@@ -2,8 +2,9 @@
 //!
 //! - **Placement oracles (issue #667)** — an admin-managed registry of trusted
 //!   integrations (e.g. an HRIS) that a company can opt into per engagement
-//!   with `EngagementConfig::placement_oracle`, letting the oracle confirm
-//!   `Placement` milestones in place of a manual company signature.
+//!   with `EngagementConfig::placement_oracles` and `oracle_quorum`, letting
+//!   a quorum of those oracles confirm `Placement` milestones in place of a
+//!   manual company signature (issues #667, #787).
 //! - **Invoice references (issue #669)** — a recruiter-supplied reference per
 //!   milestone, carried on the `milestone_payout` event and the stored
 //!   [`MilestoneReceipt`] so finance teams can reconcile payouts.
@@ -27,14 +28,18 @@ impl HireSettleContract {
     // ----------------------------------------------------------
 
     /// Admin registers a trusted placement oracle. Engagements can then name
-    /// it in `EngagementConfig::placement_oracle`.
+    /// it in `EngagementConfig::placement_oracles`. Re-registering an oracle
+    /// that is already registered changes nothing, including its pending votes.
     ///
     /// # Events
     /// `("placement_oracle_added",)` with `oracle`.
     pub fn add_placement_oracle(env: Env, admin: Address, oracle: Address) {
         Self::assert_admin(&env, &admin);
         let key = DataKey4::PlacementOracle(oracle.clone());
-        env.storage().persistent().set(&key, &true);
+        if !env.storage().persistent().has(&key) {
+            let generation = Self::next_placement_oracle_generation(&env);
+            env.storage().persistent().set(&key, &generation);
+        }
         env.storage()
             .persistent()
             .extend_ttl(&key, 100_000, 6_300_000);
@@ -44,9 +49,10 @@ impl HireSettleContract {
 
     /// Admin removes a placement oracle from the registry. Takes effect
     /// immediately: the oracle can no longer confirm on any engagement,
-    /// including engagements that already opted into it. Those engagements
-    /// keep their manual confirmation path, and re-registering the oracle
-    /// restores its rights on them.
+    /// including engagements that already opted into it, and its pending
+    /// votes stop counting. Those engagements keep their manual confirmation
+    /// path. Re-registering the oracle does not revive those votes: the new
+    /// registration has a new generation, so the oracle must vote again.
     ///
     /// # Events
     /// `("placement_oracle_removed",)` with `oracle`.
@@ -64,17 +70,24 @@ impl HireSettleContract {
         Self::is_placement_oracle_internal(&env, &oracle)
     }
 
-    /// The placement oracle an engagement opted into, if any.
-    pub fn get_engagement_oracle(env: Env, engagement_id: String) -> Option<Address> {
+    /// The placement oracles and confirmation quorum an engagement opted into,
+    /// if any.
+    pub fn get_engagement_oracles(env: Env, engagement_id: String) -> Option<(Vec<Address>, u32)> {
         env.storage()
             .persistent()
-            .get(&DataKey4::EngagementOracle(engagement_id))
+            .get(&DataKey4::EngagementOracles(engagement_id))
     }
 
-    /// The engagement's placement oracle confirms a `Placement` milestone,
-    /// with the same preconditions and payout economics as
-    /// `confirm_milestone`. The company can still confirm or dispute the
-    /// milestone manually; whichever happens first wins.
+    /// A placement oracle of the engagement votes to confirm a `Placement`
+    /// milestone. The milestone confirms once `oracle_quorum` distinct oracles
+    /// have voted on its current proof; the vote that completes the quorum is
+    /// attributed as the confirmer. Votes below the quorum are recorded and
+    /// the call returns without paying out. With a quorum of 1 this confirms
+    /// on the first vote.
+    ///
+    /// The payout economics are those of `confirm_milestone`. The company can
+    /// still confirm or dispute the milestone manually; whichever happens first
+    /// wins, and the company's confirmation leaves any recorded votes unused.
     ///
     /// Paused together with `confirm_milestone` by
     /// `set_function_paused(FN_CONFIRM_MILESTONE)`.
@@ -82,17 +95,17 @@ impl HireSettleContract {
     /// # Panics
     /// - `"ContractPaused"` / `"FunctionPaused"` / `"EngagementPaused"` / `"MilestoneOnHold"`
     /// - `"engagement is not active"` — engagement is not `Active`.
-    /// - `"unauthorized"` — `oracle` is not the engagement's placement oracle.
+    /// - `"unauthorized"` — `oracle` is not one of the engagement's placement oracles.
     /// - `"OracleNotRegistered"` — the oracle was removed from the registry.
     /// - `"invalid milestone index"` — `milestone_index` is out of bounds.
     /// - `"OracleNotPlacementMilestone"` — the milestone is a `Retention` milestone.
     /// - `"milestone proof not yet submitted"` — milestone is not `ProofSubmitted`.
-    /// - `"PreviousMilestoneNotComplete"` — a prerequisite is not done.
+    /// - `"PreviousMilestoneNotComplete"` — a prerequisite is not done (checked when the quorum is reached).
     ///
     /// # Events
-    /// The `confirm_milestone` events, with the oracle as the status-change
-    /// actor and the `milestone_payout` confirmer, plus
-    /// `("milestone_confirmed_by_oracle", engagement_id)` with
+    /// When the quorum is reached, the `confirm_milestone` events with the
+    /// completing oracle as the status-change actor and the `milestone_payout`
+    /// confirmer, plus `("milestone_confirmed_by_oracle", engagement_id)` with
     /// `(milestone_index, oracle)`.
     pub fn oracle_confirm_milestone(
         env: Env,
@@ -111,22 +124,68 @@ impl HireSettleContract {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
 
-        let configured: Option<Address> = env
+        let (oracles, quorum): (Vec<Address>, u32) = match env
             .storage()
             .persistent()
-            .get(&DataKey4::EngagementOracle(engagement_id.clone()));
-        if configured.as_ref() != Some(&oracle) {
+            .get(&DataKey4::EngagementOracles(engagement_id.clone()))
+        {
+            Some(config) => config,
+            None => panic!("{}", ERR_UNAUTHORIZED),
+        };
+        if oracles.first_index_of(&oracle).is_none() {
             panic!("{}", ERR_UNAUTHORIZED);
         }
-        if !Self::is_placement_oracle_internal(&env, &oracle) {
-            panic!("OracleNotRegistered");
-        }
+        let generation = match Self::placement_oracle_generation(&env, &oracle) {
+            Some(generation) => generation,
+            None => panic!("OracleNotRegistered"),
+        };
 
         let milestone = Self::get_milestone_or_panic(&engagement, milestone_index);
         if milestone.kind != MilestoneKind::Placement {
             panic!("OracleNotPlacementMilestone");
         }
+        if milestone.status != MilestoneStatus::ProofSubmitted {
+            panic!("milestone proof not yet submitted");
+        }
 
+        // Record the vote against the proof currently under review.
+        let vote_key =
+            DataKey4::OracleVote(engagement_id.clone(), milestone_index, oracle.clone());
+        env.storage()
+            .persistent()
+            .set(&vote_key, &(milestone.proof_submitted_at, generation));
+        env.storage()
+            .persistent()
+            .extend_ttl(&vote_key, 100_000, 6_300_000);
+
+        // Tally the votes that still count: the oracle is registered under the
+        // generation that cast the vote, and the vote is for this proof.
+        let mut votes: u32 = 0;
+        for candidate in oracles.iter() {
+            let current = Self::placement_oracle_generation(&env, &candidate);
+            let cast: Option<(u32, u64)> = env.storage().persistent().get(&DataKey4::OracleVote(
+                engagement_id.clone(),
+                milestone_index,
+                candidate,
+            ));
+            if let (Some(current), Some((proof_at, cast_generation))) = (current, cast) {
+                if current == cast_generation && proof_at == milestone.proof_submitted_at {
+                    votes += 1;
+                }
+            }
+        }
+        if votes < quorum {
+            return;
+        }
+
+        // Quorum reached: clear the milestone's votes and confirm.
+        for candidate in oracles.iter() {
+            env.storage().persistent().remove(&DataKey4::OracleVote(
+                engagement_id.clone(),
+                milestone_index,
+                candidate,
+            ));
+        }
         Self::confirm_milestone_core(
             &env,
             engagement,
@@ -144,20 +203,67 @@ impl HireSettleContract {
             .has(&DataKey4::PlacementOracle(oracle.clone()))
     }
 
-    /// Validate `EngagementConfig::placement_oracle` at creation: it must be
-    /// registered and must not be the recruiter side, which could otherwise
-    /// confirm its own placements.
-    pub(crate) fn validate_placement_oracle(
+    /// The registration generation of `oracle`, or `None` if not registered.
+    fn placement_oracle_generation(env: &Env, oracle: &Address) -> Option<u64> {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::PlacementOracle(oracle.clone()))
+    }
+
+    /// Issue the next placement oracle registration generation (issue #787).
+    fn next_placement_oracle_generation(env: &Env) -> u64 {
+        let last: Option<u64> = env
+            .storage()
+            .instance()
+            .get(&DataKey4::PlacementOracleGen);
+        let next = last.unwrap_or(0) + 1;
+        env.storage()
+            .instance()
+            .set(&DataKey4::PlacementOracleGen, &next);
+        next
+    }
+
+    /// Validate `EngagementConfig::placement_oracles` and `oracle_quorum` at
+    /// creation. Every oracle must be registered, distinct, and not the
+    /// recruiter side, which could otherwise confirm its own placements. An
+    /// empty list requires a quorum of `0`; otherwise the quorum must be
+    /// between `1` and the list length.
+    ///
+    /// # Panics
+    /// - `"TooManyPlacementOracles"` — more than `MAX_PLACEMENT_ORACLES`.
+    /// - `"InvalidOracleQuorum"` — quorum does not fit the list.
+    /// - `"DuplicatePlacementOracle"` — an oracle is listed twice.
+    /// - `"OracleNotRegistered"` / `"OracleRecruiterCollision"` — as for a single oracle.
+    pub(crate) fn validate_placement_oracles(
         env: &Env,
-        oracle: &Address,
+        oracles: &Vec<Address>,
+        quorum: u32,
         recruiter: &Address,
         co_recruiter: &Option<Address>,
     ) {
-        if !Self::is_placement_oracle_internal(env, oracle) {
-            panic!("OracleNotRegistered");
+        if oracles.is_empty() {
+            if quorum != 0 {
+                panic!("InvalidOracleQuorum");
+            }
+            return;
         }
-        if oracle == recruiter || co_recruiter.as_ref() == Some(oracle) {
-            panic!("OracleRecruiterCollision");
+        if oracles.len() > MAX_PLACEMENT_ORACLES {
+            panic!("TooManyPlacementOracles");
+        }
+        if quorum == 0 || quorum > oracles.len() {
+            panic!("InvalidOracleQuorum");
+        }
+        for i in 0..oracles.len() {
+            let oracle = oracles.get(i).unwrap();
+            if oracles.first_index_of(&oracle) != Some(i) {
+                panic!("DuplicatePlacementOracle");
+            }
+            if !Self::is_placement_oracle_internal(env, &oracle) {
+                panic!("OracleNotRegistered");
+            }
+            if oracle == *recruiter || co_recruiter.as_ref() == Some(&oracle) {
+                panic!("OracleRecruiterCollision");
+            }
         }
     }
 

@@ -37,6 +37,10 @@ pub(crate) const MAX_HOLD_REASON_LEN: u32 = 128;
 pub(crate) const MAX_INVOICE_REF_LEN: u32 = 64;
 /// Maximum length (in characters) of an engagement external reference (issue #572).
 pub(crate) const MAX_EXTERNAL_REF_LEN: u32 = 64;
+
+/// Maximum placement oracles per engagement (issue #787). Bounds the per-vote
+/// tally, which reads every oracle's vote.
+pub(crate) const MAX_PLACEMENT_ORACLES: u32 = 8;
 pub(crate) const DEFAULT_MIN_ENGAGEMENT_AMOUNT: i128 = 100_000; // 0.01 USDC
 pub(crate) const DEFAULT_CONFIRM_WINDOW_LEDGERS: u32 = 86_400; // ~5 days
 pub(crate) const DEFAULT_DISPUTE_WINDOW_LEDGERS: u32 = 51_840; // ~3 days
@@ -106,6 +110,9 @@ pub(crate) const FN_RECOVER_STRAY_TOKENS: u32 = 7;
 /// Maximum size of an open offer's `eligible_recruiters` allowlist
 /// (issue #677). Bounds the scan in `accept_engagement`.
 pub(crate) const MAX_ELIGIBLE_RECRUITERS: u32 = 20;
+/// Maximum applications stored per open offer (issue #757). Applicants must be
+/// eligible recruiters, so this matches the allowlist bound.
+pub(crate) const MAX_OPEN_OFFER_APPLICATIONS: u32 = MAX_ELIGIBLE_RECRUITERS;
 /// Per-function pause ids for `set_function_paused` (issue #589). They share
 /// the same `u32` id scheme as the sensitive setters but live in a disjoint
 /// range so the two features never collide.

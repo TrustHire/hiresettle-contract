@@ -227,6 +227,104 @@ impl HireSettleContract {
         )
     }
 
+    // ----------------------------------------------------------
+    // ISSUE #785 — TEMPORARY RECRUITER DELEGATE
+    // ----------------------------------------------------------
+
+    /// Let `delegate` submit and withdraw proofs on every engagement of
+    /// `recruiter` until `until_ledger` (inclusive), e.g. while the recruiter
+    /// is on leave. Replaces any previous delegate.
+    ///
+    /// The delegate cannot accept transfers, change payout settings or take
+    /// any other recruiter action. Payouts still go to `recruiter`. The
+    /// delegation lapses automatically once the ledger passes `until_ledger`,
+    /// and [`Self::revoke_recruiter_delegate`] ends it earlier.
+    ///
+    /// # Caller
+    /// `recruiter` — must sign the transaction.
+    ///
+    /// # Events
+    /// `("recruiter_delegate_set",)` with `(recruiter, delegate, until_ledger)`.
+    pub fn set_recruiter_delegate(
+        env: Env,
+        recruiter: Address,
+        delegate: Address,
+        until_ledger: u32,
+    ) {
+        recruiter.require_auth();
+        let key = DataKey::Ext(ExtKey::RecruiterDelegate(recruiter.clone()));
+        env.storage()
+            .persistent()
+            .set(&key, &(delegate.clone(), until_ledger));
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+        env.events().publish(
+            (Symbol::new(&env, "recruiter_delegate_set"),),
+            (recruiter, delegate, until_ledger),
+        );
+    }
+
+    /// End the recruiter's delegation immediately. Revoking when no delegate
+    /// is set is a no-op that still emits the event.
+    ///
+    /// # Caller
+    /// `recruiter` — must sign the transaction.
+    ///
+    /// # Events
+    /// `("recruiter_delegate_revoked",)` with `recruiter`.
+    pub fn revoke_recruiter_delegate(env: Env, recruiter: Address) {
+        recruiter.require_auth();
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Ext(ExtKey::RecruiterDelegate(recruiter.clone())));
+        env.events().publish(
+            (Symbol::new(&env, "recruiter_delegate_revoked"),),
+            recruiter,
+        );
+    }
+
+    /// The stored `(delegate, until_ledger)` for `recruiter`, or `None` if no
+    /// delegation was ever set or it was revoked. An entry whose
+    /// `until_ledger` is already past is returned as stored; it has no effect.
+    pub fn get_recruiter_delegate(env: Env, recruiter: Address) -> Option<(Address, u32)> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Ext(ExtKey::RecruiterDelegate(recruiter)))
+    }
+
+    /// Internal helper: the recruiter's delegate, if one is set and has not
+    /// expired (the current ledger is at most `until_ledger`).
+    pub(crate) fn active_recruiter_delegate(env: &Env, recruiter: &Address) -> Option<Address> {
+        let (delegate, until_ledger) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, (Address, u32)>(&DataKey::Ext(ExtKey::RecruiterDelegate(
+                recruiter.clone(),
+            )))?;
+        if env.ledger().sequence() <= until_ledger {
+            Some(delegate)
+        } else {
+            None
+        }
+    }
+
+    /// Internal helper: whether `caller` may submit or withdraw proofs for an
+    /// engagement of `engagement_recruiter`. Accepts the recruiter, its
+    /// co-signer, or the unexpired recruiter delegate. Deliberately narrower
+    /// than [`Self::is_authorized_recruiter`], which also gates transfers and
+    /// payout settings.
+    pub(crate) fn is_proof_submitter(
+        env: &Env,
+        caller: &Address,
+        engagement_recruiter: &Address,
+    ) -> bool {
+        if Self::is_authorized_recruiter(env, caller, engagement_recruiter) {
+            return true;
+        }
+        Self::active_recruiter_delegate(env, engagement_recruiter).as_ref() == Some(caller)
+    }
+
     /// Internal helper: check if `caller` is either the engagement's recruiter
     /// or the recruiter's registered co-signer.
     pub(crate) fn is_authorized_recruiter(
