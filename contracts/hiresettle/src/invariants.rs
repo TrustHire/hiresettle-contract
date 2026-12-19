@@ -44,7 +44,12 @@ impl HireSettleContract {
             .persistent()
             .get(&DataKey3::EscrowBalance(engagement_id.clone()));
 
-        let balance_matches = escrow_balance == Some(expected_escrow);
+        // Issue #755: an offer still awaiting its `fund_on_accept` escrow holds none.
+        let balance_matches = if Self::is_pending_funding(&env, &engagement_id) {
+            escrow_balance.unwrap_or(0) == 0
+        } else {
+            escrow_balance == Some(expected_escrow)
+        };
         let amounts_in_range = released >= 0
             && refunded >= 0
             && released
@@ -64,7 +69,9 @@ impl HireSettleContract {
             EngagementStatus::Offered => {
                 released == 0
                     && engagement.milestones.iter().all(|m| match m.kind {
-                        MilestoneKind::Placement | MilestoneKind::Retainer(_) => {
+                        MilestoneKind::Placement
+                        | MilestoneKind::Shortlist(_)
+                        | MilestoneKind::Retainer(_) => {
                             m.status == MilestoneStatus::Pending
                         }
                         MilestoneKind::Retention => m.status == MilestoneStatus::Locked,
