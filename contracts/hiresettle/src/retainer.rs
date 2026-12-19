@@ -1,7 +1,7 @@
 //! Retained-search retainer milestones (issue #674), with optional fixed
 //! instalment counts (issue #802).
 
-use soroban_sdk::{contractimpl, token, Address, Env, String, Symbol};
+use soroban_sdk::{contractimpl, token, Address, Env, String, Symbol, Vec};
 use crate::*;
 
 #[contractimpl]
@@ -90,7 +90,23 @@ impl HireSettleContract {
         let fee_bps = Self::payout_fee_bps(&env, &engagement_id, &engagement);
         let fee = Self::platform_fee_amount(&env, &engagement_id, gross, fee_bps);
         let net = gross - fee;
-        engagement.released_amount += gross;
+        // Issue #801: an auto-funded instalment is pulled from the company
+        // pool now, through escrow, so the TVL cap and the outflow circuit
+        // breaker apply to it as to any escrowed payout. It was carved out of
+        // `released_amount` at creation, so it is not added again.
+        let auto_funded = Self::is_retainer_auto_funded_internal(&env, &engagement_id);
+        if auto_funded {
+            Self::debit_company_pool(&env, &engagement.company, &engagement.token, gross);
+            Self::adjust_escrow(&env, &engagement_id, &engagement.token, gross);
+            let key = DataKey4::RetainerAutoFunded(engagement_id.clone());
+            let pulled: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+            env.storage().persistent().set(&key, &(pulled + gross));
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
+        } else {
+            engagement.released_amount += gross;
+        }
         Self::adjust_escrow(&env, &engagement_id, &engagement.token, -gross);
         let token_client = token::Client::new(&env, &engagement.token);
         if fee > 0 {
@@ -260,10 +276,106 @@ impl HireSettleContract {
         notice_ledgers: u32,
     ) {
         company.require_auth();
-        let mut engagement = Self::get_engagement_internal(&env, &engagement_id);
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
         if engagement.company != company {
             panic!("unauthorized");
         }
+        Self::cancel_retainer_internal(
+            &env,
+            engagement,
+            engagement_id,
+            milestone_index,
+            notice_ledgers,
+        );
+    }
+
+    /// Recruiter cancels an auto-funded retainer (issue #801).
+    pub fn recruiter_cancel_retainer(
+        env: Env,
+        recruiter: Address,
+        engagement_id: String,
+        milestone_index: u32,
+        notice_ledgers: u32,
+    ) {
+        recruiter.require_auth();
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        if !Self::is_authorized_recruiter(&env, &recruiter, &engagement.recruiter) {
+            panic!("{}", ERR_UNAUTHORIZED);
+        }
+        if !Self::is_retainer_auto_funded_internal(&env, &engagement_id) {
+            panic!("RetainerNotAutoFunded");
+        }
+        Self::cancel_retainer_internal(
+            &env,
+            engagement,
+            engagement_id,
+            milestone_index,
+            notice_ledgers,
+        );
+    }
+
+    /// Pool total pulled by retainer claims; `None` if not auto-funded.
+    pub fn get_retainer_auto_funded(env: Env, engagement_id: String) -> Option<i128> {
+        if !Self::is_retainer_auto_funded_internal(&env, &engagement_id) {
+            return None;
+        }
+        Some(
+            env.storage()
+                .persistent()
+                .get(&DataKey4::RetainerAutoFunded(engagement_id))
+                .unwrap_or(0),
+        )
+    }
+
+    pub(crate) fn is_retainer_auto_funded_internal(env: &Env, engagement_id: &String) -> bool {
+        env.storage()
+            .persistent()
+            .has(&DataKey4::RetainerAutoFund(engagement_id.clone()))
+    }
+
+    /// Retainer share carved out of an auto-funded engagement's escrow
+    /// (issue #801); `0` for any other engagement.
+    pub(crate) fn retainer_carve_out_internal(env: &Env, engagement_id: &String) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::RetainerAutoFund(engagement_id.clone()))
+            .unwrap_or(0)
+    }
+
+    /// Retainer share to carve out of a new auto-funded engagement's escrow.
+    ///
+    /// # Panics
+    /// - `"RetainerAutoFundWithoutRetainer"` — no `Retainer` milestone.
+    pub(crate) fn auto_fund_carve_out(total_amount: i128, milestones: &Vec<Milestone>) -> i128 {
+        if !milestones
+            .iter()
+            .any(|m| matches!(m.kind, MilestoneKind::Retainer(_)))
+        {
+            panic!("RetainerAutoFundWithoutRetainer");
+        }
+        Self::retainer_share(total_amount, milestones)
+    }
+
+    /// Sum of one instalment of every `Retainer` milestone at `total_amount`,
+    /// rounded per milestone exactly as `claim_retainer_instalment` does.
+    pub(crate) fn retainer_share(total_amount: i128, milestones: &Vec<Milestone>) -> i128 {
+        let mut share: i128 = 0;
+        for m in milestones.iter() {
+            if matches!(m.kind, MilestoneKind::Retainer(_)) {
+                share += (total_amount * m.payment_percent as i128) / 100;
+            }
+        }
+        share
+    }
+
+    /// Shared body of `cancel_retainer_future` and `recruiter_cancel_retainer`.
+    fn cancel_retainer_internal(
+        env: &Env,
+        mut engagement: Engagement,
+        engagement_id: String,
+        milestone_index: u32,
+        notice_ledgers: u32,
+    ) {
         let mut milestone = Self::get_milestone_or_panic(&engagement, milestone_index);
         if !milestone.kind.is_retainer() {
             panic!("not a retainer milestone");
@@ -281,7 +393,7 @@ impl HireSettleContract {
             .persistent()
             .set(&DataKey::Engagement(engagement_id.clone()), &engagement);
         env.events().publish(
-            (Symbol::new(&env, "retainer_cancelled"), engagement_id),
+            (Symbol::new(env, "retainer_cancelled"), engagement_id),
             (milestone_index, cancel_at),
         );
     }

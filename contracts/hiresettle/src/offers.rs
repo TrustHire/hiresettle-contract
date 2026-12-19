@@ -109,6 +109,8 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .extend_ttl(&key, 100_000, 6_300_000);
+        // Issue #795: list it for discovery until claimed, withdrawn or expired.
+        Self::index_open_offer(&env, &id);
 
         env.events().publish(
             (Symbol::new(&env, "open_offer_created"), id.clone()),
@@ -633,10 +635,14 @@ impl HireSettleContract {
         }
 
         engagement.total_amount = counter.total_amount;
-        for i in 0..engagement.milestones.len() {
-            let mut m = engagement.milestones.get(i).unwrap();
-            m.payment_percent = counter.milestone_percents.get(i).unwrap();
-            engagement.milestones.set(i, m);
+        engagement.milestones = new_milestones;
+        if auto_funded {
+            engagement.released_amount = new_carve_out;
+            let key = DataKey4::RetainerAutoFund(engagement_id.clone());
+            env.storage().persistent().set(&key, &new_carve_out);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
         }
 
         // Issue #756: the retention windows start now, as the engagement does,

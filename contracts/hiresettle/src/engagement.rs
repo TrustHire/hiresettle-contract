@@ -813,6 +813,15 @@ impl HireSettleContract {
             panic!("milestone percentages must sum to 100");
         }
 
+        // Issue #801: auto-funded retainer shares are not escrowed at creation;
+        // each instalment is pulled from the company pool when claimed.
+        let retainer_carve_out: i128 = if config.retainer_auto_fund {
+            Self::auto_fund_carve_out(total_amount, &milestones)
+        } else {
+            0
+        };
+        let escrowed_amount = total_amount - retainer_carve_out;
+
         // Issue #662: persist the opt-in flag; premiums are charged at payout.
         if config.insured {
             env.storage()
@@ -988,7 +997,14 @@ impl HireSettleContract {
             );
         }
         // Issue #578: new engagement escrow locked (pool funds were never in TVL).
-        Self::adjust_escrow(&env, &engagement_id, &token, total_amount);
+        Self::adjust_escrow(&env, &engagement_id, &token, escrowed_amount);
+        if config.retainer_auto_fund {
+            let key = DataKey4::RetainerAutoFund(engagement_id.clone());
+            env.storage().persistent().set(&key, &retainer_carve_out);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
+        }
 
         // Issue #459: escrow the optional recruiter bond alongside the company's funding.
         if let Some(bond_amount) = config.recruiter_bond_amount {
@@ -1046,7 +1062,9 @@ impl HireSettleContract {
             arbiter_weights,
             token,
             total_amount,
-            released_amount: 0,
+            // Issue #801: the carved-out retainer share never enters escrow, so
+            // it counts as settled and every refund path skips it.
+            released_amount: retainer_carve_out,
             job_title,
             metadata_hash: config.metadata_hash,
             created_at_ledger: current_ledger,
@@ -1327,6 +1345,9 @@ impl HireSettleContract {
             .persistent()
             .set(&DataKey::Engagement(engagement_id.clone()), &engagement);
         Self::bump_engagement_ttl(&env, &engagement_id);
+        // Issues #676 / #677 / #795: discard any counter-offer, the open-offer
+        // allowlist and its discovery-index entry.
+        Self::clear_offer_state(&env, &engagement_id);
 
         if open_offer.is_some() {
             env.events().publish(
@@ -1391,6 +1412,9 @@ impl HireSettleContract {
             .persistent()
             .set(&DataKey::Engagement(engagement_id.clone()), &engagement);
         Self::bump_engagement_ttl(&env, &engagement_id);
+        // Issues #676 / #677 / #795: a withdrawn offer leaves no counter-offer,
+        // allowlist or discovery-index entry behind.
+        Self::clear_offer_state(&env, &engagement_id);
         Self::emit_engagement_status_changed(
             &env,
             &engagement_id,
@@ -2749,10 +2773,10 @@ impl HireSettleContract {
             let (address, old_bps) = others.get(i).unwrap();
             let bps = if i + 1 == others.len() {
                 remaining - allocated
-            } else if old_other_bps == 0 {
-                remaining / others.len()
             } else {
-                (remaining * old_bps) / old_other_bps
+                (remaining * old_bps)
+                    .checked_div(old_other_bps)
+                    .unwrap_or_else(|| remaining / others.len())
             };
             allocated += bps;
             splits.push_back((address, bps));

@@ -1146,7 +1146,7 @@ impl HireSettleContract {
         // share (which may have grown via top_up_escrow) and what was already
         // paid — this ensures escrow added after a replacement still reaches
         // the recruiter instead of getting stuck in the contract.
-        let full_share = Self::milestone_gross_amount(&env, &engagement, milestone_index);
+        let full_share = Self::milestone_gross_amount(env, &engagement, milestone_index);
         let payment = full_share - milestone.replacement_paid_out;
         if payment > 0 {
             let effective_bps = Self::payout_fee_bps(env, engagement_id, &engagement);
@@ -1243,7 +1243,7 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .set(&DataKey::Engagement(engagement_id.clone()), &engagement);
-        Self::bump_engagement_ttl(&env, &engagement_id);
+        Self::bump_engagement_ttl(env, engagement_id);
 
         Self::emit_milestone_status_changed(
             env,
