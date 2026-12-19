@@ -787,6 +787,11 @@ pub enum DataKey4 {
     EngagementInsurancePremiums(String, Address),
     /// Issue #662: whether an engagement opted into insurance at creation.
     EngagementInsured(String),
+    /// Issue #762: maximum cumulative insurance payout per company for a
+    /// token. Absent or 0 means unlimited.
+    MaxCoveragePerCompany(Address),
+    /// Issue #762: cumulative insurance claim payouts by (company, token).
+    CompanyInsuranceUsage(Address, Address),
     /// Current owner of `(company, commitment)` (issue #675).
     CandidateOwner(Address, String),
     /// Commitment hash registered by an engagement (issue #675).
