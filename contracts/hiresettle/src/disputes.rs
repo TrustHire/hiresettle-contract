@@ -69,17 +69,19 @@ impl HireSettleContract {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
 
-        if !Self::is_company_disputer(&env, &company, &engagement.company) {
+        if !Self::is_company_disputer(&env, &company, &engagement.company, &engagement_id) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 
         Self::assert_milestone_disputable(&env, &engagement, &engagement_id, milestone_index);
+        let company_party = engagement.company.clone();
         Self::apply_dispute_raised(
             &env,
             &mut engagement,
             &engagement_id,
             milestone_index,
             &company,
+            &company_party,
             &reason,
             &category,
         );
@@ -99,6 +101,135 @@ impl HireSettleContract {
                 ),
                 (milestone_index, company.clone()),
             );
+        }
+    }
+
+    // ----------------------------------------------------------
+    // RECRUITER-INITIATED DISPUTE
+    // ----------------------------------------------------------
+
+    /// Raise a dispute as the recruiter, so that the arbiter panel can decide
+    /// whether the milestone should be paid. Two situations are eligible:
+    ///
+    /// - The milestone is `ProofSubmitted` and the company has left it
+    ///   unconfirmed past the confirm window (`ConfirmWindowNotElapsed`
+    ///   otherwise).
+    /// - The milestone is `Pending` again because an earlier dispute on it was
+    ///   rejected, i.e. it has at least one dispute cycle on record.
+    ///
+    /// From there the flow is the same as a company dispute: the milestone
+    /// becomes `Disputed`, the panel votes, and the result can escalate. The
+    /// per-milestone dispute cycle cap applies, and the raise counts toward the
+    /// recruiter's party dispute stats.
+    ///
+    /// # Caller
+    /// `recruiter`: must be the engagement's recruiter or its registered
+    /// co-signer, and must sign the transaction.
+    ///
+    /// # Panics
+    /// - `"EngagementPaused"`, `"MilestoneOnHold"`, `"ContractPaused"` — frozen.
+    /// - `"ReasonTooLong"` — `reason` is longer than 128 bytes.
+    /// - `"engagement not found"` / `"engagement is not active"` — as for
+    ///   `raise_dispute`.
+    /// - `"unauthorized"` — caller is neither the recruiter nor its co-signer.
+    /// - `"RetainerNotDisputable"` — the milestone is a retainer.
+    /// - `"ConfirmWindowNotElapsed"` — `ProofSubmitted` and the confirm window
+    ///   has not yet passed since `proof_submitted_at`.
+    /// - `"can only dispute a submitted proof"` — the milestone is `Disputed`,
+    ///   or is `Pending` without a rejected dispute on record.
+    /// - `"MaxDisputeCyclesReached"` — the milestone hit its dispute cycle cap.
+    ///
+    /// # Events
+    /// Same as `raise_dispute`, with category `Other`.
+    pub fn raise_recruiter_dispute(
+        env: Env,
+        recruiter: Address,
+        engagement_id: String,
+        milestone_index: u32,
+        reason: String,
+    ) {
+        Self::assert_engagement_not_paused(&env, &engagement_id);
+        Self::assert_function_not_paused(&env, FN_RAISE_DISPUTE);
+        Self::assert_milestone_not_on_hold(&env, &engagement_id, milestone_index);
+        recruiter.require_auth();
+
+        if reason.len() > 128 {
+            panic!("ReasonTooLong");
+        }
+
+        let mut engagement = Self::get_engagement_internal(&env, &engagement_id);
+
+        if engagement.status != EngagementStatus::Active {
+            panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
+        }
+
+        if !Self::is_authorized_recruiter(&env, &recruiter, &engagement.recruiter) {
+            panic!("{}", ERR_UNAUTHORIZED);
+        }
+
+        Self::assert_milestone_recruiter_disputable(
+            &env,
+            &engagement,
+            &engagement_id,
+            milestone_index,
+        );
+        let recruiter_party = engagement.recruiter.clone();
+        Self::apply_dispute_raised(
+            &env,
+            &mut engagement,
+            &engagement_id,
+            milestone_index,
+            &recruiter,
+            &recruiter_party,
+            &reason,
+            &DisputeCategory::Other,
+        );
+
+        engagement.last_activity_ledger = env.ledger().sequence();
+        env.storage()
+            .persistent()
+            .set(&DataKey::Engagement(engagement_id.clone()), &engagement);
+        Self::bump_engagement_ttl(&env, &engagement_id);
+    }
+
+    /// Panic unless the recruiter may dispute `milestone_index` right now. See
+    /// [`Self::raise_recruiter_dispute`] for the eligible states.
+    fn assert_milestone_recruiter_disputable(
+        env: &Env,
+        engagement: &Engagement,
+        engagement_id: &String,
+        milestone_index: u32,
+    ) {
+        let milestone = Self::get_milestone_or_panic(engagement, milestone_index);
+
+        if matches!(&milestone.kind, MilestoneKind::Retainer(_)) {
+            panic!("RetainerNotDisputable");
+        }
+
+        match milestone.status {
+            MilestoneStatus::ProofSubmitted => {
+                let window: u32 = env
+                    .storage()
+                    .instance()
+                    .get(&DataKey::Config(ConfigKey::ConfirmWindow))
+                    .unwrap_or(DEFAULT_CONFIRM_WINDOW_LEDGERS);
+                if env.ledger().sequence() <= milestone.proof_submitted_at + window {
+                    panic!("ConfirmWindowNotElapsed");
+                }
+            }
+            MilestoneStatus::Pending => {
+                // Pending with a dispute cycle on record means an earlier
+                // dispute was rejected back to Pending.
+                if Self::get_dispute_cycles(
+                    env.clone(),
+                    engagement_id.clone(),
+                    milestone_index,
+                ) == 0
+                {
+                    panic!("can only dispute a submitted proof");
+                }
+            }
+            _ => panic!("can only dispute a submitted proof"),
         }
     }
 
@@ -218,7 +349,7 @@ impl HireSettleContract {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
 
-        if !Self::is_company_disputer(&env, &company, &engagement.company) {
+        if !Self::is_company_disputer(&env, &company, &engagement.company, &engagement_id) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 
@@ -233,6 +364,7 @@ impl HireSettleContract {
             Self::assert_milestone_disputable(&env, &engagement, &engagement_id, idx);
         }
 
+        let company_party = engagement.company.clone();
         for i in 0..milestone_indices.len() {
             let idx = milestone_indices.get(i).unwrap();
             Self::apply_dispute_raised(
@@ -241,6 +373,7 @@ impl HireSettleContract {
                 &engagement_id,
                 idx,
                 &company,
+                &company_party,
                 &reason,
                 &category,
             );
@@ -292,12 +425,16 @@ impl HireSettleContract {
     /// raise ledger, update arbiter stats and the dispute timeline, and emit
     /// `milestone_status_changed` + `dispute_raised`. Only mutates the
     /// in-memory `engagement`; the caller persists it.
+    ///
+    /// `disputer` is the address that raised the dispute (for the timeline);
+    /// `stats_party` is the party whose dispute counter is incremented.
     fn apply_dispute_raised(
         env: &Env,
         engagement: &mut Engagement,
         engagement_id: &String,
         milestone_index: u32,
-        company: &Address,
+        disputer: &Address,
+        stats_party: &Address,
         reason: &String,
         category: &DisputeCategory,
     ) {
@@ -330,7 +467,7 @@ impl HireSettleContract {
             env,
             engagement_id,
             milestone_index,
-            company,
+            disputer,
             reason,
             category,
         );
@@ -362,8 +499,8 @@ impl HireSettleContract {
             (milestone_index, reason.clone(), category.clone()),
         );
 
-        // Issue #581: count the newly raised dispute against the company.
-        Self::record_dispute_raised_party(env, &engagement.company);
+        // Issue #581: count the newly raised dispute against the raising party.
+        Self::record_dispute_raised_party(env, stats_party);
         // Issue #659: maintain the category index on raise. Resolution paths
         // deliberately leave this index untouched.
         Self::record_dispute_category(env, engagement_id, milestone_index);
@@ -712,7 +849,8 @@ impl HireSettleContract {
             panic!("EvidenceWindowClosed");
         }
 
-        let company_side = Self::is_company_disputer(&env, &party, &engagement.company);
+        let company_side =
+            Self::is_company_disputer(&env, &party, &engagement.company, &engagement_id);
         let recruiter_side = Self::is_authorized_recruiter(&env, &party, &engagement.recruiter);
         if !company_side && !recruiter_side {
             panic!("{}", ERR_UNAUTHORIZED);
@@ -868,11 +1006,11 @@ impl HireSettleContract {
         }
     }
 
-    /// Count a newly raised dispute against the raising company.
-    pub(crate) fn record_dispute_raised_party(env: &Env, company: &Address) {
-        let mut stats = Self::load_party_dispute_stats(env, company);
+    /// Count a newly raised dispute against the party that raised it.
+    pub(crate) fn record_dispute_raised_party(env: &Env, party: &Address) {
+        let mut stats = Self::load_party_dispute_stats(env, party);
         stats.disputes_raised = stats.disputes_raised.saturating_add(1);
-        Self::store_party_dispute_stats(env, company, &stats);
+        Self::store_party_dispute_stats(env, party, &stats);
     }
 
     /// Count an escalation against every party to the engagement.

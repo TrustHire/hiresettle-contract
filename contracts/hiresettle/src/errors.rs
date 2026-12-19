@@ -192,7 +192,7 @@
 //! | `NoShowDisabled` | — | `milestones::trigger_no_show` | 1 |
 //! | `NoStrayTokens` | — | `invariants::execute_stray_token_recovery` | 1 |
 //! | `NoStreamedPayout` | — | `milestones::claim_streamed_payout` | 1 |
-//! | `NoteHashTooLong` | — | `milestones::confirm_milestone_with_note` | 1 |
+//! | `NoteHashTooLong` | — | `milestones::confirm_milestone_with_note`, `timeline::add_engagement_note` | 2 |
 //! | `NotInPool` | — | `arbiter_pool::remove_arbiter_pool_member`, `arbiter_pool::set_arbiter_specializations`, `arbiter_pool::suspend_arbiter_pool_member`, `arbiter_pool::unsuspend_arbiter_pool_member` | 4 |
 //! | `NotRated` | — | `ratings::respond_to_rating` | 1 |
 //! | `NotVoted` | — | `disputes::change_arbiter_vote` | 3 |

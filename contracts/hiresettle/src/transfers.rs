@@ -1,4 +1,4 @@
-use soroban_sdk::{contractimpl, Address, Env, String, Symbol};
+use soroban_sdk::{contractimpl, Address, Env, String, Symbol, Vec};
 use crate::*;
 
 #[contractimpl]
@@ -79,6 +79,14 @@ impl HireSettleContract {
     /// Cancellation, top-ups, transfers and amendments stay company-only.
     /// Only the company address itself may manage its members.
     ///
+    /// `expires_at_ledger` is the first ledger at which the membership no
+    /// longer applies (issue #781); `0` means no expiry. Re-adding a member
+    /// overwrites the role, the expiry and the scope.
+    ///
+    /// `engagement_ids` restricts the member to the listed engagements
+    /// (issue #779). `None` keeps company-wide access; `Some` must hold
+    /// between 1 and `MAX_COMPANY_MEMBER_SCOPE` IDs.
+    ///
     /// # Events
     /// `("company_member_added", company)` with `(member, role)`.
     pub fn add_company_member(
@@ -86,13 +94,36 @@ impl HireSettleContract {
         company: Address,
         member: Address,
         role: CompanyMemberRole,
+        expires_at_ledger: u32,
+        engagement_ids: Option<Vec<String>>,
     ) {
         company.require_auth();
         let key = DataKey::Config(ConfigKey::CompanyMember(company.clone(), member.clone()));
-        env.storage().persistent().set(&key, &role);
+        let scope_key = DataKey::Config(ConfigKey::CompanyMemberScope(
+            company.clone(),
+            member.clone(),
+        ));
+        env.storage()
+            .persistent()
+            .set(&key, &(role.clone(), expires_at_ledger));
         env.storage()
             .persistent()
             .extend_ttl(&key, 100_000, 6_300_000);
+        match engagement_ids {
+            Some(ids) => {
+                if ids.is_empty() {
+                    panic!("EmptyMemberScope");
+                }
+                if ids.len() > MAX_COMPANY_MEMBER_SCOPE {
+                    panic!("MemberScopeTooLarge");
+                }
+                env.storage().persistent().set(&scope_key, &ids);
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&scope_key, 100_000, 6_300_000);
+            }
+            None => env.storage().persistent().remove(&scope_key),
+        }
         env.events().publish(
             (Symbol::new(&env, "company_member_added"), company),
             (member, role),
@@ -109,6 +140,9 @@ impl HireSettleContract {
         company.require_auth();
         env.storage().persistent().remove(&DataKey::Config(
             ConfigKey::CompanyMember(company.clone(), member.clone()),
+        ));
+        env.storage().persistent().remove(&DataKey::Config(
+            ConfigKey::CompanyMemberScope(company.clone(), member.clone()),
         ));
         env.events().publish(
             (Symbol::new(&env, "company_member_removed"), company),
@@ -175,7 +209,7 @@ impl HireSettleContract {
     }
 
     /// Return the team role of `member` under `company`, or `None` if the
-    /// address is not a member.
+    /// address is not a member or its membership has expired.
     pub fn get_company_member_role(
         env: Env,
         company: Address,
@@ -184,15 +218,52 @@ impl HireSettleContract {
         Self::company_member_role(&env, &company, &member)
     }
 
-    /// Internal helper: the team role of `member` under `company`, if any.
+    /// Return the engagement IDs a team member is limited to (issue #779), or
+    /// `None` if the member has company-wide access or is not a member.
+    pub fn get_company_member_scope(
+        env: Env,
+        company: Address,
+        member: Address,
+    ) -> Option<Vec<String>> {
+        env.storage().persistent().get(&DataKey::Config(
+            ConfigKey::CompanyMemberScope(company, member),
+        ))
+    }
+
+    /// Internal helper: whether `member` may act on `engagement_id` under
+    /// `company`. Unscoped members pass for every engagement.
+    pub(crate) fn company_member_in_scope(
+        env: &Env,
+        company: &Address,
+        member: &Address,
+        engagement_id: &String,
+    ) -> bool {
+        let scope: Option<Vec<String>> = env.storage().persistent().get(&DataKey::Config(
+            ConfigKey::CompanyMemberScope(company.clone(), member.clone()),
+        ));
+        match scope {
+            Some(ids) => ids.contains(engagement_id),
+            None => true,
+        }
+    }
+
+    /// Internal helper: the active team role of `member` under `company`.
+    /// An expired membership (`env.ledger().sequence() >= expires_at_ledger`,
+    /// with `0` meaning no expiry) is treated as absent.
     pub(crate) fn company_member_role(
         env: &Env,
         company: &Address,
         member: &Address,
     ) -> Option<CompanyMemberRole> {
-        env.storage().persistent().get(&DataKey::Config(
-            ConfigKey::CompanyMember(company.clone(), member.clone()),
-        ))
+        let (role, expires_at_ledger): (CompanyMemberRole, u32) =
+            env.storage().persistent().get(&DataKey::Config(
+                ConfigKey::CompanyMember(company.clone(), member.clone()),
+            ))?;
+        if expires_at_ledger == 0 || env.ledger().sequence() < expires_at_ledger {
+            Some(role)
+        } else {
+            None
+        }
     }
 
     /// Whether `caller` may confirm milestones: the company itself, its
@@ -201,6 +272,7 @@ impl HireSettleContract {
         env: &Env,
         caller: &Address,
         engagement_company: &Address,
+        engagement_id: &String,
     ) -> bool {
         if Self::is_authorized_company(env, caller, engagement_company) {
             return true;
@@ -208,15 +280,17 @@ impl HireSettleContract {
         matches!(
             Self::company_member_role(env, engagement_company, caller),
             Some(CompanyMemberRole::Confirmer)
-        )
+        ) && Self::company_member_in_scope(env, engagement_company, caller, engagement_id)
     }
 
     /// Whether `caller` may dispute milestones: the company itself, its
-    /// co-signer (full rights), or a team member with the `Disputer` role.
+    /// co-signer (full rights), or a team member with the `Disputer` role
+    /// whose scope (if any) includes `engagement_id`.
     pub(crate) fn is_company_disputer(
         env: &Env,
         caller: &Address,
         engagement_company: &Address,
+        engagement_id: &String,
     ) -> bool {
         if Self::is_authorized_company(env, caller, engagement_company) {
             return true;
@@ -224,7 +298,7 @@ impl HireSettleContract {
         matches!(
             Self::company_member_role(env, engagement_company, caller),
             Some(CompanyMemberRole::Disputer)
-        )
+        ) && Self::company_member_in_scope(env, engagement_company, caller, engagement_id)
     }
 
     // ----------------------------------------------------------

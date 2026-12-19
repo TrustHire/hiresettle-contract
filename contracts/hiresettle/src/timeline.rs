@@ -56,8 +56,9 @@ impl HireSettleContract {
     /// and engagement status transitions.
     ///
     /// Built at read time by merging `get_split_amendment_log`,
-    /// `get_replacement_record`, `get_dispute_history` and
-    /// `get_status_history`, so it always agrees with those queries. Entries
+    /// `get_replacement_record`, `get_dispute_history`,
+    /// `get_status_history` and `get_engagement_notes`, so it always agrees
+    /// with those queries. Entries
     /// are sorted by ledger; entries on the same ledger are ordered by
     /// [`TimelineKind`] declaration order, and entries of the same kind keep
     /// their order in the underlying history. `source_index` locates each
@@ -104,6 +105,106 @@ impl HireSettleContract {
             engagement_id,
             replacement_index,
         ))
+    }
+
+    /// Append a note hash to an engagement's notes log (issue #778). The log
+    /// is append-only and FIFO-capped at `MAX_ENGAGEMENT_NOTES`: once full,
+    /// the oldest note is evicted.
+    ///
+    /// Allowed callers are the company or its co-signer, the recruiter or its
+    /// co-signer, the co-recruiter, a company team member whose scope covers
+    /// the engagement, and the engagement's arbiters.
+    ///
+    /// # Panics
+    /// - `"InvalidNoteHash"` — `note_hash` is empty.
+    /// - `"NoteHashTooLong"` — `note_hash` exceeds the max proof hash length.
+    /// - `"unauthorized"` — caller is not one of the parties above.
+    ///
+    /// Emits `("engagement_note_added", engagement_id)` with `(author, note_hash)`.
+    pub fn add_engagement_note(
+        env: Env,
+        caller: Address,
+        engagement_id: String,
+        note_hash: String,
+    ) {
+        if note_hash.is_empty() {
+            panic!("InvalidNoteHash");
+        }
+        if note_hash.len() > Self::get_max_proof_hash_length_internal(&env) {
+            panic!("NoteHashTooLong");
+        }
+        Self::assert_not_paused(&env);
+        Self::assert_engagement_not_paused(&env, &engagement_id);
+        caller.require_auth();
+
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        if !Self::is_engagement_note_writer(&env, &caller, &engagement) {
+            panic!("unauthorized");
+        }
+
+        let key = DataKey4::EngagementNotes(engagement_id.clone());
+        let mut log: Vec<EngagementNote> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        log.push_back(EngagementNote {
+            author: caller.clone(),
+            note_hash: note_hash.clone(),
+            ledger: env.ledger().sequence(),
+        });
+        while log.len() > MAX_ENGAGEMENT_NOTES {
+            log.pop_front();
+        }
+        env.storage().persistent().set(&key, &log);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+
+        env.events().publish(
+            (Symbol::new(&env, "engagement_note_added"), engagement_id),
+            (caller, note_hash),
+        );
+    }
+
+    /// Return one page of an engagement's notes, oldest first (issue #778).
+    /// `page` is 0-indexed. A `page_size` of 0, a page past the end, or an
+    /// engagement with no notes returns an empty vec.
+    pub fn get_engagement_notes(
+        env: Env,
+        engagement_id: String,
+        page: u32,
+        page_size: u32,
+    ) -> Vec<EngagementNote> {
+        let log: Vec<EngagementNote> = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::EngagementNotes(engagement_id))
+            .unwrap_or_else(|| Vec::new(&env));
+
+        let total = log.len();
+        let start = page.saturating_mul(page_size);
+        if page_size == 0 || start >= total {
+            return Vec::new(&env);
+        }
+        let end = start.saturating_add(page_size).min(total);
+        let mut result = Vec::new(&env);
+        for i in start..end {
+            result.push_back(log.get(i).unwrap());
+        }
+        result
+    }
+
+    /// Whether `caller` may add a note to `engagement`: the company or its
+    /// co-signer, the recruiter or its co-signer, the co-recruiter, a company
+    /// team member in scope for the engagement, or one of its arbiters.
+    fn is_engagement_note_writer(env: &Env, caller: &Address, engagement: &Engagement) -> bool {
+        Self::is_authorized_company(env, caller, &engagement.company)
+            || Self::is_authorized_recruiter(env, caller, &engagement.recruiter)
+            || engagement.co_recruiter.as_ref() == Some(caller)
+            || (Self::company_member_role(env, &engagement.company, caller).is_some()
+                && Self::company_member_in_scope(env, &engagement.company, caller, &engagement.id))
+            || engagement.arbiters.contains(caller)
     }
 
     /// Return every dispute raised on an engagement, oldest first, including
@@ -275,6 +376,22 @@ impl HireSettleContract {
                 milestone_index: None,
                 actor: s.actor,
                 ledger: s.ledger,
+                source_index: i,
+            });
+        }
+
+        let notes: Vec<EngagementNote> = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::EngagementNotes(engagement_id.clone()))
+            .unwrap_or_else(|| Vec::new(env));
+        for i in 0..notes.len() {
+            let n = notes.get(i).unwrap();
+            entries.push_back(TimelineEntry {
+                kind: TimelineKind::Note,
+                milestone_index: None,
+                actor: Some(n.author),
+                ledger: n.ledger,
                 source_index: i,
             });
         }

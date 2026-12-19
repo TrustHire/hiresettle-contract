@@ -899,7 +899,7 @@ impl HireSettleContract {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
 
-        if !Self::is_company_confirmer(&env, &company, &engagement.company) {
+        if !Self::is_company_confirmer(&env, &company, &engagement.company, &engagement_id) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
         Self::assert_member_confirm_cap(&env, &company, &engagement, milestone_index);
@@ -1923,7 +1923,7 @@ impl HireSettleContract {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
 
-        if !Self::is_company_confirmer(&env, &company, &engagement.company) {
+        if !Self::is_company_confirmer(&env, &company, &engagement.company, &engagement_id) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 

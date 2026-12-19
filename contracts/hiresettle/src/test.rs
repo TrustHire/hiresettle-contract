@@ -11081,6 +11081,125 @@ fn test_status_history_records_completion() {
 }
 
 // ============================================================
+// ISSUE #778 — APPEND-ONLY ENGAGEMENT NOTES LOG
+// ============================================================
+
+#[test]
+fn test_engagement_notes_paginate_and_appear_in_timeline() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eng_id = String::from_str(&env, "ENG-NOTE-PAGE");
+    create_standard_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-NOTE-PAGE",
+    );
+
+    client.add_engagement_note(&company, &eng_id, &String::from_str(&env, "ipfs://n1"));
+    client.add_engagement_note(&recruiter, &eng_id, &String::from_str(&env, "ipfs://n2"));
+    client.add_engagement_note(&arbiter, &eng_id, &String::from_str(&env, "ipfs://n3"));
+
+    let all = client.get_engagement_notes(&eng_id, &0, &10);
+    assert_eq!(all.len(), 3);
+    assert_eq!(all.get(0).unwrap().author, company);
+    assert_eq!(all.get(1).unwrap().author, recruiter);
+    assert_eq!(all.get(2).unwrap().note_hash, String::from_str(&env, "ipfs://n3"));
+
+    let page = client.get_engagement_notes(&eng_id, &1, &2);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page.get(0).unwrap(), all.get(2).unwrap());
+    assert_eq!(client.get_engagement_notes(&eng_id, &0, &0).len(), 0);
+    assert_eq!(client.get_engagement_notes(&eng_id, &2, &2).len(), 0);
+
+    let timeline = client.get_engagement_timeline(&eng_id, &0, &100);
+    let mut note_count = 0;
+    for entry in timeline.iter() {
+        if entry.kind == TimelineKind::Note {
+            note_count += 1;
+        }
+    }
+    assert_eq!(note_count, 3);
+    assert_eq!(timeline.len(), 3);
+    assert_eq!(
+        timeline.get(1).unwrap(),
+        timeline_entry(
+            TimelineKind::Note,
+            None,
+            Some(recruiter.clone()),
+            all.get(1).unwrap().ledger,
+            1,
+        )
+    );
+}
+
+#[test]
+fn test_engagement_notes_fifo_cap() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eng_id = String::from_str(&env, "ENG-NOTE-FIFO");
+    create_standard_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-NOTE-FIFO",
+    );
+
+    for i in 0..(MAX_ENGAGEMENT_NOTES + 1) {
+        let hash = String::from_str(&env, &std::format!("ipfs://note-{}", i));
+        client.add_engagement_note(&company, &eng_id, &hash);
+    }
+
+    let notes = client.get_engagement_notes(&eng_id, &0, &MAX_ENGAGEMENT_NOTES);
+    assert_eq!(notes.len(), MAX_ENGAGEMENT_NOTES);
+    assert_eq!(
+        notes.get(0).unwrap().note_hash,
+        String::from_str(&env, "ipfs://note-1")
+    );
+}
+
+#[test]
+#[should_panic(expected = "InvalidNoteHash")]
+fn test_engagement_note_rejects_empty_hash() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    create_standard_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-NOTE-EMPTY",
+    );
+    client.add_engagement_note(
+        &company,
+        &String::from_str(&env, "ENG-NOTE-EMPTY"),
+        &String::from_str(&env, ""),
+    );
+}
+
+#[test]
+#[should_panic(expected = "NoteHashTooLong")]
+fn test_engagement_note_rejects_overlong_hash() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    create_standard_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-NOTE-LONG",
+    );
+    let long = "a".repeat((MAX_PROOF_HASH_LENGTH + 1) as usize);
+    client.add_engagement_note(
+        &company,
+        &String::from_str(&env, "ENG-NOTE-LONG"),
+        &String::from_str(&env, &long),
+    );
+}
+
+#[test]
+#[should_panic(expected = "unauthorized")]
+fn test_engagement_note_rejects_outsider() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    create_standard_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-NOTE-OUT",
+    );
+    let outsider = Address::generate(&env);
+    client.add_engagement_note(
+        &outsider,
+        &String::from_str(&env, "ENG-NOTE-OUT"),
+        &String::from_str(&env, "ipfs://x"),
+    );
+}
+
+// ============================================================
 // ISSUE #505 — FEE-TIER SNAPSHOT MODE
 // ============================================================
 
@@ -14456,7 +14575,7 @@ fn test_company_confirmer_member_can_confirm_until_removed() {
         &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-TEAM", default_config(&env),
     );
 
-    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer);
+    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer, &0, &None);
     assert_eq!(
         client.get_company_member_role(&company, &member),
         Some(CompanyMemberRole::Confirmer)
@@ -14467,6 +14586,38 @@ fn test_company_confirmer_member_can_confirm_until_removed() {
 
     client.remove_company_member(&company, &member);
     assert_eq!(client.get_company_member_role(&company, &member), None);
+}
+
+/// Issue #781: a membership with `expires_at_ledger` stops applying at that
+/// ledger, `0` never expires, and re-adding a member resets the expiry.
+#[test]
+fn test_company_member_role_expires_and_readd_resets() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let member = Address::generate(&env);
+    let forever = Address::generate(&env);
+
+    let now = env.ledger().sequence();
+    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer, &(now + 100), &None);
+    client.add_company_member(&company, &forever, &CompanyMemberRole::Disputer, &0, &None);
+
+    assert_eq!(
+        client.get_company_member_role(&company, &member),
+        Some(CompanyMemberRole::Confirmer)
+    );
+    advance_ledger(&env, 100);
+    assert_eq!(client.get_company_member_role(&company, &member), None);
+    assert_eq!(
+        client.get_company_member_role(&company, &forever),
+        Some(CompanyMemberRole::Disputer)
+    );
+
+    // Re-adding resets the expiry.
+    client.add_company_member(&company, &member, &CompanyMemberRole::Confirmer, &0, &None);
+    assert_eq!(
+        client.get_company_member_role(&company, &member),
+        Some(CompanyMemberRole::Confirmer)
+    );
 }
 
 /// A `Disputer` cannot confirm milestones.
@@ -14480,7 +14631,7 @@ fn test_company_disputer_member_cannot_confirm() {
         &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-TEAM-D", default_config(&env),
     );
 
-    client.add_company_member(&company, &member, &CompanyMemberRole::Disputer);
+    client.add_company_member(&company, &member, &CompanyMemberRole::Disputer, &0, &None);
     client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://p"));
     client.raise_dispute(&member, &eng_id, &0, &String::from_str(&env, "dispute") , &DisputeCategory::ProofInvalid);
     assert!(has_event(&env, "dispute_raised_by_member"));
