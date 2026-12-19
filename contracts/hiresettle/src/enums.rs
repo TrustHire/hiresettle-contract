@@ -274,6 +274,10 @@ pub enum ConfigKey {
     /// Per-token maximum allowed outflow in stroops (issue #690); an absent
     /// entry means unlimited (no breaker).
     TokenOutflowLimits,
+    /// Ledgers after a dispute is raised within which the recruiter must
+    /// attach evidence, before the company may claim a default judgment
+    /// (issue #775). `0` (the default) disables `claim_default_judgment`.
+    DisputeResponseLedgers,
 }
 
 /// Role of a company team member (issue #575): which company-gated actions
@@ -710,6 +714,9 @@ pub enum DataKey3 {
     /// Commitment submitted for an engagement's Placement milestone, keyed by
     /// `(engagement_id, milestone_index)` (issue #573).
     CandidateCommitment(String, u32),
+    /// Side the arbiter panel's majority backed when a dispute was escalated
+    /// (`true` = recruiter). Absent on a tie (issue #772).
+    EscalatedMajority(String, u32),
     /// Written-review hash anchored by `rate_recruiter_with_review`, keyed by
     /// engagement (issue #595). Value is `(stars, review_hash)`.
     EngagementReview(String),

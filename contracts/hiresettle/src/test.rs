@@ -13502,6 +13502,118 @@ fn test_missed_vote_deadline_lowers_selection_weight() {
 }
 
 // ============================================================
+// #775 — default judgment when the recruiter never responds
+// ============================================================
+
+#[test]
+fn test_dispute_response_ledgers_defaults_to_disabled_and_is_admin_settable() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    assert_eq!(client.get_dispute_response_ledgers(), 0);
+    client.set_dispute_response_ledgers(&company, &500);
+    assert!(has_event(&env, "dispute_response_ledgers_set"));
+    assert_eq!(client.get_dispute_response_ledgers(), 500);
+    client.set_dispute_response_ledgers(&company, &0);
+    assert_eq!(client.get_dispute_response_ledgers(), 0);
+}
+
+#[test]
+#[should_panic(expected = "DefaultJudgmentDisabled")]
+fn test_claim_default_judgment_panics_when_disabled() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let (eng_id, ..) = vote_deadline_dispute(
+        &env, &client, &token_id, &company, &recruiter, "DJ-OFF", false,
+    );
+    advance_ledger(&env, VOTE_DEADLINE + 1);
+    client.claim_default_judgment(&company, &eng_id, &0);
+}
+
+#[test]
+#[should_panic(expected = "ResponseWindowOpen")]
+fn test_claim_default_judgment_panics_before_response_window() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let (eng_id, ..) = vote_deadline_dispute(
+        &env, &client, &token_id, &company, &recruiter, "DJ-EARLY", false,
+    );
+    client.set_dispute_response_ledgers(&company, &VOTE_DEADLINE);
+    // Exactly at `raised_at + response` the window has not passed yet.
+    advance_ledger(&env, VOTE_DEADLINE);
+    client.claim_default_judgment(&company, &eng_id, &0);
+}
+
+#[test]
+fn test_claim_default_judgment_rejects_milestone_after_response_window() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let (eng_id, ..) = vote_deadline_dispute(
+        &env, &client, &token_id, &company, &recruiter, "DJ-WIN", false,
+    );
+    client.set_dispute_response_ledgers(&company, &VOTE_DEADLINE);
+    advance_ledger(&env, VOTE_DEADLINE + 1);
+    client.claim_default_judgment(&company, &eng_id, &0);
+
+    assert!(has_event(&env, "default_judgment_claimed"));
+    // Same outcome as a rejection by vote: proof cleared, nothing paid out.
+    let milestone = client.get_milestone(&eng_id, &0);
+    assert_eq!(milestone.status, MilestoneStatus::Pending);
+    assert_eq!(milestone.proof_hash, String::from_str(&env, ""));
+    assert_eq!(client.get_engagement(&eng_id).released_amount, 0);
+}
+
+#[test]
+#[should_panic(expected = "RecruiterEvidenceAttached")]
+fn test_claim_default_judgment_blocked_by_recruiter_evidence() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let (eng_id, ..) = vote_deadline_dispute(
+        &env, &client, &token_id, &company, &recruiter, "DJ-EVID", false,
+    );
+    client.set_evidence_window(&company, &500);
+    client.set_dispute_response_ledgers(&company, &VOTE_DEADLINE);
+    client.attach_dispute_evidence(
+        &recruiter,
+        &eng_id,
+        &0,
+        &String::from_str(&env, "ipfs://defence"),
+    );
+    advance_ledger(&env, VOTE_DEADLINE + 1);
+    client.claim_default_judgment(&company, &eng_id, &0);
+}
+
+#[test]
+fn test_default_judgment_forfeits_recruiter_bond_like_a_rejection() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let bond = 10_000_000i128;
+    let mut config = default_config();
+    config.recruiter_bond_amount = Some(bond);
+    let eng_id = String::from_str(&env, "DJ-BOND");
+    client.create_engagement(
+        &eng_id,
+        &company,
+        &recruiter,
+        &single_arbiter(&env, &arbiter),
+        &token_id,
+        &100_000_000,
+        &String::from_str(&env, "Engineer"),
+        &build_milestones(&env),
+        &vec![&env, 30u32],
+        &config,
+    );
+    client.set_dispute_response_ledgers(&company, &VOTE_DEADLINE);
+    submit_and_dispute(&env, &client, &company, &recruiter, &eng_id);
+    advance_ledger(&env, VOTE_DEADLINE + 1);
+    client.claim_default_judgment(&company, &eng_id, &0);
+
+    // The rejection marks the bond, so cancelling forfeits it at the
+    // configured bps (100 % by default) to the company.
+    client.cancel_engagement(&company, &recruiter, &eng_id);
+    assert_eq!(client.get_recruiter_bond(&eng_id), Some((bond, true)));
+}
+
+// ============================================================
 // CONFIG CHANGE PROPOSALS (CO-SIGNED ADMIN FUNCTIONS)
 // ============================================================
 
