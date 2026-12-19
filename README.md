@@ -166,7 +166,7 @@ stellar contract invoke --id "$CONTRACT" --source company --network testnet \
     "bundle_id":null,"fund_from_pool":false,"snapshot_fee_tier":false,
     "co_recruiter_bond_amount":null,"pull_payouts":false,
     "require_recruiter_acceptance":false,"end_ledger":null,
-    "placement_oracle":null,"external_ref":null}'
+    "placement_oracles":[],"oracle_quorum":0,"external_ref":null}'
 ```
 
 This call transfers 100 XLM from the company to the contract. The contract sets each milestone's `valid_after_ledger` and `status` itself, so pass `0`, `""` and the starting status shown in the command. `recruiter_split_bps: 10000` sends the whole payout to the recruiter because there is no co-recruiter.
@@ -290,10 +290,14 @@ rate_recruiter ◄── Completed ◄── confirm_milestone(1) ◄── subm
 - **Splitting a fee between two recruiters?** Set `co_recruiter` and `recruiter_split_bps` in the config (see [Key Features](#key-features)).
 - **A call panicked?** Find the message in [Errors](#errors).
 - **Building an indexer or UI?** See [Events](#events) and [Which query do I call?](#which-query-do-i-call).
+- **Pausing one entry point, or requiring cosigner approval for admin setters?** See [Per-Function Pause and Sensitive Functions](#per-function-pause-and-sensitive-functions).
+- **Letting another address pause, set fees, or manage the arbiter pool?** See [Role-Based Admin](#role-based-admin-pauser-fee-manager-arbiter-pool-manager).
+- **Changing the platform fee with a delay, so payers see it coming?** See [Scheduled Platform Fee Changes (#541)](#scheduled-platform-fee-changes-541).
 - **Paying a recruiter in another token?** See [Recruiter Payout Tokens and the Swap Adapter (#458)](#recruiter-payout-tokens-and-the-swap-adapter-458).
 - **Vesting payouts over time?** See [Streamed Milestone Payouts (#466)](#streamed-milestone-payouts-466).
 - **Capping how many engagements a recruiter holds?** See [Recruiter Active-Engagement Caps (#482)](#recruiter-active-engagement-caps-482).
 - **Shortening proof cooldowns for well-rated recruiters?** See [Rating-Based Proof Cooldown Discount (#470)](#rating-based-proof-cooldown-discount-470).
+- **Cancelling a pending contract upgrade, or delaying re-proposal of a rejected split amendment?** See [Contract Upgrades](#contract-upgrades) and [Amendment Re-proposal Cooldown](#amendment-re-proposal-cooldown).
 
 ---
 
@@ -500,6 +504,7 @@ Each milestone transitions through the following states. For `Retention` milesto
 | **Unlock progress query**         | `get_unlock_progress()` returns `(unlocked_count, total)` — how many milestones are past `Locked` status.                                                                                                                                                             |
 | **Cosigners**                     | A company or recruiter can register a secondary [cosigner](#cosigners) address equally authorized to act on its behalf, without sharing the primary key.                                                                                                              |
 | **Emergency M-of-N pause**        | Admin configures an emergency signer set (M-of-N) that can pause the contract or individual engagements without admin approval. See [Emergency Multi-Sig Pause](#emergency-multi-sig-pause-474).                                                                      |
+| **Emergency signer rotation**     | Emergency signers replace a member by M-of-N vote, or a signer replaces its own key via `rotate_emergency_signer`. See [Emergency Signer Rotation](#emergency-signer-rotation).                                                                                  |
 | **Dispute cycle cap**             | Admin sets a maximum number of dispute cycles per milestone. When reached, escalation becomes instant. Default: unlimited. See [Dispute Cycle Cap](#dispute-cycle-cap-481).                                                                                           |
 | **Per-engagement dispute window** | Company and recruiter can agree on a custom dispute window (overriding the global default) for a specific engagement. See [Per-Engagement Dispute Window Override](#per-engagement-dispute-window-override-469).                                                      |
 
@@ -961,6 +966,89 @@ client.remove_token_platform_fee(&admin, &usdc);
 assert_eq!(client.get_token_platform_fee(&usdc), None);
 ```
 
+### Scheduled Platform Fee Changes (#541)
+
+A platform-fee change can be scheduled so that it takes effect only after a
+delay. Parties funding an engagement can see the new rate before it is charged.
+The delay is set in ledgers by the admin. It defaults to `0`, which keeps
+`set_platform_fee` immediate.
+
+| Function                                                  | Caller               | Purpose                                                                                                                                                                                             | Panics                                                    |
+| --------------------------------------------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `schedule_platform_fee(caller, bps, treasury)`            | Fee manager or admin | Store a pending change that applies at `effective_after_ledger = current ledger + delay`. Replaces any pending change. Not subject to the config-cosigner gate.                                      | `ContractPaused`, `NoAdmin`, `unauthorized`, `FeeTooHigh` |
+| `apply_scheduled_fee()`                                   | Anyone               | Write the pending change to `PlatformFee` once the current ledger is at or after `effective_after_ledger`. No signer. Works while paused.                                                            | `NoScheduledFee`, `FeeChangeDelayNotElapsed`              |
+| `cancel_scheduled_fee(caller)`                            | Fee manager or admin | Discard the pending change. The current fee stays in effect. Works while paused.                                                                                                                     | `NoAdmin`, `unauthorized`, `NoScheduledFee`               |
+| `set_fee_change_delay(admin, ledgers)`                    | Admin                | Set the delay in ledgers. `0` keeps `set_platform_fee` immediate. Does not move the `effective_after_ledger` of a pending change. Works while paused.                                               | `NoAdmin`, `unauthorized`                                 |
+| `get_scheduled_fee()` → `Option<(u32, Address, u32)>`     | Anyone               | Return `(bps, treasury, effective_after_ledger)` of the pending change, or `None`.                                                                                                                  | —                                                         |
+| `get_fee_change_delay()` → `u32`                          | Anyone               | Return the delay in ledgers (`0` by default).                                                                                                                                                       | —                                                         |
+
+#### Timelock and who applies it
+
+- **While the delay is non-zero, `set_platform_fee` schedules.** It returns
+  successfully, but the fee does not change until `apply_scheduled_fee` runs.
+  Read `get_scheduled_fee` to see what is pending. If `set_platform_fee` is
+  also a sensitive function, the config cosigner must still approve it first
+  (see [Per-Function Pause and Sensitive Functions](#per-function-pause-and-sensitive-functions)).
+  A co-signed change is scheduled the same way.
+- **The deadline is fixed when the change is scheduled.** `effective_after_ledger`
+  is the ledger at scheduling plus the delay at that moment. Changing the delay
+  later does not move it. Scheduling again overwrites the pending change and
+  restarts the countdown.
+- **Anyone may apply it.** `apply_scheduled_fee` takes no signer and succeeds
+  once the ledger has reached `effective_after_ledger`, like `execute_upgrade`.
+  A keeper or either party can run it. It is not blocked by the global pause.
+- **An immediate set does not clear a pending change.** With delay `0`,
+  `set_platform_fee` applies at once but leaves any pending change in place. A
+  later `apply_scheduled_fee` would then overwrite that fee. To make the
+  immediate change final, call `cancel_scheduled_fee` first.
+- **Cancelling keeps the current fee.** `cancel_scheduled_fee` only removes the
+  pending change.
+
+Events:
+
+- `("fee_change_scheduled",)` with `(bps, treasury, effective_after_ledger)`.
+- `("fee_change_applied",)` with `(bps, treasury)`, followed by `("platform_fee_set",)`.
+- `("fee_change_cancelled",)` with `(bps, treasury)`.
+- `("fee_change_delay_set",)` with `ledgers`.
+
+#### Which engagements use the old or new fee
+
+- **Live engagements use the fee in force at each payout.** The fee is not
+  locked when an engagement is funded. Payouts made before `apply_scheduled_fee`
+  use the old fee. Payouts made after it use the new fee, including on
+  engagements that were already funded.
+- **Snapshot engagements keep their creation-time rate.** An engagement created
+  with `snapshot_fee_tier = true` keeps the rate it resolved at creation, so a
+  scheduled global change does not reach it. A company override still replaces
+  the snapshot (see [Per-company fee override](#per-company-fee-override-539)).
+
+#### Interaction with tiers and overrides
+
+- **Only the base rate changes.** A scheduled change replaces the global
+  `PlatformFee.bps` and nothing else. It does not change tiers, per-token
+  overrides or per-company overrides. An engagement in a token with a
+  per-token override, or whose company has an override, is not affected by a
+  scheduled global change.
+- **Tiers are not re-checked.** `set_fee_tiers` enforces that each tier `bps` is
+  at most the base fee, but `apply_scheduled_fee` does not re-check tiers
+  against the new base. A tier can therefore end up above the base, and the
+  tier rate is used as is. The 500 bps cap is checked only when the change is
+  scheduled.
+- **Waivers and discounts still apply.** A [fee waiver](#fee-waiver) still
+  zeroes the fee. The [referral discount](#referral-discount), the
+  [fee floor](#platform-fee-floor-478) and the fee rebate (`set_fee_rebate_bps`)
+  still apply on top of the resolved rate.
+
+```rust
+client.set_fee_change_delay(&admin, &17_280);             // about 1 day of ledgers
+client.schedule_platform_fee(&admin, &150, &treasury);
+let (_bps, _treasury, effective_after) = client.get_scheduled_fee().unwrap();
+
+// Once env.ledger().sequence() >= effective_after, anyone may apply it:
+client.apply_scheduled_fee();
+assert_eq!(client.get_platform_fee(), (150, treasury));
+```
+
 ### `DataKey`
 
 Contract storage is keyed by three `#[contracttype]` enums, all defined in
@@ -1016,7 +1104,8 @@ nested under `DataKey::Config(ConfigKey)`, and newer features use `DataKey2`.
 | `NoShowForfeited(engagement_id)`                        | Persistent             | Shares forfeited by `trigger_no_show` and not yet refunded (#465)                           |
 | `StreamedPayout(engagement_id, milestone_index)`        | Persistent             | Vesting record for a streamed milestone payout (#466)                                       |
 | `ArbiterPool`                                           | Persistent             | Admin-curated pool for random arbiter panels (#467)                                         |
-| `ArbiterStats(arbiter)`                                 | Persistent             | Arbiter dispute-response history (#468)                                                     |
+| `ArbiterStats(arbiter)`                                 | Persistent             | Arbiter dispute-response and vote-accuracy history (#468, #772)                             |
+| `EscalatedMajority(engagement_id, milestone_index)`     | Persistent             | Panel majority side at escalation, used to score escalated votes (#772)                     |
 | `Ext(ExtKey)`                                           | —                      | Reserved nested key space; `ExtKey` is declared but not currently used                      |
 
 #### `ConfigKey` (20 variants)
@@ -1190,6 +1279,36 @@ Each time an amendment is accepted, an [`AmendmentEntry`](#amendmententry) is ap
 - The pending proposal itself is not part of the log until it is accepted; use `get_pending_amendment` to inspect a live proposal.
 
 ---
+
+### Amendment Re-proposal Cooldown
+
+The admin can require a wait before a proposer may re-propose an amendment after their own proposal was rejected (issue #496). This cooldown applies to **co-recruiter split amendments** (`propose_split_amendment` / `reject_split_amendment`). Rejecting a milestone amendment with `reject_amendment` does not start a cooldown.
+
+- `set_amendment_reprop_cooldown(admin, ledgers)` (Admin) sets the cooldown in ledgers. Default `0` means no cooldown. Emits `amendment_reprop_cooldown_set` with `ledgers`.
+- `get_amendment_reprop_cooldown()` → `u32` (anyone) returns the current value.
+- **When it is measured from:** `reject_split_amendment` records the ledger at which the rejection happened, keyed by engagement and proposer. The proposer may call `propose_split_amendment` again only once `rejected_at_ledger + cooldown` has been reached. Earlier attempts panic with `AmendmentCooldownActive`.
+- Example: with a cooldown of `1_000`, a rejection at ledger `5_000` allows re-proposal from ledger `6_000`.
+- **Scope:** only the rejected proposer is blocked, on that engagement. The counterparty and other engagements are not affected. Expired proposals do not record a rejection.
+- The cooldown is read when the new proposal is made. Raising it later also applies to rejections recorded earlier.
+
+## Contract Upgrades
+
+The admin replaces the contract WASM in a time-locked, two-step flow. The admin can cancel a pending proposal before it is executed.
+
+1. **Propose** — `propose_upgrade(admin, new_wasm_hash, audit_report_hash)` (Admin; `audit_report_hash` is `Option<String>`).
+   - Sets `execute_after_ledger = current ledger + upgrade_lock_duration` (default 17,280 ledgers, about one day; see `set_upgrade_lock_duration`).
+   - A new proposal replaces any pending one and clears its emergency-signer veto votes.
+   - Emits `upgrade_proposed` with `(new_wasm_hash, execute_after_ledger, audit_report_hash)`.
+2. **Execute** — `execute_upgrade()` is permissionless once the ledger reaches `execute_after_ledger`. Panics with `no pending upgrade` or `UpgradeLockNotElapsed`.
+
+### Cancelling a Pending Upgrade
+
+`cancel_upgrade(admin)` (Admin) drops the pending proposal and its veto votes before it is executed.
+
+- Requires the current admin to authorise the call. Panics with `NoAdmin` if the admin has renounced, `unauthorized` for any other caller, and `no pending upgrade` if nothing is pending.
+- There is no time check, so it works before or after `execute_after_ledger`, as long as the proposal has not been executed or vetoed.
+- Not blocked by pause.
+- Emits `upgrade_cancelled` with `(new_wasm_hash, audit_report_hash)` of the cancelled proposal. Use `get_pending_upgrade()` to confirm what is pending before cancelling.
 
 ## Milestone Extension Requests
 
@@ -1508,7 +1627,7 @@ While an engagement is `Offered`, the recruiter can propose different terms inst
 
 | Function                                                                    | Caller                                                                | Description                                                                                                                                                                                                                                                                                                                                                                                                               | Panics                                                                                                                                                                                                         |
 | --------------------------------------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `counter_offer(recruiter, engagement_id, total_amount, milestone_percents)` | Recruiter or their cosigner (any eligible recruiter on an open offer) | Propose a new `total_amount` and a new `payment_percent` per milestone, by index. Only one counter-offer can be pending per engagement.                                                                                                                                                                                                                                                                                   | `EngagementNotOffered`, `unauthorized`, `RecruiterNotEligible`, `CounterOfferPending`, `AmountBelowMinimum`, `CounterOfferMilestoneMismatch`, `milestone percentages must sum to 100`, `CounterOfferUnchanged` |
+| `counter_offer(recruiter, engagement_id, total_amount, milestone_percents, retention_days)` | Recruiter or their cosigner (any eligible recruiter on an open offer) | Propose a new `total_amount` and a new `payment_percent` per milestone, by index. `retention_days` (optional, one per Retention milestone) proposes new retention windows; on acceptance they restart from the acceptance ledger. Only one counter-offer can be pending per engagement.                                                                                                                                                                                                                                                                                   | `EngagementNotOffered`, `unauthorized`, `RecruiterNotEligible`, `CounterOfferPending`, `AmountBelowMinimum`, `CounterOfferMilestoneMismatch`, `milestone percentages must sum to 100`, `CounterOfferUnchanged` |
 | `accept_counter_offer(company, engagement_id)`                              | Company or its cosigner                                               | Apply the counter and make the engagement `Active`, in one call. The escrow difference moves at the same time: an increase is pulled from the caller (from the company pool if the engagement is pool-funded), and a decrease is returned to the company (to its pool if pool-funded). If the pool can't cover an increase, nothing changes. With `snapshot_fee_tier`, the fee tier is re-resolved against the new total. | `EngagementNotOffered`, `unauthorized`, `NoCounterOffer`, `InsufficientCompanyBalance`                                                                                                                         |
 | `reject_counter_offer(company, engagement_id)`                              | Company or its cosigner                                               | Discard the counter. The offer stays `Offered` on its original terms.                                                                                                                                                                                                                                                                                                                                                     | `EngagementNotOffered`, `unauthorized`, `NoCounterOffer`                                                                                                                                                       |
 | `withdraw_counter_offer(recruiter, engagement_id)`                          | The countering recruiter or its cosigner                              | Discard your own counter so you can make a different one.                                                                                                                                                                                                                                                                                                                                                                 | `NoCounterOffer`, `unauthorized`                                                                                                                                                                               |
@@ -1749,7 +1868,16 @@ engagement is quarantined.
 | Let another address vote for my slot                   | `set_arbiter_vote_delegate`                                            | Arbiter               |
 | Step aside from one dispute                            | `recuse_arbiter`                                                       | Arbiter               |
 | Hand my seat to a successor                            | `nominate_arbiter_successor`, then the successor calls `claim_arbiter` | Arbiter, then nominee |
+| Declare a conflict of interest on an engagement        | `declare_conflict_of_interest` ([details](#conflict-of-interest-declarations--pool-suspension-711)) | Arbiter |
 | Decide an escalated dispute                            | `super_arbiter_resolve`                                                | Super-arbiter         |
+
+#### Emergency signers
+
+| I want to…                                               | Call                                                                                  | Caller                             |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------- | ---------------------------------- |
+| Propose replacing an emergency signer                    | `propose_signer_rotation`, then other signers call `vote_signer_rotation`             | Emergency signer                   |
+| Vote on a pending emergency signer rotation              | `vote_signer_rotation`                                                                | Emergency signer                   |
+| Replace my own emergency signer address                  | `rotate_emergency_signer` ([limitation](#current-limitation-of-self-rotation))                  | Emergency signer (self)            |
 
 #### Anyone (permissionless)
 
@@ -1764,7 +1892,9 @@ holds, so a keeper or either party can run them.
 | Settle an escalated dispute the super-arbiter did not decide in time                   | `resolve_escalation_timeout` |
 | Forfeit a placement milestone the recruiter never proved in time                       | `trigger_no_show`            |
 | Close an inactive engagement and refund the company                                    | `expire_engagement`          |
+| Apply a scheduled platform-fee change once its delay has passed | `apply_scheduled_fee` ([details](#scheduled-platform-fee-changes-541)) |
 | Apply a time-locked contract upgrade                                                   | `execute_upgrade`            |
+| Clear an emergency signer rotation vote after its window has passed                    | `expire_signer_rotation`     |
 
 #### Admin
 
@@ -1774,9 +1904,14 @@ holds, so a keeper or either party can run them.
 | Hand over the admin role                      | `nominate_admin`, then the nominee calls `claim_admin`                                                                                                                                                           |
 | Halt, or resume, every state-changing call    | `pause` / `unpause`                                                                                                                                                                                              |
 | Freeze, or unfreeze, a single engagement      | `pause_engagement` / `unpause_engagement`                                                                                                                                                                        |
+| Delegate pause / unpause to another address   | `set_pauser` ([details](#role-based-admin-pauser-fee-manager-arbiter-pool-manager))                                                                                                                              |
+| Delegate fee changes to another address       | `set_fee_manager` ([details](#role-based-admin-pauser-fee-manager-arbiter-pool-manager))                                                                                                                        |
+| Delegate arbiter pool management to another address | `set_arbiter_pool_manager` ([details](#role-based-admin-pauser-fee-manager-arbiter-pool-manager)); no entry point uses it yet                                                                 |
 | Set up the emergency M-of-N pause             | `set_emergency_signers`, `set_emergency_vote_window`; signers then vote with `cast_emergency_pause_vote`                                                                                                         |
-| Require a second signer on sensitive setters  | `set_config_cosigner`, `set_sensitive_functions`; the cosigner approves each change with `accept_config_change`                                                                                                  |
+| Require a second signer on sensitive setters  | `set_config_cosigner`, `set_sensitive_functions` ([details](#per-function-pause-and-sensitive-functions)); the cosigner approves each change with `accept_config_change`                                                                                                  |
+| Pause, or resume, one state-changing entry point | `set_function_paused` ([details](#per-function-pause-and-sensitive-functions))                                                                                                                                  |
 | Set platform fees                             | `set_platform_fee`, `set_fee_tiers`, `remove_fee_tier`, `waive_platform_fee`, `set_fee_rebate_bps`, `set_token_platform_fee`, `set_company_platform_fee` / `remove_company_platform_fee`                         |
+| Schedule a platform-fee change that applies after a delay | `schedule_platform_fee` / `cancel_scheduled_fee` (fee manager or admin); `set_fee_change_delay` (admin) ([details](#scheduled-platform-fee-changes-541)) |
 | Split fees across several treasuries          | `set_fee_treasuries` / `clear_fee_treasuries`                                                                                                                                                                    |
 | Manage referrals                              | `add_referrer`, `remove_referrer`, `set_referral_discount_bps`                                                                                                                                                   |
 | Control which tokens and amounts are accepted | `add_allowed_token`, `remove_allowed_token`, `set_token_allowlist_enabled`, `set_min_amount`, `set_token_min_amount`, `remove_token_min_amount`                                                                  |
@@ -1784,9 +1919,13 @@ holds, so a keeper or either party can run them.
 | Tune limits                                   | `set_max_active_per_company`, `set_max_replacements`, `set_max_active_per_recruiter` ([details](#recruiter-active-engagement-caps-482)) |
 | Configure arbitration                         | `set_super_arbiter`, `set_arbiter_fee`, `set_split_voting_enabled`, `add_arbiter_pool_member`, `remove_arbiter_pool_member`, `set_bond_forfeit_bps`                                                              |
 | Grow or shrink one engagement's arbiter panel | `admin_add_arbiter` / `admin_remove_arbiter`                                                                                                                                                                     |
+| Clear a conflict declaration made in error    | `clear_conflict_declaration` ([details](#conflict-of-interest-declarations--pool-suspension-711))                                                                                                                 |
+| Keep a pool member out of new random draws    | `suspend_arbiter_pool_member` / `unsuspend_arbiter_pool_member` ([details](#conflict-of-interest-declarations--pool-suspension-711))                                                                             |
 | Configure payout-token swaps                  | `set_swap_adapter` / `clear_swap_adapter` ([details](#recruiter-payout-tokens-and-the-swap-adapter-458))                                                                                                         |
 | Mark a recruiter as verified                  | `set_recruiter_verified`                                                                                                                                                                                         |
 | Upgrade the contract                          | `set_upgrade_lock_duration`, `propose_upgrade`, then anyone calls `execute_upgrade`                                                                                                                              |
+| Cancel a pending contract upgrade             | `cancel_upgrade` ([details](#cancelling-a-pending-upgrade))                                                                                                                                                     |
+| Limit re-proposal of a rejected split amendment | `set_amendment_reprop_cooldown` ([details](#amendment-re-proposal-cooldown))                                                                                                                                  |
 | Label the deployed version                    | `set_version`                                                                                                                                                                                                    |
 
 ### Admin & Configuration
@@ -1820,8 +1959,82 @@ Functions that manage contract-wide settings, admin succession, and operational 
 | `claim_admin(nominee)`                              | Nominee | Claim admin rights after nomination.                                                                                                                                          | `ContractPaused`, `no pending admin nomination`, `unauthorized`                                                                                                                           |
 | `get_pending_admin()` → `Option<Address>`           | Anyone  | Return the pending admin nominee, if any.                                                                                                                                     | —                                                                                                                                                                                         |
 | `set_proof_cooldown(admin, ledgers)`                | Admin   | Set minimum ledger gap between proof resubmissions on the same milestone. Works even when paused.                                                                             | `contract not initialised`, `unauthorized`                                                                                                                                                |
+| `cancel_upgrade(admin)`                             | Admin   | Drop the pending upgrade proposal and its veto votes before execution. Works before or after the time-lock. Not blocked by pause. Emits `upgrade_cancelled`. See [Contract Upgrades](#contract-upgrades). | `NoAdmin`, `unauthorized`, `StorageSchemaOutdated`, `no pending upgrade` |
+| `set_amendment_reprop_cooldown(admin, ledgers)`     | Admin   | Set the ledgers a proposer must wait after a rejected split amendment before re-proposing. Default `0`. See [Amendment Re-proposal Cooldown](#amendment-re-proposal-cooldown). | `NoAdmin`, `unauthorized`, `admin not initialized` |
+| `get_amendment_reprop_cooldown()` → `u32`           | Anyone  | Return the split-amendment re-proposal cooldown in ledgers.                                                                                                                  | —                 |
 
 Additional admin functions (documented elsewhere): `init`, `renounce_admin`, `set_ledgers_per_day`, `set_max_retention_days`, `set_max_milestones`, `set_inactivity_timeout_ledgers`, `set_storage_ttl_extend_to`, `set_confirm_window`, `set_dispute_window`, `set_max_proof_hash_length`, `set_arbiter_fee`, `set_amendment_ttl`, `set_upgrade_lock_duration`, `propose_upgrade`, `add_allowed_token`, `remove_allowed_token`, `set_token_allowlist_enabled`.
+
+### Role-Based Admin (Pauser, Fee Manager, Arbiter Pool Manager)
+
+The admin can delegate three narrow powers to separate addresses, so those
+operations do not need the admin key. Each role holds one optional address.
+Roles are stored apart from the admin address, and only the main admin can set
+or clear them. A role holder cannot change roles or pass them on.
+
+| Role                 | Setter / getter                                                                 | Role holder may call                                                                                          |
+| -------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Pauser               | `set_pauser` / `get_pauser`                                                     | `pause`, `unpause`, `pause_engagement`, `unpause_engagement`                                                  |
+| Fee manager          | `set_fee_manager` / `get_fee_manager`                                           | `set_platform_fee`, `schedule_platform_fee`, `cancel_scheduled_fee`                                           |
+| Arbiter pool manager | `set_arbiter_pool_manager` / `get_arbiter_pool_manager`                         | Nothing yet. No entry point checks this role (see [note below](#role-based-admin-pauser-fee-manager-arbiter-pool-manager)). |
+
+Every other admin function stays admin-only. Examples: `set_function_paused`,
+`set_fee_tiers`, `waive_platform_fee`, `set_fee_treasuries`,
+`add_arbiter_pool_member`, `remove_arbiter_pool_member`,
+`unsuspend_arbiter_pool_member`.
+
+#### Role setters and getters
+
+| Function                                                    | Caller  | Purpose                                                                                                                                                                                  | Panics                       |
+| ----------------------------------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
+| `set_pauser(admin, pauser: Option<Address>)`                | Admin   | Set the pauser, or pass `None` to clear it. Emits `pauser_set` with the address, or `pauser_cleared`. Works while paused.                                                               | `NoAdmin`, `unauthorized`    |
+| `get_pauser()` → `Option<Address>`                          | Anyone  | Return the dedicated pauser, or `None` if the admin is the only authority.                                                                                                              | —                            |
+| `set_fee_manager(admin, fee_manager: Option<Address>)`      | Admin   | Set the fee manager, or pass `None` to clear it. Emits `fee_manager_set` with the address, or `fee_manager_cleared`. Works while paused.                                                | `NoAdmin`, `unauthorized`    |
+| `get_fee_manager()` → `Option<Address>`                     | Anyone  | Return the dedicated fee manager, or `None` if the admin is the only authority.                                                                                                          | —                            |
+| `set_arbiter_pool_manager(admin, manager: Option<Address>)` | Admin   | Set the arbiter pool manager, or pass `None` to clear it. Emits `arbiter_pool_manager_set` with the address, or `arbiter_pool_manager_cleared`. Works while paused.                     | `NoAdmin`, `unauthorized`    |
+| `get_arbiter_pool_manager()` → `Option<Address>`            | Anyone  | Return the dedicated arbiter pool manager, or `None` if none is set.                                                                                                                    | —                            |
+
+#### Role-gated functions
+
+| Role                 | Function                                                  | Caller                 | Panics                                                                                          |
+| -------------------- | --------------------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------- |
+| Pauser               | `pause(caller)`                                           | Pauser or admin        | `NoAdmin`, `unauthorized`                                                                       |
+| Pauser               | `unpause(caller)`                                         | Pauser or admin        | `NoAdmin`, `unauthorized`                                                                       |
+| Pauser               | `pause_engagement(caller, engagement_id, reason)`         | Pauser or admin        | `NoAdmin`, `unauthorized`, `engagement not found`, `EmptyPauseReason`, `PauseReasonTooLong`      |
+| Pauser               | `unpause_engagement(caller, engagement_id)`               | Pauser or admin        | `NoAdmin`, `unauthorized`, `engagement not found`                                               |
+| Fee manager          | `set_platform_fee(caller, bps, treasury)`                 | Fee manager or admin   | `ContractPaused`, `NoAdmin`, `unauthorized`, `FeeTooHigh`                                       |
+| Fee manager          | `schedule_platform_fee(caller, bps, treasury)`            | Fee manager or admin   | `ContractPaused`, `NoAdmin`, `unauthorized`, `FeeTooHigh`                                       |
+| Fee manager          | `cancel_scheduled_fee(caller)`                            | Fee manager or admin   | `NoAdmin`, `unauthorized`, `NoScheduledFee`                                                     |
+
+#### How the roles behave
+
+- **The admin keeps access.** A role adds an authorized signer. The main admin
+  can still call every role-gated function, whether or not a role is set.
+- **Callers must sign.** The role check runs after `require_auth()`. An unsigned
+  call fails at the host level, not with `unauthorized`.
+- **Setting a role replaces it.** Each role holds one address. Setting a new
+  one removes the previous holder's access immediately.
+- **`None` clears a role.** After clearing, only the main admin passes the role
+  check.
+- **Global pause.** The three setters, `pause`, `unpause`, `pause_engagement`,
+  `unpause_engagement`, `cancel_scheduled_fee`, `apply_scheduled_fee` and
+  `set_fee_change_delay` still work while the contract is paused. `set_platform_fee` and `schedule_platform_fee` fail with
+  `ContractPaused`.
+- **Admin transfer.** Roles are stored separately from the admin address.
+  `nominate_admin` and `claim_admin` do not change them, so existing role
+  holders keep their access after a handover. The new admin can replace or clear
+  them. The previous admin loses the ability to change roles when `claim_admin`
+  completes. See [Admin & Configuration](#admin--configuration).
+- **`renounce_admin` is not in the current source.** The README mentions it in
+  several places, but no such function exists in `contracts/hiresettle`, and
+  nothing sets the `AdminRenounced` flag. The `NoAdmin` branch in the role
+  guards is therefore unreachable today. If the admin were renounced, a
+  dedicated pauser or fee manager would keep working, while the admin and all
+  other callers would get `NoAdmin`.
+- **The arbiter pool manager has no effect yet.** No entry point calls the
+  arbiter-pool-manager guard. Pool membership functions still require the admin.
+  Setting this role stores the address and emits its events, but grants no
+  authority.
 
 ### Versioning & Backwards Compatibility
 
@@ -1842,8 +2055,11 @@ upgrade procedures will be documented in `DEPLOYMENT.md` when that guide exists.
 
 `submit_proof` records one proof hash per milestone. When a milestone is backed
 by several documents, the recruiter can instead call
-`submit_proof_root(recruiter, engagement_id, milestone_index, merkle_root)` with
+`submit_proof_root(recruiter, engagement_id, milestone_index, merkle_root, leaf_count)` with
 the root of a Merkle tree built off-chain over those documents (issue #486).
+`leaf_count` is the number of documents the tree commits to; a `Shortlist`
+milestone (issue #754) panics with `ShortlistTooFewCandidates` unless it is at
+least the milestone's required count.
 
 - **Tree format.** Each leaf is the 32-byte `sha256` of one evidence item. Each
   parent is `sha256(min(a, b) || max(a, b))`: the two children are sorted
@@ -1975,6 +2191,116 @@ To check ahead of a write, query both `is_paused()` and
 `is_engagement_paused(engagement_id)` — a call is only accepted when **both**
 return `false`.
 
+### Per-Function Pause and Sensitive Functions
+
+Two admin features identify contract entry points by a numeric `u32` `fn_id`
+(defined in `constants.rs`):
+
+- **Per-function pause** (issue #589) halts one state-changing entry point and
+  leaves the rest of the contract running.
+- **Sensitive functions** (issue #473) mark admin setters that need a second
+  signer, the config cosigner, before they take effect.
+
+The two id ranges are disjoint, so one id never means both.
+
+#### `fn_id` map
+
+Per-function pause ids (`set_function_paused`):
+
+| `fn_id` | Constant                      | Entry points it pauses                                                                                                                             |
+| ------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 10      | `FN_CREATE_ENGAGEMENT`        | `create_engagement`, `create_engagement_payment_plan`, `create_open_engagement`, `create_engagement_random_panel`, `create_category_panel`         |
+| 11      | `FN_CONFIRM_MILESTONE`        | `confirm_milestone`, `confirm_milestone_with_note`, `oracle_confirm_milestone`                                                                     |
+| 12      | `FN_BATCH_CONFIRM_MILESTONES` | `batch_confirm_milestones`                                                                                                                         |
+| 13      | `FN_RAISE_DISPUTE`            | `raise_dispute`, `raise_dispute_with_category`, `batch_raise_dispute`                                                                              |
+| 14      | `FN_SUBMIT_PROOF`             | `submit_proof`, `submit_proof_with_candidate`                                                                                                      |
+| 15      | `FN_CANCEL_ENGAGEMENT`        | `cancel_engagement`, `cancel_engagement_with_reason`                                                                                               |
+| 16      | `FN_TOP_UP_ESCROW`            | `top_up_escrow`, `top_up_escrow_from_pool`                                                                                                         |
+| 17      | `FN_UNLOCK_MILESTONE`         | `unlock_milestone`                                                                                                                                 |
+
+Sensitive setter ids (`set_sensitive_functions`):
+
+| `fn_id` | Constant                         | Setter that is deferred                                |
+| ------- | -------------------------------- | ------------------------------------------------------ |
+| 0       | `FN_CONFIG_CHANGE_NOOP`          | None. Bare `propose_config_change`; accepting it applies nothing. |
+| 1       | `FN_SET_PLATFORM_FEE`            | `set_platform_fee`                                     |
+| 2       | `FN_SET_TOKEN_ALLOWLIST_ENABLED` | `set_token_allowlist_enabled`                          |
+| 3       | `FN_SET_REFERRAL_DISCOUNT_BPS`   | `set_referral_discount_bps`                            |
+| 4       | `FN_SET_ARBITER_FEE`             | `set_arbiter_fee`                                      |
+| 5       | `FN_SET_MIN_AMOUNT`              | `set_min_amount`                                       |
+| 6       | `FN_SET_FEE_REBATE_BPS`          | `set_fee_rebate_bps`                                   |
+| 7       | `FN_RECOVER_STRAY_TOKENS`        | `recover_stray_tokens`                                 |
+| 18      | `FN_SET_TOKEN_OUTFLOW_LIMIT`     | `set_token_outflow_limit`                              |
+
+Entry points without a pause id, such as `submit_proof_root`,
+`propose_partial_confirmation` and `force_confirm_milestone`, are not affected by
+`set_function_paused`. They are still covered by the global and per-engagement
+pauses.
+
+#### Per-function pause
+
+- `set_function_paused(admin, fn_id, paused)` (Admin; `admin` must authenticate).
+  Panics with `NoAdmin` if admin has been renounced and `unauthorized` for any
+  other caller. It is not blocked by the global pause, so it works while the
+  contract is paused. `paused = false` clears the flag. Emits
+  `function_pause_set` with `(fn_id, paused)`. Any `u32` is accepted; an id that
+  matches no entry point has no effect.
+- `is_function_paused(fn_id)` → `bool` (anyone). Defaults to `false`.
+  Read-only queries never check this flag.
+
+#### Precedence
+
+A guarded state-changing call checks three pauses in this order. The first one
+that is active decides the panic:
+
+1. **Global pause**: `assert_not_paused`, which panics with `ContractPaused`.
+2. **Per-function pause**: `assert_function_not_paused`, which panics with
+   `FunctionPaused`.
+3. **Per-engagement quarantine**: `assert_engagement_not_paused`, which panics
+   with `EngagementPaused`.
+
+The checks are an AND. A call proceeds only when all three are clear. Clearing
+one pause never clears another. See
+[Interaction with the global pause](#interaction-with-the-global-pause) for
+how the global and per-engagement pauses combine.
+
+`raise_dispute` and `batch_raise_dispute` (and `raise_dispute_with_category`,
+which calls `raise_dispute`) do not call the global guard. They check the
+per-engagement quarantine first, then the per-function pause, so `pause()` does
+not stop them. Check `pause` state yourself before relying on it for disputes.
+
+#### Sensitive functions and the config cosigner
+
+`set_sensitive_functions(admin, fn_ids)` (Admin) replaces the whole list. It is
+not blocked by the global pause. Emits `sensitive_functions_set` with the list
+length. `get_sensitive_functions()` (anyone) returns the list as `Vec<u32>`, or an
+empty list if none has been set.
+
+A listed setter takes effect only when a config cosigner is set with
+`set_config_cosigner(admin, Some(cosigner))`. With no cosigner, every setter
+applies immediately, whatever the list contains. With a cosigner, a listed
+setter runs its own checks first (the global pause, admin or fee-manager auth,
+value validation). It then stores a pending change proposed by the admin and
+returns without applying it. `recover_stray_tokens` returns `0` in that case.
+
+The flow after that:
+
+1. The pending change can be read with `get_pending_config_change(change_id)`.
+   It expires `config_change_ttl` ledgers after proposal. The default is
+   17,280 ledgers, about one day. Change it with `set_config_change_ttl`.
+2. `accept_config_change(signer, change_id)` applies the change. `signer` must
+   authenticate. When a cosigner is set, only the cosigner may accept. Otherwise
+   the proposer may. Panics with `unauthorized`, `no pending config change`,
+   `ConfigChangeExpired` or `ConfigChangeCancelled`. Applying the change does not
+   run the setter's checks again, and `accept_config_change` is not blocked by
+   the global pause.
+3. `cancel_config_change(proposer, change_id)` cancels a pending change. Only the
+   proposer may cancel. A cancelled change stays readable with `cancelled = true`
+   but can no longer be accepted.
+
+`propose_config_change(admin)` opens a bare proposal with `fn_id` `0`. Accepting
+it applies nothing.
+
 ### Emergency Multi-Sig Pause (#474)
 
 The contract supports an M-of-N emergency pause mechanism that allows a configured set of emergency signers to trigger a pause **without admin approval**. This is designed for rapid response to security incidents or urgent situations where the admin may be unavailable.
@@ -2008,7 +2334,7 @@ The contract supports an M-of-N emergency pause mechanism that allows a configur
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | `set_emergency_signers(admin, signers, threshold)` | Configure the M-of-N signer set. Clears any in-flight tallies. Emits `emergency_signers_set`.          |
 | `set_emergency_vote_window(admin, ledgers)`        | Set the vote window duration in ledgers (default: 1,728 ≈ 2 hours). Emits `emergency_vote_window_set`. |
-| `get_emergency_signers()`                          | Returns the current `EmergencySignerConfig` (signers, threshold, vote window).                         |
+| `get_emergency_signers()`                          | Returns `(signers, threshold)`; empty vec and `0` when unset. Does not return the vote window. See [Emergency Signer Rotation](#emergency-signer-rotation). |
 
 #### Voting
 
@@ -2051,6 +2377,101 @@ client.unpause(&admin);
 - The signer set is typically a cold multisig or a set of trusted guardians.
 - Once configured, emergency signers can pause the contract or any engagement without admin approval, so choose signers carefully.
 - The vote window should be short enough to prevent vote manipulation but long enough for M signers to coordinate.
+
+### Emergency Signer Rotation
+
+The emergency signer set from [Emergency Multi-Sig Pause](#emergency-multi-sig-pause-474)
+can be changed on-chain without redeploying. Two paths exist, and they differ in
+who must agree:
+
+| | M-of-N rotation | Self-rotation |
+| --- | --- | --- |
+| Entry points | `propose_signer_rotation`, then `vote_signer_rotation` | `rotate_emergency_signer` |
+| Who authorizes | The proposer and enough other signers to reach `threshold` | The signer being replaced, alone |
+| Scope | One rotation at a time, for any `old_signer` → `new_signer` pair | One tally per `(current_signer, new_signer)` pair |
+| Admin role | Admin can cancel an in-flight vote with `cancel_signer_rotation` | None |
+| Executes when | A vote brings the count to `threshold` | Its tally reaches `threshold` (see [limitation](#current-limitation-of-self-rotation)) |
+
+Both paths replace the address in place: the new signer takes the old signer's
+slot, so the set size and `threshold` do not change.
+
+#### M-of-N rotation flow
+
+```mermaid
+sequenceDiagram
+    participant S1 as Signer 1 (proposer)
+    participant S2 as Signer 2
+    participant K as Anyone (keeper)
+    participant C as Contract
+
+    S1->>C: propose_signer_rotation(S1, S3, N)
+    C-->>C: require_auth(S1); S1 and S3 in set; N not in set; no active vote
+    C-->>S1: signer_rotation_proposed (vote count 1 from S1)
+
+    alt threshold reached within window
+        S2->>C: vote_signer_rotation(S2)
+        C-->>C: require_auth(S2); S2 in set; window open; S2 not yet voted
+        C-->>C: count = 2 >= threshold: S3 replaced by N, vote cleared
+        C-->>S2: signer_rotation_executed(S3, N, 2)
+    else window elapsed first
+        K->>C: expire_signer_rotation()
+        C-->>K: signer_rotation_expired(S3, N, 1)
+    end
+```
+
+#### Threshold, window and expiry
+
+- **Threshold.** The `threshold` set by `set_emergency_signers`. The proposer's
+  call records the first vote. Proposing never executes the rotation, even when
+  `threshold` is `1`; a later `vote_signer_rotation` call is what executes it.
+- **Vote window.** `vote_window_ledgers` from the signer config, set by
+  `set_emergency_vote_window` (default 1,728 ledgers ≈ 2 hours). A vote is accepted
+  while `current_ledger <= started_at_ledger + vote_window_ledgers`.
+- **Expiry.** After the window, `vote_signer_rotation` panics with
+  `vote window expired`. That panic also rolls back the cleanup it attempted, so the
+  stale vote stays in storage until anyone calls `expire_signer_rotation`, which is
+  permissionless and succeeds once `current_ledger > started_at_ledger + vote_window_ledgers`.
+  Only then can a new `propose_signer_rotation` start. The admin can also clear a
+  live vote at any time with `cancel_signer_rotation`.
+- **Self-rotation window.** `rotate_emergency_signer` uses the same window. If the
+  window has passed when the signer calls again, its tally restarts from zero.
+
+#### Current limitation of self-rotation
+
+`rotate_emergency_signer` records only the calling signer in its tally. The
+per-pair tally therefore never holds more than one vote, and a second call with the
+same pair panics with `already voted`. The tally reaches `threshold` only when
+`threshold` is `1`. For `threshold` ≥ 2, the call never executes a replacement.
+Use `propose_signer_rotation` / `vote_signer_rotation` for any rotation when
+`threshold` ≥ 2.
+
+#### Function reference
+
+| Function | Caller | Panics |
+| --- | --- | --- |
+| `propose_signer_rotation(proposer, old_signer, new_signer)` | Emergency signer (`proposer`) | `emergency signers not configured`, `proposer not in emergency signer set`, `old signer not in emergency signer set`, `new signer already in emergency signer set`, `signer rotation vote already in progress` |
+| `vote_signer_rotation(voter)` | Emergency signer | `emergency signers not configured`, `no active signer rotation vote`, `voter not in emergency signer set`, `vote window expired`, `already voted` |
+| `cancel_signer_rotation(admin)` | Admin | `NoAdmin` (admin renounced), `unauthorized` (not the admin), `no active signer rotation vote` |
+| `expire_signer_rotation()` | Anyone | `emergency signers not configured`, `no active signer rotation vote`, `vote window not yet expired` |
+| `rotate_emergency_signer(current_signer, new_signer)` | Emergency signer (`current_signer`) | `no emergency signers`, `unauthorized` (caller not in set), `DuplicateEmergencySigner`, `already voted` |
+| `get_signer_rotation_vote()` → `Option<(Address, Address, Vec<Address>, u32)>` | Anyone | None |
+| `get_emergency_signers()` → `(Vec<Address>, u32)` | Anyone | None |
+
+Each state-changing call requires auth from its named caller via `require_auth()`
+before any other check, so a missing signature fails before the panics above.
+`cancel_signer_rotation` checks auth, then the admin role, then the active vote.
+
+#### Events
+
+| Event | Payload | Emitted by |
+| --- | --- | --- |
+| `signer_rotation_proposed` | `(proposer, old_signer, new_signer)` | `propose_signer_rotation` |
+| `signer_rotation_vote_cast` | `(voter, vote_count)` | `vote_signer_rotation` (before the threshold check) |
+| `signer_rotation_executed` | `(old_signer, new_signer, vote_count)` | `vote_signer_rotation` when threshold is reached |
+| `signer_rotation_cancelled` | `(old_signer, new_signer)` | `cancel_signer_rotation` |
+| `signer_rotation_expired` | `(old_signer, new_signer, voter_count)` | `expire_signer_rotation` |
+| `emergency_signer_rotation_vote` | `(current_signer, new_signer, vote_count, threshold)` | `rotate_emergency_signer` (threshold not reached) |
+| `emergency_signer_rotated` | `(current_signer, new_signer)` | `rotate_emergency_signer` (threshold reached) |
 
 ### Milestone Due-Soon Notifications
 
@@ -2246,6 +2667,47 @@ The drawn panel is passed straight into the normal engagement-creation path with
 Panics: `ArbiterPoolTooSmall` (the pool, after excluding the company, recruiter, and suspended members, has fewer than `panel_size` eligible candidates), `AlreadyInPool`, `NotInPool`, `InvalidUntilLedger`, plus everything `create_engagement` panics on (including `invalid quorum` when `quorum` is 0 or exceeds `panel_size`).
 
 Events: `("arbiter_pool_added",)` with `address`; `("arbiter_pool_removed",)` with `address`; `("arbiter_suspended",)` with `(arbiter, until_ledger)`; `("arbiter_unsuspended",)` with `arbiter`; `("arbiters_drawn", engagement_id)` with the drawn panel, emitted before `engagement_created`.
+
+#### Conflict-of-Interest Declarations & Pool Suspension (#711)
+
+An arbiter on an engagement's panel can declare a conflict of interest on that engagement, and the admin can suspend a pool member from new random panel draws for a period. **A declaration is informational only.** It does not stop the arbiter from voting, does not change quorum, and does not affect panel draws (see **Effect of a conflict** below).
+
+| Function                                                                                    | Caller  | Description                                                                                                                                                                                                                       |
+| ------------------------------------------------------------------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `declare_conflict_of_interest(arbiter, engagement_id, reason)`                              | Arbiter | Record a conflict on this engagement. The arbiter must be on its panel. `reason` is at most 256 characters. Panics `engagement not found`, `unauthorized`, `ConflictReasonTooLong`, `ConflictAlreadyDeclared`.                         |
+| `clear_conflict_declaration(admin, engagement_id, arbiter)`                                 | Admin   | Mark an active declaration inactive, e.g. if it was made in error. The record is kept. Panics `engagement not found`, `unauthorized`, `NoConflictDeclaration`.                                                                    |
+| `get_conflict_declaration(engagement_id, arbiter)` → `Option<ConflictDeclaration>`          | Anyone  | The arbiter's active declaration on this engagement, or `None` if there is none (including after a clear).                                                                                                                         |
+| `get_engagement_conflicts(engagement_id)` → `Vec<ConflictDeclaration>`                      | Anyone  | Active declarations held by the engagement's current panel members. Panics `engagement not found`.                                                                                                                                |
+| `suspend_arbiter_pool_member(admin, arbiter, until_ledger)`                                 | Admin   | Exclude a pool member from new random panel draws while the current ledger is below `until_ledger`. Replaces any existing suspension. Panics `NotInPool`, `InvalidUntilLedger`.                                                    |
+| `unsuspend_arbiter_pool_member(admin, arbiter)`                                             | Admin   | Lift a suspension early. No-op if not suspended. Panics `NotInPool`.                                                                                                                                                              |
+| `get_arbiter_suspension(arbiter)` → `Option<u32>`                                           | Anyone  | The ledger a member is suspended until, or `None` if it is not currently suspended.                                                                                                                                               |
+
+Admin calls in this table also panic `NoAdmin` once the admin role has been renounced.
+
+**`ConflictDeclaration` fields.**
+
+- `arbiter: Address`: the arbiter who made the declaration.
+- `reason: String`: free text, at most 256 characters.
+- `declared_at_ledger: u32`: the ledger in which it was declared. Declaring again after a clear overwrites the record, so this reflects the newer declaration.
+- `active: bool`: `true` after `declare_conflict_of_interest`, `false` after `clear_conflict_declaration`. The two getters return only active declarations.
+
+**Effect of a conflict.** None of the following change when a declaration is active:
+
+- **Voting.** `cast_arbiter_vote` and `cast_arbiter_split_vote` do not check declarations, so a conflicted arbiter can still vote. To step aside from one dispute, the arbiter must call [`recuse_arbiter`](#arbiter-self-recusal-477) instead.
+- **Quorum.** The approval quorum and the rejection math are computed as if the arbiter were still live.
+- **Panel.** The arbiter stays on the panel. Removing it needs the normal [succession](#arbiter-succession) or [panel resize](#admin-panel-resize-507) flows.
+- **Random draws.** Draws on other engagements do not exclude an arbiter because it has declared a conflict on this one. To keep a member out of draws, the admin suspends it.
+
+Integrations that need to enforce a conflict must do so off-chain or through per-dispute recusal.
+
+**Pool suspension semantics.**
+
+- Only random draws (`create_engagement_random_panel`) check suspension. Suspended members keep their stats and any seats they already hold, and they can still vote on existing panels.
+- A suspension is in force while the current ledger is below `until_ledger`. `until_ledger` must be in the future when set, or the call panics `InvalidUntilLedger`.
+- Expiry is automatic and lazy. Nothing is cleaned up and no event is emitted. From the expiry ledger onward, `get_arbiter_suspension` returns `None` and the member is drawable again.
+- Removing a member from the pool does not clear its suspension record. If the member is re-added before `until_ledger`, it is still suspended.
+
+Events: `("conflict_declared", engagement_id)` with `arbiter`; `("conflict_cleared", engagement_id)` with `arbiter`; `("arbiter_suspended",)` with `(arbiter, until_ledger)`; `("arbiter_unsuspended",)` with `arbiter`.
 
 #### Admin Panel Resize (#507)
 
@@ -2791,13 +3253,20 @@ cannot propose or accept a cancellation, change amendments, or top up escrow.
 
 The company's own key must sign each of these. A cosigner cannot manage members.
 
-- `add_company_member(company, member, role)` registers the member, or overwrites
-  the member's existing role. It emits `company_member_added`.
+- `add_company_member(company, member, role, expires_at_ledger, engagement_ids)` registers
+  the member, or overwrites the member's existing role, expiry and scope. `expires_at_ledger`
+  is the first ledger at which the membership no longer applies; `0` means no expiry.
+  `engagement_ids` is `None` for company-wide access, or a list of 1 to 20 engagement IDs
+  the member may confirm or dispute on (an empty or longer list is rejected). It emits
+  `company_member_added`.
 - `remove_company_member(company, member)` takes effect immediately, so the
   member's next call fails. Removing an address that is not a member is allowed.
   It still emits `company_member_removed`.
+- `get_company_member_scope(company, member)` returns `Option<Vec<String>>`: the engagement
+  IDs the member is limited to, or `None` for company-wide access (or a non-member).
 - `get_company_member_role(company, member)` returns `Option<CompanyMemberRole>`,
-  or `None` if the address is not a member.
+  or `None` if the address is not a member or the membership has expired. Expired
+  members fail every company-member permission check.
 
 **Team members and cosigners**
 
@@ -2861,6 +3330,9 @@ argument and return-type details.
 | Show a recruiter's / company's star rating                             | `get_recruiter_rating` / `get_company_rating`                                 |
 | Check whether I already rated someone                                  | `is_recruiter_rated` / `is_company_rated`                                     |
 | Show pending milestone amendment / its TTL                             | `get_pending_amendment` / `get_amendment_ttl`                                 |
+| Show the split-amendment re-proposal cooldown                          | `get_amendment_reprop_cooldown`                                               |
+| Check whether one entry point is paused                                | `is_function_paused` ([details](#per-function-pause-and-sensitive-functions)) |
+| List the setters that need cosigner approval                           | `get_sensitive_functions` ([details](#per-function-pause-and-sensitive-functions)) |
 | Show amendment history for a milestone                                 | `get_amendment_log`                                                           |
 | Show arbiter vote tally on a dispute                                   | `get_arbiter_votes`                                                           |
 | Show why a milestone is in dispute                                     | `get_dispute_reason`                                                          |
@@ -2877,7 +3349,11 @@ argument and return-type details.
 | Show a pending partial confirmation for a milestone | `get_pending_partial_confirmation` |
 | Show a pending dispute settlement for a milestone | `get_pending_dispute_settlement` |
 | Show a company team member's role | `get_company_member_role` |
+| Show the emergency signer set and threshold | `get_emergency_signers` |
+| Show the in-flight emergency signer rotation vote | `get_signer_rotation_vote` |
 | Show open dispute count on an engagement                               | `get_active_dispute_count`                                                    |
+| Show a pending platform-fee change, or the fee-change delay | `get_scheduled_fee` / `get_fee_change_delay` ([details](#scheduled-platform-fee-changes-541)) |
+| Show who holds the pauser / fee manager / arbiter pool manager role    | `get_pauser` / `get_fee_manager` / `get_arbiter_pool_manager` ([details](#role-based-admin-pauser-fee-manager-arbiter-pool-manager)) |
 
 #### Engagement Queries
 
@@ -3060,6 +3536,7 @@ means "no ratings yet", not "rated zero".
 | `get_max_proof_hash_length`      | —         | `u32`            |
 | `get_arbiter_fee`                | —         | `u32`            |
 | `get_upgrade_lock_duration`      | —         | `u32`            |
+| `get_amendment_reprop_cooldown`  | —         | `u32`            |
 | `get_due_soon_window`            | —         | `u32`            |
 | `get_allowed_tokens`             | —         | `Vec<Address>`   |
 | `get_config_snapshot`            | —         | `ConfigSnapshot` |
@@ -3253,6 +3730,7 @@ The contract emits Soroban events for all state transitions. Events are grouped 
 | `arbiter_fee_set`            | —               | `bps`             | `set_arbiter_fee`                |
 | `arbiter_vote_deadline_set`  | —               | `ledgers`         | `set_arbiter_vote_deadline`      |
 | `due_soon_window_set`        | —               | `ledgers`         | `set_due_soon_window`            |
+| `amendment_reprop_cooldown_set` | —            | `ledgers`         | `set_amendment_reprop_cooldown`  |
 | `engagement_paused`          | `engagement_id` | `admin`           | `pause_engagement`               |
 | `engagement_unpaused`        | `engagement_id` | `admin`           | `unpause_engagement`             |
 | `token_allowlisted`          | —               | `token`           | `add_allowed_token`              |
@@ -3265,8 +3743,9 @@ The contract emits Soroban events for all state transitions. Events are grouped 
 
 | Event              | Topics | Payload                                 | Trigger                                       |
 | ------------------ | ------ | --------------------------------------- | --------------------------------------------- |
-| `upgrade_proposed` | —      | `(new_wasm_hash, execute_after_ledger)` | `propose_upgrade`                             |
-| `upgrade_executed` | —      | `new_wasm_hash`                         | `execute_upgrade` (permissionless after lock) |
+| `upgrade_proposed` | —      | `(new_wasm_hash, execute_after_ledger, audit_report_hash)` | `propose_upgrade`                             |
+| `upgrade_executed` | —      | `(new_wasm_hash, audit_report_hash)`    | `execute_upgrade` (permissionless after lock) |
+| `upgrade_cancelled` | —     | `(new_wasm_hash, audit_report_hash)`    | `cancel_upgrade`                              |
 
 ### Engagement Lifecycle
 
@@ -3658,7 +4137,8 @@ The contract uses panic messages (strings) to signal errors instead of a formal 
 
 | Message            | Triggered by                                  | Condition                                                                                                                                                                                                                                       |
 | ------------------ | --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ContractPaused`   | Any state-changing function                   | The admin has called `pause()` and not yet called `unpause()`. Check `is_paused()` before retrying.                                                                                                                                             |
+| `ContractPaused`   | Any state-changing function                   | The admin has called `pause()` and not yet called `unpause()`. Check `is_paused()` before retrying.                                             |
+| `FunctionPaused`   | Entry points that have a per-function pause id | The admin has paused this entry point via `set_function_paused(admin, fn_id, true)`. Check `is_function_paused(fn_id)` before retrying. See [Per-Function Pause and Sensitive Functions](#per-function-pause-and-sensitive-functions). |                                                                                                |
 | `EngagementPaused` | Any engagement-scoped state-changing function | The admin has quarantined this specific engagement via `pause_engagement()`. Check `is_engagement_paused(engagement_id)` before retrying.                                                                                                       |
 | `NoAdmin`          | Any admin-gated function                      | The admin has called `renounce_admin()`, permanently disabling all admin operations. This is irreversible.                                                                                                                                      |
 | `unauthorized`     | Any function with role-based authorization    | Caller does not match the required role (e.g. called `confirm_milestone` as recruiter instead of company) or is not a registered co-signer. Check authorization helpers: `is_authorized_company()`, `is_authorized_recruiter()`, `get_admin()`. |
@@ -3750,6 +4230,7 @@ The contract uses panic messages (strings) to signal errors instead of a formal 
 | `amendment_expired`                         | `accept_amendment`                                                 | The proposal's TTL has elapsed (current ledger > `expires_at_ledger`). The proposal is cleared.                     |
 | `proposer cannot reject their own proposal` | `reject_amendment`                                                 | The rejector is the same as the original proposer. The counterparty must accept or reject.                          |
 | `unauthorized`                              | `withdraw_amendment_proposal`                                      | Caller is not the original proposer. Only the proposer may withdraw their own proposal.                             |
+| `AmendmentCooldownActive` | `propose_split_amendment` | The proposer's own split amendment was rejected less than `cooldown` ledgers ago on this engagement. Wait until `rejected_at_ledger + cooldown`. |
 
 ### Milestone Extensions
 
@@ -3791,6 +4272,8 @@ The contract uses panic messages (strings) to signal errors instead of a formal 
 | Message                                       | Triggered by                                                               | Condition                                                                                                         |
 | --------------------------------------------- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
 | `FeeTooHigh`                                  | `set_platform_fee`, `set_token_platform_fee` or `set_company_platform_fee` | Platform fee `bps > 500` (5%). The fee is capped at 5% for safety.                                                |
+| `NoScheduledFee`                              | `apply_scheduled_fee`, `cancel_scheduled_fee`                              | No platform-fee change is scheduled.                                                                              |
+| `FeeChangeDelayNotElapsed`                    | `apply_scheduled_fee`                                                      | The current ledger is before the pending change's `effective_after_ledger`. Retry at or after that ledger.        |
 | `EmptyTreasuryList`                           | `set_fee_treasuries`                                                       | The list is empty. Use `clear_fee_treasuries` to go back to the single treasury.                                  |
 | `TooManyTreasuries`                           | `set_fee_treasuries`                                                       | More than 10 treasuries.                                                                                          |
 | `InvalidTreasuryWeight`                       | `set_fee_treasuries`                                                       | A treasury has weight `0`.                                                                                        |
@@ -3850,7 +4333,7 @@ The contract uses panic messages (strings) to signal errors instead of a formal 
 
 | Message                 | Triggered by      | Condition                                                                                                              |
 | ----------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `no pending upgrade`    | `execute_upgrade` | No upgrade proposal is pending. The admin must call `propose_upgrade()` first.                                         |
+| `no pending upgrade`    | `execute_upgrade`, `cancel_upgrade` | No upgrade proposal is pending. The admin must call `propose_upgrade()` first.                                         |
 | `UpgradeLockNotElapsed` | `execute_upgrade` | The time-lock period has not elapsed since the proposal. Wait for the admin-configured lock duration (default ~1 day). |
 
 ### Rating & Visibility

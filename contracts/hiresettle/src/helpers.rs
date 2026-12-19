@@ -339,7 +339,33 @@ impl HireSettleContract {
                 )
             }
         };
-        Self::apply_referral_discount(env, base_bps, &engagement.referrer)
+        let promo_bps: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::EngagementPromoDiscount(engagement_id.clone()))
+            .unwrap_or(0u32);
+        let effective_bps =
+            Self::apply_discounts(env, base_bps, &engagement.referrer, promo_bps);
+        Self::cap_by_fee_promotion(env, effective_bps)
+    }
+
+    /// Cap `bps` at the scheduled fee promotion's rate while the current ledger
+    /// is inside its window (issue #758). Outside the window `bps` is returned
+    /// unchanged. Fee-tier snapshots are never rewritten by a promotion.
+    pub(crate) fn cap_by_fee_promotion(env: &Env, bps: u32) -> u32 {
+        let promo: Option<FeePromotion> = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::FeePromotion);
+        match promo {
+            Some(p)
+                if env.ledger().sequence() >= p.start_ledger
+                    && env.ledger().sequence() < p.end_ledger =>
+            {
+                bps.min(p.bps)
+            }
+            _ => bps,
+        }
     }
 
 
@@ -421,20 +447,46 @@ impl HireSettleContract {
         false
     }
 
-    /// If the engagement has a recognised referrer, reduce the given bps
-    /// by the admin-configured referral discount (never below 0).
-    pub(crate) fn apply_referral_discount(env: &Env, bps: u32, referrer: &Option<Address>) -> u32 {
+    /// Reduce the given bps by the referral discount (if the engagement's
+    /// referrer is recognised) plus the promo discount (issue #759). The sum
+    /// is capped at the admin's max stacked discount and the result never
+    /// goes below 0.
+    pub(crate) fn apply_discounts(
+        env: &Env,
+        bps: u32,
+        referrer: &Option<Address>,
+        promo_bps: u32,
+    ) -> u32 {
+        let mut referral_bps: u32 = 0;
         if let Some(ref_addr) = referrer {
             if Self::is_recognised_referrer(env, ref_addr) {
-                let discount: u32 = env
+                referral_bps = env
                     .storage()
                     .persistent()
                     .get(&DataKey::Config(ConfigKey::ReferralDiscountBps))
                     .unwrap_or(0u32);
-                return bps.saturating_sub(discount);
             }
         }
-        bps
+        let max_stacked: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::MaxStackedDiscountBps)
+            .unwrap_or(DEFAULT_MAX_STACKED_DISCOUNT_BPS);
+        let discount = referral_bps.saturating_add(promo_bps).min(max_stacked);
+        bps.saturating_sub(discount)
+    }
+
+    /// `sha256` of a promo code as supplied to `create_engagement` (issue #759).
+    pub(crate) fn hash_promo_code(env: &Env, code: &String) -> BytesN<32> {
+        let len = code.len();
+        if len == 0 || len > MAX_PROMO_CODE_LEN {
+            panic!("InvalidPromoCode");
+        }
+        let mut buf = [0u8; MAX_PROMO_CODE_LEN as usize];
+        code.copy_into_slice(&mut buf[..len as usize]);
+        env.crypto()
+            .sha256(&Bytes::from_slice(env, &buf[..len as usize]))
+            .to_bytes()
     }
 
     pub(crate) fn get_ledgers_per_day_internal(env: &Env) -> u32 {
@@ -767,6 +819,15 @@ impl HireSettleContract {
             // Issue #690: outflows are bounded by the per-token circuit breaker.
             Self::enforce_outflow_limit(env, token, delta.abs());
         }
+        // Issue #782: keep the engagement's department usage in step with its
+        // escrow, enforcing the department budget on funding.
+        if let Some((company, department)) = env
+            .storage()
+            .persistent()
+            .get::<_, (Address, String)>(&DataKey4::EngagementDepartment(engagement_id.clone()))
+        {
+            Self::apply_department_usage(env, &company, &department, token, delta);
+        }
         let key = DataKey3::EscrowBalance(engagement_id.clone());
         let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
         env.storage()
@@ -776,6 +837,36 @@ impl HireSettleContract {
             .persistent()
             .extend_ttl(&key, 100_000, 6_300_000);
         Self::add_token_aggregate(env, DataKey3::TokenLocked(token.clone()), delta);
+    }
+
+    /// Issue #782: apply `delta` of escrow to a company department's live
+    /// usage for `token`. Funding that would take usage above the department's
+    /// budget cap panics. Usage is tracked even when no cap is set, so a cap
+    /// added later reflects the escrow already held.
+    pub(crate) fn apply_department_usage(
+        env: &Env,
+        company: &Address,
+        department: &String,
+        token: &Address,
+        delta: i128,
+    ) {
+        let usage_key =
+            DataKey4::DepartmentUsage(company.clone(), department.clone(), token.clone());
+        let usage: i128 = env.storage().persistent().get(&usage_key).unwrap_or(0);
+        let updated = usage.saturating_add(delta).max(0);
+        if delta > 0 {
+            let budget_key =
+                DataKey4::DepartmentBudget(company.clone(), department.clone(), token.clone());
+            if let Some(cap) = env.storage().persistent().get::<_, i128>(&budget_key) {
+                if updated > cap {
+                    panic!("{}", ERR_DEPARTMENT_BUDGET_EXCEEDED);
+                }
+            }
+        }
+        env.storage().persistent().set(&usage_key, &updated);
+        env.storage()
+            .persistent()
+            .extend_ttl(&usage_key, 100_000, 6_300_000);
     }
 
     /// Record `amount` of escrow refunded to the company without being added
@@ -848,6 +939,14 @@ impl HireSettleContract {
         );
     }
 
+    /// Candidate referrer `(address, bps)` attached to an engagement at
+    /// creation, if any (issue #752).
+    pub(crate) fn candidate_referrer_of(env: &Env, engagement_id: &String) -> Option<(Address, u32)> {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::EngagementCandidateReferrer(engagement_id.clone()))
+    }
+
     // ----------------------------------------------------------
     // ISSUE #56 — CO-RECRUITER SPLIT PAYOUT
     // ----------------------------------------------------------
@@ -872,9 +971,30 @@ impl HireSettleContract {
     pub(crate) fn distribute_recruiter_payout(
         env: &Env,
         engagement: &Engagement,
+        net_payment: i128,
+        token_client: &token::Client,
+        apply_payout_preference: bool,
+    ) {
+        Self::distribute_recruiter_payout_for(
+            env,
+            engagement,
+            net_payment,
+            token_client,
+            apply_payout_preference,
+            false,
+        );
+    }
+
+    /// Same as [`Self::distribute_recruiter_payout`]; `is_placement` marks a
+    /// Placement payout, the only kind that pays the candidate referrer
+    /// (issue #752). Retention and Retainer payouts pass `false`.
+    pub(crate) fn distribute_recruiter_payout_for(
+        env: &Env,
+        engagement: &Engagement,
         mut net_payment: i128,
         token_client: &token::Client,
         apply_payout_preference: bool,
+        is_placement: bool,
     ) {
         // Issue #670: route the configured share of each recruiter payout to
         // the withholding address. This runs after platform / arbiter fees
@@ -898,6 +1018,28 @@ impl HireSettleContract {
                 );
             }
             net_payment -= amount;
+        }
+        // Issue #752: a candidate referrer takes its share of what remains
+        // after platform fee and withholding, on Placement payouts only.
+        if is_placement {
+            if let Some((referrer, bps)) = Self::candidate_referrer_of(env, &engagement.id) {
+                let amount = net_payment
+                    .checked_mul(bps as i128)
+                    .map(|v| v / FULL_SPLIT_BPS as i128)
+                    .unwrap_or(0)
+                    .min(net_payment.max(0));
+                if amount > 0 {
+                    Self::pay_or_credit_recruiter(env, engagement, token_client, &referrer, amount);
+                    env.events().publish(
+                        (
+                            soroban_sdk::Symbol::new(env, "candidate_referral_paid"),
+                            engagement.id.clone(),
+                        ),
+                        (referrer, amount),
+                    );
+                    net_payment -= amount;
+                }
+            }
         }
         let pull = Self::is_pull_payouts_internal(env, &engagement.id);
         let pay = |recipient: &Address, amount: i128| {

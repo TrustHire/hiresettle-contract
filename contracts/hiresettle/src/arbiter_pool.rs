@@ -68,6 +68,10 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .remove(&DataKey3::ArbiterSpecializations(address.clone()));
+        // Issue #770: availability likewise only means something for members.
+        env.storage()
+            .persistent()
+            .remove(&DataKey4::ArbiterUnavailable(address.clone()));
         env.events()
             .publish((Symbol::new(&env, "arbiter_pool_removed"),), address);
     }
@@ -155,6 +159,52 @@ impl HireSettleContract {
         until.is_some_and(|u| u > env.ledger().sequence())
     }
 
+    // ----------------------------------------------------------
+    // ISSUE #770 — ARBITER AVAILABILITY TOGGLE
+    // ----------------------------------------------------------
+
+    /// Pool member steps away from (`available = false`) or back into
+    /// (`available = true`) new panel draws. Unlike suspension, this is the
+    /// arbiter's own choice and needs no admin action. Unavailable members are
+    /// skipped by [`Self::create_engagement_random_panel`] and
+    /// [`Self::create_category_panel`]; panels already drawn are unaffected.
+    ///
+    /// # Panics
+    /// - `"NotInPool"` — the address is not a pool member.
+    ///
+    /// # Events
+    /// Emits `("arbiter_availability_set",)` with `(arbiter, available)`.
+    pub fn set_arbiter_available(env: Env, arbiter: Address, available: bool) {
+        arbiter.require_auth();
+        if !Self::get_arbiter_pool(env.clone()).contains(&arbiter) {
+            panic!("NotInPool");
+        }
+
+        let key = DataKey4::ArbiterUnavailable(arbiter.clone());
+        if available {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &true);
+            env.storage().persistent().extend_ttl(&key, 100_000, 6_300_000);
+        }
+        env.events().publish(
+            (Symbol::new(&env, "arbiter_availability_set"),),
+            (arbiter, available),
+        );
+    }
+
+    /// Whether `arbiter` is currently available for new panel draws. Members
+    /// default to available.
+    pub fn is_arbiter_available(env: Env, arbiter: Address) -> bool {
+        !Self::is_arbiter_unavailable(&env, &arbiter)
+    }
+
+    fn is_arbiter_unavailable(env: &Env, arbiter: &Address) -> bool {
+        env.storage()
+            .persistent()
+            .has(&DataKey4::ArbiterUnavailable(arbiter.clone()))
+    }
+
     fn set_arbiter_pool(env: &Env, pool: &Vec<Address>) {
         env.storage().persistent().set(&DataKey::ArbiterPool, pool);
         env.storage()
@@ -173,8 +223,9 @@ impl HireSettleContract {
     /// manipulability limits of the on-chain randomness source.
     ///
     /// # Panics
-    /// - `"ArbiterPoolTooSmall"` — the pool (excluding the company and
-    ///   recruiter) has fewer than `panel_size` members.
+    /// - `"ArbiterPoolTooSmall"` — fewer than `panel_size` members are
+    ///   eligible (the pool minus the company, the recruiter, suspended members
+    ///   and members marked unavailable).
     /// - Everything [`Self::create_engagement`] panics on, including
     ///   `"invalid quorum"` when `quorum` is 0 or exceeds `panel_size`.
     pub fn create_engagement_random_panel(
@@ -271,9 +322,11 @@ impl HireSettleContract {
         for member in pool.iter() {
             // Issue #562: suspended members sit out future draws but keep
             // their stats (and stay seated on already-drawn panels).
+            // Issue #770: so do members who have marked themselves unavailable.
             if member != *company
                 && member != *recruiter
                 && !Self::is_arbiter_suspended(env, &member)
+                && !Self::is_arbiter_unavailable(env, &member)
             {
                 let is_match = job_category
                     .is_some_and(|cat| Self::arbiter_has_specialization(env, &member, cat));
@@ -284,6 +337,8 @@ impl HireSettleContract {
                 }
             }
         }
+        // Suspended and unavailable members are already excluded above, so
+        // this counts only the members who can actually be seated.
         if matching.len() + general.len() < panel_size {
             panic!("ArbiterPoolTooSmall");
         }
@@ -456,7 +511,31 @@ impl HireSettleContract {
                 votes_cast: 0,
                 total_response_ledgers: 0,
                 missed_vote_deadlines: 0,
+                votes_scored: 0,
+                votes_with_majority: 0,
+                votes_overturned: 0,
             })
+    }
+
+    /// Return an arbiter's vote-accuracy summary (issue #772). Zeroed when the
+    /// arbiter has no recorded votes.
+    pub fn get_arbiter_accuracy(env: Env, arbiter: Address) -> ArbiterAccuracy {
+        let stats = Self::load_arbiter_stats(&env, &arbiter);
+        let bps = |count: u32| -> u32 {
+            if stats.votes_scored == 0 {
+                0
+            } else {
+                (count as u64 * 10_000 / stats.votes_scored as u64) as u32
+            }
+        };
+        ArbiterAccuracy {
+            votes_cast: stats.votes_cast,
+            votes_scored: stats.votes_scored,
+            votes_with_majority: stats.votes_with_majority,
+            votes_overturned: stats.votes_overturned,
+            majority_bps: bps(stats.votes_with_majority),
+            overturned_bps: bps(stats.votes_overturned),
+        }
     }
 
     fn store_arbiter_stats(env: &Env, arbiter: &Address, stats: &ArbiterStats) {
@@ -492,6 +571,55 @@ impl HireSettleContract {
         stats.votes_cast += 1;
         stats.total_response_ledgers += now.saturating_sub(raised_at) as u64;
         Self::store_arbiter_stats(env, arbiter, &stats);
+    }
+
+    /// Score every binary panel vote on a dispute against its outcome (issue
+    /// #772). Must run before the dispute's escalation flag and vote record are
+    /// cleared.
+    ///
+    /// The reference majority is `recruiter_won` for a normal resolution. For an
+    /// escalated dispute it is the side the panel backed when it was escalated
+    /// (`EscalatedMajority`); a tie there has no majority, so nothing is scored.
+    /// A vote on the reference side is "with majority", unless escalation
+    /// reversed the outcome, in which case it is "overturned". Every vote on a
+    /// scored dispute counts toward `votes_scored`.
+    pub(crate) fn score_panel_votes(
+        env: &Env,
+        engagement_id: &String,
+        milestone_index: u32,
+        record: &ArbiterVoteRecord,
+        recruiter_won: bool,
+    ) {
+        let majority_key = DataKey3::EscalatedMajority(engagement_id.clone(), milestone_index);
+        let escalated = env
+            .storage()
+            .persistent()
+            .has(&DataKey::EscalatedDispute(engagement_id.clone(), milestone_index));
+        let reference: Option<bool> = if escalated {
+            env.storage().persistent().get(&majority_key)
+        } else {
+            Some(recruiter_won)
+        };
+        env.storage().persistent().remove(&majority_key);
+
+        let Some(majority) = reference else {
+            return;
+        };
+        let overturned = majority != recruiter_won;
+        for i in 0..record.voted.len() {
+            let arbiter = record.voted.get(i).unwrap();
+            let vote = record.approvals.get(i).unwrap();
+            let mut stats = Self::load_arbiter_stats(env, &arbiter);
+            stats.votes_scored += 1;
+            if vote == majority {
+                if overturned {
+                    stats.votes_overturned += 1;
+                } else {
+                    stats.votes_with_majority += 1;
+                }
+            }
+            Self::store_arbiter_stats(env, &arbiter, &stats);
+        }
     }
 
     /// Record that `arbiter` was recused for missing a vote deadline (issue #560).
@@ -716,6 +844,7 @@ impl HireSettleContract {
             retention_days,
             config,
             false,
+            None,
         )
     }
 }

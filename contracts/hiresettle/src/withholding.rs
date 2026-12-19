@@ -22,11 +22,21 @@ impl HireSettleContract {
             0
         };
         let withholding_bps = engagement.withholding_bps;
+        let after_withholding = after_platform - withholding;
+        let candidate_referral = match Self::candidate_referrer_of(&env, &engagement_id) {
+            Some((_, bps)) => after_withholding
+                .checked_mul(bps as i128)
+                .map(|v| v / FULL_SPLIT_BPS as i128)
+                .unwrap_or(0)
+                .min(after_withholding.max(0)),
+            None => 0,
+        };
         PayoutBreakdown {
             gross,
             platform_fee,
             withholding,
-            net: after_platform - withholding,
+            candidate_referral,
+            net: after_withholding - candidate_referral,
             total_bps: platform_bps.saturating_add(withholding_bps),
         }
     }
