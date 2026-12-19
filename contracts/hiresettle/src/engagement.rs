@@ -1136,6 +1136,8 @@ impl HireSettleContract {
             env.storage()
                 .persistent()
                 .extend_ttl(&key, 100_000, 6_300_000);
+            // Issue #793: list the engagement under its oracle.
+            Self::index_oracle_engagement(&env, oracle, &engagement_id);
         }
 
         // Issue #572: index the external reference under the company.

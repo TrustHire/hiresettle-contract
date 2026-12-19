@@ -230,6 +230,9 @@
 //! | `NoCounterOffer` | — | `offers::accept_counter_offer`, `offers::reject_counter_offer`, `offers::withdraw_counter_offer` | 3 |
 //! | `NoEligibleRecruiters` | — | `offers::create_open_engagement` | 1 |
 //! | `NoEndLedger` | — | `engagement::close_engagement_at_end` | 1 |
+//! | `NoExternalRefChangeProposal` | — | `integrations::accept_external_ref_change` | 1 |
+//! | `NoOracleFraudCase` | — | `oracle_stake::rule_oracle_fraud`, `oracle_stake::slash_oracle_stake` | 2 |
+//! | `NoOracleStake` | — | `oracle_stake::slash_oracle_stake`, `oracle_stake::unstake_oracle`, `oracle_stake::withdraw_oracle_stake` | 3 |
 //! | `NoPendingDisputeWindowProposal` | — | `disputes::accept_dispute_window_override`, `disputes::reject_dispute_window_override` | 2 |
 //! | `NoPendingVoters` | — | `disputes::enforce_vote_deadline` | 1 |
 //! | `NoProofToWithdraw` | — | `milestones::withdraw_proof` | 1 |
@@ -241,6 +244,7 @@
 //! | `NoStreamedPayout` | — | `milestones::claim_streamed_payout` | 1 |
 //! | `NoteHashTooLong` | — | `milestones::confirm_milestone_with_note`, `timeline::add_engagement_note` | 2 |
 //! | `NotInPool` | — | `arbiter_pool::remove_arbiter_pool_member`, `arbiter_pool::set_arbiter_specializations`, `arbiter_pool::suspend_arbiter_pool_member`, `arbiter_pool::unsuspend_arbiter_pool_member` | 4 |
+//! | `NotOracleConfirmed` | — | `oracle_stake::report_oracle_fraud` | 2 |
 //! | `NotRated` | — | `ratings::respond_to_rating` | 1 |
 //! | `NotVoted` | — | `disputes::change_arbiter_vote` | 3 |
 //! | `NoUnbondingStake` | — | `staking::withdraw_sponsor_stake`, `staking::withdraw_unbonded_stake` | 4 |

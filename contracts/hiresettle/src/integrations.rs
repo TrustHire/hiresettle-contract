@@ -35,6 +35,10 @@ impl HireSettleContract {
     /// `("placement_oracle_added",)` with `oracle`.
     pub fn add_placement_oracle(env: Env, admin: Address, oracle: Address) {
         Self::assert_admin(&env, &admin);
+        // Issue #788: new registrations must be staked once a minimum is set.
+        if !Self::oracle_meets_min_stake(&env, &oracle, false) {
+            panic!("OracleStakeRequired");
+        }
         let key = DataKey4::PlacementOracle(oracle.clone());
         if !env.storage().persistent().has(&key) {
             let generation = Self::next_placement_oracle_generation(&env);
@@ -340,6 +344,54 @@ impl HireSettleContract {
     }
 
     // ----------------------------------------------------------
+    // ISSUE #793 — ENGAGEMENTS BY ORACLE
+    // ----------------------------------------------------------
+
+    /// Page of engagement IDs that named `oracle` at creation (issue #793).
+    pub fn get_engagements_by_oracle(
+        env: Env,
+        oracle: Address,
+        page: u32,
+        page_size: u32,
+    ) -> Vec<String> {
+        let ids: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::OracleEngagements(oracle))
+            .unwrap_or_else(|| Vec::new(&env));
+        let size = page_size.min(MAX_ORACLE_ENGAGEMENTS_PAGE_SIZE);
+        let start = page.saturating_mul(size);
+        if size == 0 || start >= ids.len() {
+            return Vec::new(&env);
+        }
+        ids.slice(start..start.saturating_add(size).min(ids.len()))
+    }
+
+    /// Number of engagements that named `oracle` at creation (issue #793).
+    pub fn get_engagement_count_by_oracle(env: Env, oracle: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get::<DataKey4, Vec<String>>(&DataKey4::OracleEngagements(oracle))
+            .map(|ids| ids.len())
+            .unwrap_or(0)
+    }
+
+    /// Append `engagement_id` to `oracle`'s engagement index.
+    pub(crate) fn index_oracle_engagement(env: &Env, oracle: &Address, engagement_id: &String) {
+        let key = DataKey4::OracleEngagements(oracle.clone());
+        let mut ids: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(env));
+        ids.push_back(engagement_id.clone());
+        env.storage().persistent().set(&key, &ids);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+    }
+
+    // ----------------------------------------------------------
     // ISSUE #669 — INVOICE REFERENCE ON MILESTONE PAYOUTS
     // ----------------------------------------------------------
 
@@ -356,6 +408,7 @@ impl HireSettleContract {
     /// - `"unauthorized"` — caller is not the recruiter or recruiter co-signer.
     /// - `"invalid milestone index"` — `milestone_index` is out of bounds.
     /// - `"InvoiceRefLocked"` — the milestone is already `Confirmed` or `Resolved`.
+    /// - `"DuplicateInvoiceRef"` — another milestone of the company holds it.
     ///
     /// # Events
     /// `("milestone_invoice_ref_set", engagement_id)` with
@@ -392,11 +445,27 @@ impl HireSettleContract {
             panic!("InvoiceRefLocked");
         }
 
+        // Issue #790: one milestone per (company, invoice_ref).
+        let target = (engagement_id.clone(), milestone_index);
+        let index_key = DataKey4::InvoiceRefIndex(engagement.company.clone(), invoice_ref.clone());
+        let holder: Option<(String, u32)> = env.storage().persistent().get(&index_key);
+        if holder.is_some_and(|h| h != target) {
+            panic!("DuplicateInvoiceRef");
+        }
+
         let key = DataKey4::MilestoneInvoiceRef(engagement_id.clone(), milestone_index);
+        let old_ref: Option<String> = env.storage().persistent().get(&key);
+        if let Some(old_ref) = old_ref {
+            Self::unindex_invoice_ref(&env, &engagement.company, &old_ref, &target);
+        }
         env.storage().persistent().set(&key, &invoice_ref);
         env.storage()
             .persistent()
             .extend_ttl(&key, 100_000, 6_300_000);
+        env.storage().persistent().set(&index_key, &target);
+        env.storage()
+            .persistent()
+            .extend_ttl(&index_key, 100_000, 6_300_000);
 
         env.events().publish(
             (Symbol::new(&env, "milestone_invoice_ref_set"), engagement_id),
@@ -413,6 +482,73 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .get(&DataKey4::MilestoneInvoiceRef(engagement_id, milestone_index))
+    }
+
+    /// `(engagement_id, milestone_index)` holding `invoice_ref` for `company` (issue #790).
+    pub fn get_milestone_by_invoice_ref(
+        env: Env,
+        company: Address,
+        invoice_ref: String,
+    ) -> Option<(String, u32)> {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::InvoiceRefIndex(company, invoice_ref))
+    }
+
+    /// Remove `(company, invoice_ref)` from the index if `target` holds it.
+    fn unindex_invoice_ref(
+        env: &Env,
+        company: &Address,
+        invoice_ref: &String,
+        target: &(String, u32),
+    ) {
+        let key = DataKey4::InvoiceRefIndex(company.clone(), invoice_ref.clone());
+        let holder: Option<(String, u32)> = env.storage().persistent().get(&key);
+        if holder.as_ref() == Some(target) {
+            env.storage().persistent().remove(&key);
+        }
+    }
+
+    /// Move the engagement's indexed invoice references from `old_company`
+    /// to `new_company` on `transfer_company` (issue #790).
+    ///
+    /// # Panics
+    /// - `"DuplicateInvoiceRef"` — `new_company` already uses one of them.
+    pub(crate) fn reindex_invoice_refs(
+        env: &Env,
+        engagement: &Engagement,
+        engagement_id: &String,
+        old_company: &Address,
+        new_company: &Address,
+    ) {
+        if old_company == new_company {
+            return;
+        }
+        for i in 0..engagement.milestones.len() {
+            let invoice_ref: Option<String> = env
+                .storage()
+                .persistent()
+                .get(&DataKey4::MilestoneInvoiceRef(engagement_id.clone(), i));
+            let Some(invoice_ref) = invoice_ref else {
+                continue;
+            };
+            let target = (engagement_id.clone(), i);
+            let old_key = DataKey4::InvoiceRefIndex(old_company.clone(), invoice_ref.clone());
+            let holder: Option<(String, u32)> = env.storage().persistent().get(&old_key);
+            if holder.as_ref() != Some(&target) {
+                // Set before the index existed: nothing to move.
+                continue;
+            }
+            let new_key = DataKey4::InvoiceRefIndex(new_company.clone(), invoice_ref);
+            if env.storage().persistent().has(&new_key) {
+                panic!("DuplicateInvoiceRef");
+            }
+            env.storage().persistent().remove(&old_key);
+            env.storage().persistent().set(&new_key, &target);
+            env.storage()
+                .persistent()
+                .extend_ttl(&new_key, 100_000, 6_300_000);
+        }
     }
 
     /// The payout receipt written when the milestone was confirmed, if any.
@@ -561,6 +697,126 @@ impl HireSettleContract {
             .persistent()
             .remove(&DataKey4::ExternalRef(old_company.clone(), external_ref.clone()));
         Self::index_external_ref(env, new_company, &external_ref, engagement_id);
+    }
+
+    // ----------------------------------------------------------
+    // ISSUE #791 — EXTERNAL REFERENCE CHANGE BY MUTUAL CONSENT
+    // ----------------------------------------------------------
+
+    /// Company or recruiter side proposes a new external reference (issue #791).
+    pub fn propose_external_ref_change(
+        env: Env,
+        proposer: Address,
+        engagement_id: String,
+        new_external_ref: String,
+    ) {
+        Self::assert_not_paused(&env);
+        Self::assert_engagement_not_paused(&env, &engagement_id);
+        proposer.require_auth();
+
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        if Self::is_terminal_status(&engagement.status) {
+            panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
+        }
+        let proposed_by_company =
+            if Self::is_authorized_company(&env, &proposer, &engagement.company) {
+                true
+            } else if Self::is_authorized_recruiter(&env, &proposer, &engagement.recruiter) {
+                false
+            } else {
+                panic!("{}", ERR_UNAUTHORIZED);
+            };
+        if Self::get_engagement_external_ref(env.clone(), engagement_id.clone())
+            == Some(new_external_ref.clone())
+        {
+            panic!("ExternalRefUnchanged");
+        }
+        Self::validate_external_ref(&env, &engagement.company, &new_external_ref);
+
+        let expires_at_ledger = env
+            .ledger()
+            .sequence()
+            .saturating_add(Self::get_amendment_ttl(env.clone()));
+        let proposal = ExternalRefChangeProposal {
+            proposer: proposer.clone(),
+            proposed_by_company,
+            new_external_ref: new_external_ref.clone(),
+            expires_at_ledger,
+        };
+        let key = DataKey4::ExternalRefChange(engagement_id.clone());
+        env.storage().persistent().set(&key, &proposal);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+
+        env.events().publish(
+            (Symbol::new(&env, "external_ref_change_proposed"), engagement_id),
+            (proposer, new_external_ref, expires_at_ledger),
+        );
+    }
+
+    /// The other side accepts a pending external reference change (issue #791).
+    pub fn accept_external_ref_change(env: Env, acceptor: Address, engagement_id: String) {
+        Self::assert_not_paused(&env);
+        Self::assert_engagement_not_paused(&env, &engagement_id);
+        acceptor.require_auth();
+
+        let key = DataKey4::ExternalRefChange(engagement_id.clone());
+        let proposal: ExternalRefChangeProposal = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| panic!("NoExternalRefChangeProposal"));
+        if env.ledger().sequence() > proposal.expires_at_ledger {
+            panic!("ExternalRefChangeExpired");
+        }
+
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        if Self::is_terminal_status(&engagement.status) {
+            panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
+        }
+        let is_counterparty = if proposal.proposed_by_company {
+            Self::is_authorized_recruiter(&env, &acceptor, &engagement.recruiter)
+        } else {
+            Self::is_authorized_company(&env, &acceptor, &engagement.company)
+        };
+        if !is_counterparty {
+            panic!("{}", ERR_UNAUTHORIZED);
+        }
+        // The reference may have been taken since the proposal.
+        let new_ref = proposal.new_external_ref;
+        Self::validate_external_ref(&env, &engagement.company, &new_ref);
+
+        let ref_key = DataKey4::EngagementExternalRef(engagement_id.clone());
+        let old_ref: Option<String> = env.storage().persistent().get(&ref_key);
+        if let Some(ref old) = old_ref {
+            let old_key = DataKey4::ExternalRef(engagement.company.clone(), old.clone());
+            let holder: Option<String> = env.storage().persistent().get(&old_key);
+            if holder.as_ref() == Some(&engagement_id) {
+                env.storage().persistent().remove(&old_key);
+            }
+        }
+        Self::index_external_ref(&env, &engagement.company, &new_ref, &engagement_id);
+        env.storage().persistent().set(&ref_key, &new_ref);
+        env.storage()
+            .persistent()
+            .extend_ttl(&ref_key, 100_000, 6_300_000);
+        env.storage().persistent().remove(&key);
+
+        env.events().publish(
+            (Symbol::new(&env, "external_ref_changed"), engagement_id),
+            (old_ref, new_ref),
+        );
+    }
+
+    /// Pending external reference change, if any (issue #791).
+    pub fn get_external_ref_change_proposal(
+        env: Env,
+        engagement_id: String,
+    ) -> Option<ExternalRefChangeProposal> {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::ExternalRefChange(engagement_id))
     }
 
     // ----------------------------------------------------------

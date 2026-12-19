@@ -231,8 +231,8 @@ impl HireSettleContract {
 
     /// Admin transfers to `to` the tokens held by the contract beyond every
     /// tracked balance (see the module docs), and returns the amount sent.
-    /// Escrow, pooled balances, pull-payout credits, bonds, rebates and
-    /// streamed payouts are all excluded, so tracked funds can never be
+    /// Escrow, pooled balances, pull-payout credits, bonds, rebates,
+    /// streamed payouts and oracle stakes are all excluded, so tracked funds can never be
     /// withdrawn this way.
     ///
     /// When a config cosigner is set and `FN_RECOVER_STRAY_TOKENS` (7) is in
@@ -304,7 +304,9 @@ impl HireSettleContract {
         ]
         .into_iter()
         .map(|key| Self::token_aggregate(env, key))
-        .sum()
+        .sum::<i128>()
+            // Issue #788: placement oracle stakes.
+            + Self::oracle_staked_total(env, token)
     }
 
     fn token_aggregate(env: &Env, key: DataKey3) -> i128 {
