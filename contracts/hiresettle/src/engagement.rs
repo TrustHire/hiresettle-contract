@@ -988,6 +988,11 @@ impl HireSettleContract {
         {
             Self::escrow_co_recruiter_bond(&env, &engagement_id, co_recruiter, &token, bond_amount);
         }
+        // Issue #753: the company funds the candidate's sign-on bonus on top of
+        // `total_amount`, so it is never part of the fee or payout base.
+        if let Some(bonus_amount) = config.candidate_bonus {
+            Self::escrow_candidate_bonus(&env, &engagement_id, &company, &token, bonus_amount);
+        }
 
         // Issue #759: redeem an optional promo code. The usage check and the
         // increment happen in this one transaction, so a panic rolls back both
@@ -1976,6 +1981,9 @@ impl HireSettleContract {
                 }
                 Self::distribute_recruiter_payout(&env, &engagement, net_payment, &token_client, true);
             }
+            // Issue #753: closing at the deadline confirms this proof and pays the bonus.
+            Self::pay_candidate_bonus(&env, &engagement, i);
+
             let mut updated = m.clone();
             updated.status = MilestoneStatus::Confirmed;
             engagement.milestones.set(i, updated);

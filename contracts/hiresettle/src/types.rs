@@ -696,6 +696,15 @@ pub struct RecruiterBond {
     /// have not yet been re-confirmed/resolved.
     pub rejected_milestones: Vec<u32>,
 }
+/// Candidate sign-on bonus escrowed at engagement creation (issue #753).
+#[contracttype]
+#[derive(Clone)]
+pub struct CandidateBonus {
+    /// Bonus amount locked in escrow.
+    pub amount: i128,
+    /// Whether the bonus was paid to the candidate or refunded to the company.
+    pub settled: bool,
+}
 /// Shared arbiter panel registered under a bundle id (issue #464).
 #[contracttype]
 #[derive(Clone)]

@@ -155,6 +155,17 @@ impl HireSettleContract {
                     }
                 }
             }
+            // Issue #753: an unsettled candidate sign-on bonus is held in the
+            // same bucket as the other bonds.
+            if let Some(bonus) = env
+                .storage()
+                .persistent()
+                .get::<DataKey2, CandidateBonus>(&DataKey2::CandidateBonus(id.clone()))
+            {
+                if !bonus.settled {
+                    summed_bonds += bonus.amount;
+                }
+            }
             let engagement = Self::get_engagement_internal(&env, &id);
             for i in 0..engagement.milestones.len() {
                 if let Some(stream) = env

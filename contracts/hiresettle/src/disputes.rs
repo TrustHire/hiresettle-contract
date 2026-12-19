@@ -3144,6 +3144,9 @@ impl HireSettleContract {
         }
         Self::distribute_recruiter_payout(&env, &engagement, net_payment, &token_client, true);
 
+        // Issue #753: a Placement confirmed by the window lapse pays the bonus.
+        Self::pay_candidate_bonus(&env, &engagement, milestone_index);
+
         let old_status = milestone.status.clone();
         milestone.status = MilestoneStatus::Confirmed;
         engagement.milestones.set(milestone_index, milestone);

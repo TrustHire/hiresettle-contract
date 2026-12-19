@@ -1188,6 +1188,35 @@ impl HireSettleContract {
             }
         }
 
+        // Issue #747: a milestone confirmed after the confirm window costs the
+        // company a penalty, paid from its pooled balance (never from any
+        // engagement's escrow) and credited to the recruiter. Debiting the pool
+        // panics without mutating state if it cannot cover the penalty.
+        let penalty_bps = Self::get_late_confirm_penalty_bps(env.clone());
+        let window = Self::get_confirm_window(env.clone());
+        if penalty_bps > 0
+            && env.ledger().sequence() > milestone.proof_submitted_at.saturating_add(window)
+        {
+            let penalty = full_share * penalty_bps as i128 / FULL_SPLIT_BPS as i128;
+            if penalty > 0 {
+                Self::debit_company_pool(env, &engagement.company, &engagement.token, penalty);
+                let token_client = token::Client::new(env, &engagement.token);
+                Self::distribute_recruiter_payout(env, &engagement, penalty, &token_client, true);
+                env.events().publish(
+                    (
+                        Symbol::new(env, "late_confirmation_penalty"),
+                        engagement_id.clone(),
+                    ),
+                    (milestone_index, penalty),
+                );
+            }
+        }
+
+        // Issue #753: pay the candidate's sign-on bonus before `settle_bonds`
+        // below, so a bonus paid here is not refunded when this confirmation
+        // completes the engagement.
+        Self::pay_candidate_bonus(env, &engagement, milestone_index);
+
         let old_status = milestone.status.clone();
         milestone.status = MilestoneStatus::Confirmed;
         engagement
@@ -1491,6 +1520,9 @@ impl HireSettleContract {
                 );
             }
         }
+
+        // Issue #753: partial confirmation of a Placement confirms it too.
+        Self::pay_candidate_bonus(&env, &engagement, milestone_index);
 
         let old_status = milestone.status.clone();
         milestone.status = MilestoneStatus::Confirmed;
@@ -2010,6 +2042,9 @@ impl HireSettleContract {
             }
             Self::distribute_recruiter_payout(&env, &engagement, net_payment, &token_client, true);
 
+            // Issue #753: batch confirmation pays the candidate bonus too.
+            Self::pay_candidate_bonus(&env, &engagement, idx);
+
             let old_status = m.status.clone();
             m.status = MilestoneStatus::Confirmed;
             engagement.milestones.set(idx, m);
@@ -2115,6 +2150,33 @@ impl HireSettleContract {
             .instance()
             .get(&DataKey::Config(ConfigKey::ConfirmWindow))
             .unwrap_or(DEFAULT_CONFIRM_WINDOW_LEDGERS)
+    }
+
+    /// Issue #747: admin sets the late-confirmation penalty in basis points
+    /// of the milestone gross. `0` (the default) disables it. A milestone
+    /// confirmed after `proof_submitted_at + confirm_window` costs the company
+    /// this much from its pooled balance, credited to the recruiter.
+    ///
+    /// # Panics
+    /// - `"InvalidPenaltyBps"` — `bps` exceeds 10 000.
+    pub fn set_late_confirm_penalty_bps(env: Env, admin: Address, bps: u32) {
+        Self::assert_admin(&env, &admin);
+        if bps > FULL_SPLIT_BPS {
+            panic!("InvalidPenaltyBps");
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::Config(ConfigKey::LateConfirmPenaltyBps), &bps);
+        env.events()
+            .publish((Symbol::new(&env, "late_confirm_penalty_set"),), bps);
+    }
+
+    /// Return the late-confirmation penalty in basis points (`0` = disabled).
+    pub fn get_late_confirm_penalty_bps(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::LateConfirmPenaltyBps))
+            .unwrap_or(0u32)
     }
 
     // ----------------------------------------------------------
