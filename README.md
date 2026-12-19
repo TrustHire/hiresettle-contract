@@ -166,7 +166,7 @@ stellar contract invoke --id "$CONTRACT" --source company --network testnet \
     "bundle_id":null,"fund_from_pool":false,"snapshot_fee_tier":false,
     "co_recruiter_bond_amount":null,"pull_payouts":false,
     "require_recruiter_acceptance":false,"end_ledger":null,
-    "placement_oracle":null,"external_ref":null}'
+    "placement_oracles":[],"oracle_quorum":0,"external_ref":null}'
 ```
 
 This call transfers 100 XLM from the company to the contract. The contract sets each milestone's `valid_after_ledger` and `status` itself, so pass `0`, `""` and the starting status shown in the command. `recruiter_split_bps: 10000` sends the whole payout to the recruiter because there is no co-recruiter.

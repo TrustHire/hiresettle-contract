@@ -295,6 +295,55 @@ impl HireSettleContract {
         );
     }
 
+    /// The configured candidate declines the offer on the Placement milestone
+    /// (issue #786). Only the configured candidate may decline, and only while
+    /// the Placement milestone is not yet confirmed.
+    ///
+    /// A declined placement blocks confirmation of its current proof, and the
+    /// company may start a replacement via `request_replacement` without
+    /// raising a dispute.
+    ///
+    /// # Events
+    /// `("candidate_declined", engagement_id)` with `candidate` as data.
+    pub fn candidate_decline(env: Env, candidate: Address, engagement_id: String) {
+        Self::assert_not_paused(&env);
+        Self::assert_engagement_not_paused(&env, &engagement_id);
+        candidate.require_auth();
+
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        let configured = engagement
+            .candidate
+            .clone()
+            .unwrap_or_else(|| panic!("NoCandidateConfigured"));
+        if candidate != configured {
+            panic!("{}", ERR_UNAUTHORIZED);
+        }
+
+        if engagement.status != EngagementStatus::Active {
+            panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
+        }
+
+        // The Placement milestone is always index 0 (see `request_replacement`).
+        let milestone = Self::get_milestone_or_panic(&engagement, 0);
+        if milestone.kind != MilestoneKind::Placement {
+            panic!("OnlyPlacementMilestonesCanBeDeclined");
+        }
+        if milestone.status == MilestoneStatus::Confirmed
+            || milestone.status == MilestoneStatus::Resolved
+        {
+            panic!("placement already confirmed");
+        }
+
+        let key = DataKey4::PlacementDeclined(engagement_id.clone(), 0);
+        env.storage().persistent().set(&key, &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+
+        env.events()
+            .publish((Symbol::new(&env, "candidate_declined"), engagement_id), candidate);
+    }
+
     /// Admin sets the candidate-duplicate window in ledgers (issue #573).
     /// `0` disables duplicate detection while commitments are still recorded.
     pub fn set_candidate_duplicate_window(env: Env, admin: Address, window_ledgers: u32) {
@@ -415,7 +464,7 @@ impl HireSettleContract {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
 
-        if !Self::is_authorized_recruiter(&env, &recruiter, &engagement.recruiter) {
+        if !Self::is_proof_submitter(&env, &recruiter, &engagement.recruiter) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 
@@ -578,7 +627,7 @@ impl HireSettleContract {
         if engagement.status != EngagementStatus::Active {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
-        if !Self::is_authorized_recruiter(&env, &recruiter, &engagement.recruiter) {
+        if !Self::is_proof_submitter(&env, &recruiter, &engagement.recruiter) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 
@@ -971,6 +1020,16 @@ impl HireSettleContract {
 
         if milestone.status != MilestoneStatus::ProofSubmitted {
             panic!("milestone proof not yet submitted");
+        }
+
+        // Issue #786: a candidate who declined the Placement blocks its proof.
+        if milestone.kind == MilestoneKind::Placement
+            && env
+                .storage()
+                .persistent()
+                .has(&DataKey4::PlacementDeclined(engagement_id.clone(), milestone_index))
+        {
+            panic!("PlacementDeclined");
         }
 
         // Issue #654: when a candidate is configured, a Placement proof cannot

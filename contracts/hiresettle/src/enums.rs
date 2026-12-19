@@ -471,6 +471,12 @@ pub enum ExtKey {
     SplitWithheld(String),
     /// Standing vote delegate for (engagement_id, arbiter) (issue #463).
     ArbiterVoteDelegate(String, Address),
+    /// Temporary proof-submission delegate for a recruiter: `(delegate, until_ledger)`.
+    RecruiterDelegate(Address),
+    /// Recruiters belonging to a registered agency account (issue #783).
+    AgencyMembers(Address),
+    /// The single agency a recruiter belongs to, if any (issue #783).
+    RecruiterAgency(Address),
     /// Address authorized to pause/unpause the contract (role-based admin).
     Pauser,
     /// Address authorized to manage platform fees and treasuries (role-based admin).
@@ -719,10 +725,19 @@ pub enum DataKey3 {
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey4 {
-    /// Admin-managed placement oracle registry (issue #667).
+    /// Admin-managed placement oracle registry (issue #667). Value is the
+    /// oracle's registration generation (issue #787): re-registering assigns a
+    /// new one, so votes cast under a removed registration no longer count.
     PlacementOracle(Address),
-    /// Placement oracle an engagement opted into at creation (issue #667).
-    EngagementOracle(String),
+    /// Counter that issues `PlacementOracle` generations (issue #787).
+    PlacementOracleGen,
+    /// Placement oracles and quorum an engagement opted into at creation
+    /// (issue #667, #787). Value is `(oracles, quorum)`.
+    EngagementOracles(String),
+    /// A placement oracle's pending vote on a milestone (issue #787), keyed by
+    /// `(engagement_id, milestone_index, oracle)`. Value is
+    /// `(proof_submitted_at, registration_generation)` at the time it was cast.
+    OracleVote(String, u32, Address),
     /// Recruiter-supplied invoice reference for (engagement_id,
     /// milestone_index) (issue #669). Locked once the milestone is confirmed.
     MilestoneInvoiceRef(String, u32),
