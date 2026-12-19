@@ -34,7 +34,7 @@ extern crate std;
 use super::*;
 use soroban_sdk::{
     testutils::{Address as _, Events, Ledger, MockAuth, MockAuthInvoke},
-    contract, contractimpl, token, vec, Address, Env, IntoVal, String, Symbol,
+    contract, contractimpl, token, vec, Address, BytesN, Env, IntoVal, String, Symbol,
     TryIntoVal,
     Vec,
 };
@@ -202,6 +202,7 @@ fn default_config(env: &Env) -> EngagementConfig {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        candidate_referrer: None,
     }
 }
 
@@ -1526,6 +1527,7 @@ fn test_metadata_hash_present() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            candidate_referrer: None,
         },
     );
 
@@ -1596,6 +1598,7 @@ fn test_metadata_hash_empty_string_rejected() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            candidate_referrer: None,
         },
     );
 }
@@ -1635,6 +1638,7 @@ fn test_co_recruiter_60_40_split() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -1739,6 +1743,7 @@ fn test_split_bps_over_10000_rejected() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -1791,6 +1796,7 @@ fn test_co_recruiter_gets_remainder() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -1858,6 +1864,7 @@ fn test_co_recruiter_summary_fields() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -1914,6 +1921,7 @@ fn test_split_bps_10000_accepted() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -7886,6 +7894,7 @@ fn test_co_recruiter_split_with_platform_fee() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -8311,6 +8320,7 @@ fn test_co_recruiter_split_with_odd_percentage_remainder() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        candidate_referrer: None,
     };
 
     client.create_engagement(
@@ -9735,6 +9745,7 @@ fn test_split_amendment_applies_to_future_not_past() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            candidate_referrer: None,
         },
     );
 
@@ -9799,6 +9810,7 @@ fn test_split_amendment_proposer_cannot_accept() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            candidate_referrer: None,
         },
     );
     client.propose_split_amendment(&recruiter, &eng_id, &5_000);
@@ -9834,6 +9846,7 @@ fn test_split_amendment_expires() {
             recruiter_splits: None,
             withholding_address: None,
             withholding_bps: 0,
+            candidate_referrer: None,
         },
     );
     client.set_amendment_ttl(&company, &100);
@@ -15757,6 +15770,7 @@ fn test_fees_with_co_recruiter_split_distribution() {
         recruiter_splits: None,
         withholding_address: None,
         withholding_bps: 0,
+        candidate_referrer: None,
     };
 
     let eng_id = String::from_str(&env, "ENG-FEE-CO");
@@ -16323,3 +16337,288 @@ fn test_leave_agency_without_membership_rejected() {
 // ============================================================
 // ADDITIONAL COMPREHENSIVE TESTS (Second Set)
 // ============================================================
+
+// ============================================================
+// ISSUE #757 — OPEN OFFER APPLICATIONS
+// ============================================================
+
+fn create_open_offer(
+    env: &Env,
+    client: &HireSettleContractClient,
+    token_id: &Address,
+    company: &Address,
+    eligible: &Vec<Address>,
+    arbiter: &Address,
+    id: &str,
+) {
+    client.create_open_engagement(
+        &String::from_str(env, id),
+        company,
+        eligible,
+        &ArbiterSetup {
+            arbiters: vec![env, arbiter.clone()],
+            quorum: 1,
+            weights: None,
+        },
+        token_id,
+        &1_000_000_000,
+        &String::from_str(env, "Senior Engineer"),
+        &build_milestones(env),
+        &vec![env, 30u32, 90u32],
+        &default_config(),
+    );
+}
+
+#[test]
+fn test_open_offer_first_come_default_unchanged() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let other = Address::generate(&env);
+    let eligible = vec![&env, recruiter.clone(), other];
+    let id = String::from_str(&env, "OPEN-FCFS");
+
+    assert!(!client.get_open_offer_application_mode());
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-FCFS");
+    client.accept_engagement(&recruiter, &id);
+
+    let eng = client.get_engagement(&id);
+    assert_eq!(eng.status, EngagementStatus::Active);
+    assert_eq!(eng.recruiter, recruiter);
+}
+
+#[test]
+fn test_open_offer_application_mode_select_applicant_binds_choice() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let other = Address::generate(&env);
+    let eligible = vec![&env, recruiter.clone(), other.clone()];
+    let id = String::from_str(&env, "OPEN-APPLY");
+
+    client.set_open_offer_application_mode(&company, &true);
+    assert!(client.get_open_offer_application_mode());
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-APPLY");
+
+    client.apply_to_open_offer(&recruiter, &id, &String::from_str(&env, "pitch-1"));
+    client.apply_to_open_offer(&other, &id, &String::from_str(&env, "pitch-2"));
+    let applications = client.get_open_offer_applications(&id);
+    assert_eq!(applications.len(), 2);
+    assert_eq!(applications.get(0).unwrap().applicant, recruiter);
+
+    client.select_applicant(&company, &id, &other);
+
+    let eng = client.get_engagement(&id);
+    assert_eq!(eng.status, EngagementStatus::Active);
+    assert_eq!(eng.recruiter, other);
+    assert!(!client.is_open_offer(&id));
+    assert_eq!(client.get_open_offer_applications(&id).len(), 0);
+}
+
+#[test]
+#[should_panic(expected = "OpenOfferApplicationModeEnabled")]
+fn test_open_offer_accept_engagement_blocked_in_application_mode() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eligible = vec![&env, recruiter.clone()];
+    let id = String::from_str(&env, "OPEN-BLOCK");
+
+    client.set_open_offer_application_mode(&company, &true);
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-BLOCK");
+    client.accept_engagement(&recruiter, &id);
+}
+
+#[test]
+#[should_panic(expected = "OpenOfferApplicationModeDisabled")]
+fn test_open_offer_apply_rejected_when_mode_off() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eligible = vec![&env, recruiter.clone()];
+    let id = String::from_str(&env, "OPEN-OFF");
+
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-OFF");
+    client.apply_to_open_offer(&recruiter, &id, &String::from_str(&env, "pitch"));
+}
+
+#[test]
+#[should_panic(expected = "RecruiterNotEligible")]
+fn test_open_offer_apply_rejected_for_non_allowlisted_recruiter() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let outsider = Address::generate(&env);
+    let eligible = vec![&env, recruiter.clone()];
+    let id = String::from_str(&env, "OPEN-OUT");
+
+    client.set_open_offer_application_mode(&company, &true);
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-OUT");
+    client.apply_to_open_offer(&outsider, &id, &String::from_str(&env, "pitch"));
+}
+
+#[test]
+#[should_panic(expected = "AlreadyApplied")]
+fn test_open_offer_duplicate_application_rejected() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eligible = vec![&env, recruiter.clone()];
+    let id = String::from_str(&env, "OPEN-DUP");
+
+    client.set_open_offer_application_mode(&company, &true);
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-DUP");
+    client.apply_to_open_offer(&recruiter, &id, &String::from_str(&env, "pitch"));
+    client.apply_to_open_offer(&recruiter, &id, &String::from_str(&env, "pitch"));
+}
+
+#[test]
+#[should_panic(expected = "NoApplication")]
+fn test_open_offer_select_without_application_rejected() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eligible = vec![&env, recruiter.clone()];
+    let id = String::from_str(&env, "OPEN-NOAPP");
+
+    client.set_open_offer_application_mode(&company, &true);
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-NOAPP");
+    client.select_applicant(&company, &id, &recruiter);
+}
+
+#[test]
+#[should_panic(expected = "unauthorized")]
+fn test_open_offer_select_by_non_company_rejected() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let stranger = Address::generate(&env);
+    let eligible = vec![&env, recruiter.clone()];
+    let id = String::from_str(&env, "OPEN-STRANGER");
+
+    client.set_open_offer_application_mode(&company, &true);
+    create_open_offer(&env, &client, &token_id, &company, &eligible, &arbiter, "OPEN-STRANGER");
+    client.apply_to_open_offer(&recruiter, &id, &String::from_str(&env, "pitch"));
+    client.select_applicant(&stranger, &id, &recruiter);
+}
+
+// ====================================================================
+// ISSUE #748 — SALARY-PERCENTAGE ENGAGEMENTS
+// ====================================================================
+
+fn create_salary_engagement_for_test(
+    env: &Env,
+    client: &HireSettleContractClient,
+    token_id: &Address,
+    company: &Address,
+    recruiter: &Address,
+    arbiter: &Address,
+    id: &str,
+    salary_commitment: BytesN<32>,
+    escrow_estimate: i128,
+) {
+    client.create_salary_engagement(
+        &String::from_str(env, id),
+        company,
+        recruiter,
+        &ArbiterSetup {
+            arbiters: vec![env, arbiter.clone()],
+            quorum: 1,
+            weights: None,
+        },
+        &SalaryEngagementParams {
+            token: token_id.clone(),
+            fee_bps: 2_000,
+            salary_commitment,
+            escrow_estimate,
+            job_title: String::from_str(env, "Senior Engineer"),
+            milestones: build_milestones(env),
+            retention_days: vec![env, 30u32, 90u32],
+            config: default_config(),
+        },
+    );
+}
+
+#[test]
+fn test_salary_reveal_settles_shortfall_and_pays_fee() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    let salary: i128 = 4_000_000_000;
+    let salt = BytesN::from_array(&env, &[7u8; 32]);
+    let commitment = client.hash_salary_commitment(&salary, &salt);
+
+    // Estimate 500M is below the real fee of 20% * 4B = 800M.
+    create_salary_engagement_for_test(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SAL-SHORT",
+        commitment, 500_000_000,
+    );
+    let eng_id = String::from_str(&env, "ENG-SAL-SHORT");
+    assert_eq!(client.get_engagement(&eng_id).total_amount, 500_000_000);
+
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://QmPlaced"));
+    client.confirm_placement_with_salary(&company, &eng_id, &0, &salary, &salt);
+
+    let eng = client.get_engagement(&eng_id);
+    assert_eq!(eng.total_amount, 800_000_000);
+    // Placement milestone is 30% of the revealed total.
+    assert_eq!(eng.released_amount, 240_000_000);
+    assert_eq!(token_client.balance(&recruiter), 240_000_000);
+    // Escrow now holds the revealed total minus what was paid out.
+    assert_eq!(token_client.balance(&contract_id), 560_000_000);
+    assert!(has_event(&env, "salary_revealed"));
+}
+
+#[test]
+fn test_salary_reveal_refunds_excess_escrow() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    let salary: i128 = 2_000_000_000;
+    let salt = BytesN::from_array(&env, &[9u8; 32]);
+    let commitment = client.hash_salary_commitment(&salary, &salt);
+
+    // Estimate 1B is above the real fee of 20% * 2B = 400M.
+    let before = token_client.balance(&company);
+    create_salary_engagement_for_test(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SAL-EXCESS",
+        commitment, 1_000_000_000,
+    );
+    let eng_id = String::from_str(&env, "ENG-SAL-EXCESS");
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://QmPlaced"));
+    client.confirm_placement_with_salary(&company, &eng_id, &0, &salary, &salt);
+
+    assert_eq!(client.get_engagement(&eng_id).total_amount, 400_000_000);
+    // 600M excess refunded, so the company is out 400M net. The contract still
+    // holds 400M less the 120M (30%) Placement payout to the recruiter.
+    assert_eq!(token_client.balance(&company), before - 400_000_000);
+    assert_eq!(token_client.balance(&recruiter), 120_000_000);
+    assert_eq!(token_client.balance(&contract_id), 280_000_000);
+}
+
+#[test]
+#[should_panic(expected = "SalaryCommitmentMismatch")]
+fn test_salary_reveal_wrong_salt_panics() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let salt = BytesN::from_array(&env, &[1u8; 32]);
+    let commitment = client.hash_salary_commitment(&4_000_000_000i128, &salt);
+
+    create_salary_engagement_for_test(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SAL-BADSALT",
+        commitment, 1_000_000_000,
+    );
+    let eng_id = String::from_str(&env, "ENG-SAL-BADSALT");
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://QmPlaced"));
+    let wrong_salt = BytesN::from_array(&env, &[2u8; 32]);
+    client.confirm_placement_with_salary(&company, &eng_id, &0, &4_000_000_000i128, &wrong_salt);
+}
+
+#[test]
+#[should_panic(expected = "SalaryNotRevealed")]
+fn test_salary_engagement_cannot_pay_before_reveal() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let salt = BytesN::from_array(&env, &[3u8; 32]);
+    let commitment = client.hash_salary_commitment(&4_000_000_000i128, &salt);
+
+    create_salary_engagement_for_test(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-SAL-NOREVEAL",
+        commitment, 1_000_000_000,
+    );
+    let eng_id = String::from_str(&env, "ENG-SAL-NOREVEAL");
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://QmPlaced"));
+    client.confirm_milestone(&company, &eng_id, &0);
+}

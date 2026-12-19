@@ -221,6 +221,9 @@ pub enum ConfigKey {
     /// engagement's recognised referrer instead of the treasury (issue #543).
     /// Absent or `0` ⇒ the whole fee goes to the treasury.
     ReferrerFeeShareBps,
+    /// Admin cap, in basis points, on the candidate referrer share an
+    /// engagement may grant (issue #752). Absent or `0` ⇒ no candidate referrers.
+    MaxCandidateReferralBps,
     /// Recency-weighted rating half-life in ledgers (issue #596). 0 ⇒ no decay.
     WeightedRatingHalfLife,
     /// When true, the proof cooldown discount uses the recency-weighted
@@ -782,9 +785,18 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
-    /// Set when the configured candidate declined the offer on a Placement
-    /// milestone, keyed by `(engagement_id, milestone_index)` (issue #786).
-    PlacementDeclined(String, u32),
+    /// Admin flag (instance storage): when `true`, open offers are claimed by
+    /// `select_applicant` from recruiters' applications instead of the
+    /// first-come `accept_engagement` (issue #757). Absent means first-come.
+    OpenOfferApplicationMode,
+    /// Applications an open offer has received, in arrival order, bounded by
+    /// `MAX_OPEN_OFFER_APPLICATIONS` (issue #757).
+    OpenOfferApplications(String),
+    /// Candidate referrer `(address, bps)` attached to an engagement at
+    /// creation (issue #752).
+    EngagementCandidateReferrer(String),
+    /// Hidden salary-percentage fee terms and reveal state (issue #748).
+    SalaryTerms(String),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

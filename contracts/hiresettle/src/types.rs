@@ -30,6 +30,32 @@ pub struct PaymentPlanParams {
     pub config: EngagementConfig,
 }
 
+/// Issue #748: bundled arguments for `create_salary_engagement`, keeping the
+/// contract function within Soroban's 10-parameter limit.
+#[contracttype]
+#[derive(Clone)]
+pub struct SalaryEngagementParams {
+    pub token: Address,
+    pub fee_bps: u32,
+    pub salary_commitment: BytesN<32>,
+    pub escrow_estimate: i128,
+    pub job_title: String,
+    pub milestones: Vec<Milestone>,
+    pub retention_days: Vec<u32>,
+    pub config: EngagementConfig,
+}
+
+/// Issue #748: hidden fee terms of a salary-percentage engagement. The fee is
+/// `salary * fee_bps / 10_000`, where `salary` is revealed (with its salt) when
+/// the Placement milestone is confirmed and checked against `commitment`.
+#[contracttype]
+#[derive(Clone)]
+pub struct SalaryTerms {
+    pub fee_bps: u32,
+    pub commitment: BytesN<32>,
+    pub revealed: bool,
+}
+
 /// A payment and workflow checkpoint belonging to an [`Engagement`]'s `milestones`.
 #[contracttype]
 #[derive(Clone)]
@@ -449,6 +475,11 @@ pub struct EngagementConfig {
     pub withholding_address: Option<Address>,
     /// Withholding rate in basis points (issue #670).
     pub withholding_bps: u32,
+    /// Optional candidate referrer `(address, bps)` (issue #752). `bps` is the
+    /// share of the recruiter's net payout, after platform fee and withholding,
+    /// paid to the referrer on each Placement payout. Capped by the admin's
+    /// `set_max_candidate_referral_bps`. `None` pays no referrer.
+    pub candidate_referrer: Option<(Address, u32)>,
 }
 /// Vesting record for a streamed milestone payout (issue #466), stored under
 /// `DataKey::StreamedPayout(engagement_id, milestone_index)`.
@@ -1035,8 +1066,25 @@ pub struct CounterOffer {
     pub total_amount: i128,
     /// Proposed `payment_percent` per milestone, by index; sums to 100.
     pub milestone_percents: Vec<u32>,
+    /// Proposed retention window in days, one per `Retention` milestone, if
+    /// the counter changes them. `None` keeps the current windows.
+    pub retention_days: Option<Vec<u32>>,
     /// Ledger at which the counter was made.
     pub proposed_at_ledger: u32,
+}
+
+/// A recruiter's application to an open offer (issue #757), returned by
+/// `get_open_offer_applications`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenOfferApplication {
+    /// Eligible recruiter the application is for (the co-signer's recruiter
+    /// when the co-signer applied).
+    pub applicant: Address,
+    /// Hash of the recruiter's pitch, stored off-chain.
+    pub pitch_hash: String,
+    /// Ledger at which the application was made.
+    pub applied_at_ledger: u32,
 }
 
 /// Pending mutual settlement of a disputed milestone (issue #564), stored
@@ -1213,6 +1261,9 @@ pub struct PayoutBreakdown {
     pub gross: i128,
     pub platform_fee: i128,
     pub withholding: i128,
+    /// Candidate referrer share carved out of the net (issue #752). Quoted as
+    /// a Placement payout; Retention and Retainer payouts never pay it.
+    pub candidate_referral: i128,
     pub net: i128,
     pub total_bps: u32,
 }
