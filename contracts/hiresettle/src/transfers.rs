@@ -1,4 +1,4 @@
-use soroban_sdk::{contractimpl, Address, Env, String, Symbol};
+use soroban_sdk::{contractimpl, Address, Env, String, Symbol, Vec};
 use crate::*;
 
 #[contractimpl]
@@ -79,6 +79,14 @@ impl HireSettleContract {
     /// Cancellation, top-ups, transfers and amendments stay company-only.
     /// Only the company address itself may manage its members.
     ///
+    /// `expires_at_ledger` is the first ledger at which the membership no
+    /// longer applies (issue #781); `0` means no expiry. Re-adding a member
+    /// overwrites the role, the expiry and the scope.
+    ///
+    /// `engagement_ids` restricts the member to the listed engagements
+    /// (issue #779). `None` keeps company-wide access; `Some` must hold
+    /// between 1 and `MAX_COMPANY_MEMBER_SCOPE` IDs.
+    ///
     /// # Events
     /// `("company_member_added", company)` with `(member, role)`.
     pub fn add_company_member(
@@ -86,13 +94,36 @@ impl HireSettleContract {
         company: Address,
         member: Address,
         role: CompanyMemberRole,
+        expires_at_ledger: u32,
+        engagement_ids: Option<Vec<String>>,
     ) {
         company.require_auth();
         let key = DataKey::Config(ConfigKey::CompanyMember(company.clone(), member.clone()));
-        env.storage().persistent().set(&key, &role);
+        let scope_key = DataKey::Config(ConfigKey::CompanyMemberScope(
+            company.clone(),
+            member.clone(),
+        ));
+        env.storage()
+            .persistent()
+            .set(&key, &(role.clone(), expires_at_ledger));
         env.storage()
             .persistent()
             .extend_ttl(&key, 100_000, 6_300_000);
+        match engagement_ids {
+            Some(ids) => {
+                if ids.is_empty() {
+                    panic!("EmptyMemberScope");
+                }
+                if ids.len() > MAX_COMPANY_MEMBER_SCOPE {
+                    panic!("MemberScopeTooLarge");
+                }
+                env.storage().persistent().set(&scope_key, &ids);
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&scope_key, 100_000, 6_300_000);
+            }
+            None => env.storage().persistent().remove(&scope_key),
+        }
         env.events().publish(
             (Symbol::new(&env, "company_member_added"), company),
             (member, role),
@@ -110,14 +141,75 @@ impl HireSettleContract {
         env.storage().persistent().remove(&DataKey::Config(
             ConfigKey::CompanyMember(company.clone(), member.clone()),
         ));
+        env.storage().persistent().remove(&DataKey::Config(
+            ConfigKey::CompanyMemberScope(company.clone(), member.clone()),
+        ));
         env.events().publish(
             (Symbol::new(&env, "company_member_removed"), company),
             member,
         );
     }
 
+    /// Cap the gross a team member may confirm in a single milestone (issue
+    /// #780). `Some(cap)` sets the cap; `None` removes it. The company and its
+    /// co-signer are never capped.
+    ///
+    /// # Panics
+    /// - `"amount must not be negative"` — `max_confirm_amount` is negative.
+    ///
+    /// # Events
+    /// `("member_confirm_cap_set", company)` with `(member, max_confirm_amount)`.
+    pub fn set_member_confirm_cap(
+        env: Env,
+        company: Address,
+        member: Address,
+        max_confirm_amount: Option<i128>,
+    ) {
+        company.require_auth();
+        let key = DataKey4::MemberConfirmCap(company.clone(), member.clone());
+        match max_confirm_amount {
+            Some(cap) => {
+                if cap < 0 {
+                    panic!("amount must not be negative");
+                }
+                env.storage().persistent().set(&key, &cap);
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, 100_000, 6_300_000);
+            }
+            None => env.storage().persistent().remove(&key),
+        }
+        env.events().publish(
+            (Symbol::new(&env, "member_confirm_cap_set"), company),
+            (member, max_confirm_amount),
+        );
+    }
+
+    /// Internal helper: reject a confirmation by a non-company caller whose
+    /// milestone gross exceeds their `max_confirm_amount` cap (issue #780).
+    /// The company and its co-signer bypass the cap.
+    pub(crate) fn assert_member_confirm_cap(
+        env: &Env,
+        caller: &Address,
+        engagement: &Engagement,
+        milestone_index: u32,
+    ) {
+        if Self::is_authorized_company(env, caller, &engagement.company) {
+            return;
+        }
+        let cap: Option<i128> = env.storage().persistent().get(&DataKey4::MemberConfirmCap(
+            engagement.company.clone(),
+            caller.clone(),
+        ));
+        if let Some(cap) = cap {
+            if Self::milestone_gross_amount(env, engagement, milestone_index) > cap {
+                panic!("{}", ERR_MEMBER_CONFIRM_CAP_EXCEEDED);
+            }
+        }
+    }
+
     /// Return the team role of `member` under `company`, or `None` if the
-    /// address is not a member.
+    /// address is not a member or its membership has expired.
     pub fn get_company_member_role(
         env: Env,
         company: Address,
@@ -126,15 +218,52 @@ impl HireSettleContract {
         Self::company_member_role(&env, &company, &member)
     }
 
-    /// Internal helper: the team role of `member` under `company`, if any.
+    /// Return the engagement IDs a team member is limited to (issue #779), or
+    /// `None` if the member has company-wide access or is not a member.
+    pub fn get_company_member_scope(
+        env: Env,
+        company: Address,
+        member: Address,
+    ) -> Option<Vec<String>> {
+        env.storage().persistent().get(&DataKey::Config(
+            ConfigKey::CompanyMemberScope(company, member),
+        ))
+    }
+
+    /// Internal helper: whether `member` may act on `engagement_id` under
+    /// `company`. Unscoped members pass for every engagement.
+    pub(crate) fn company_member_in_scope(
+        env: &Env,
+        company: &Address,
+        member: &Address,
+        engagement_id: &String,
+    ) -> bool {
+        let scope: Option<Vec<String>> = env.storage().persistent().get(&DataKey::Config(
+            ConfigKey::CompanyMemberScope(company.clone(), member.clone()),
+        ));
+        match scope {
+            Some(ids) => ids.contains(engagement_id),
+            None => true,
+        }
+    }
+
+    /// Internal helper: the active team role of `member` under `company`.
+    /// An expired membership (`env.ledger().sequence() >= expires_at_ledger`,
+    /// with `0` meaning no expiry) is treated as absent.
     pub(crate) fn company_member_role(
         env: &Env,
         company: &Address,
         member: &Address,
     ) -> Option<CompanyMemberRole> {
-        env.storage().persistent().get(&DataKey::Config(
-            ConfigKey::CompanyMember(company.clone(), member.clone()),
-        ))
+        let (role, expires_at_ledger): (CompanyMemberRole, u32) =
+            env.storage().persistent().get(&DataKey::Config(
+                ConfigKey::CompanyMember(company.clone(), member.clone()),
+            ))?;
+        if expires_at_ledger == 0 || env.ledger().sequence() < expires_at_ledger {
+            Some(role)
+        } else {
+            None
+        }
     }
 
     /// Whether `caller` may confirm milestones: the company itself, its
@@ -143,6 +272,7 @@ impl HireSettleContract {
         env: &Env,
         caller: &Address,
         engagement_company: &Address,
+        engagement_id: &String,
     ) -> bool {
         if Self::is_authorized_company(env, caller, engagement_company) {
             return true;
@@ -150,15 +280,17 @@ impl HireSettleContract {
         matches!(
             Self::company_member_role(env, engagement_company, caller),
             Some(CompanyMemberRole::Confirmer)
-        )
+        ) && Self::company_member_in_scope(env, engagement_company, caller, engagement_id)
     }
 
     /// Whether `caller` may dispute milestones: the company itself, its
-    /// co-signer (full rights), or a team member with the `Disputer` role.
+    /// co-signer (full rights), or a team member with the `Disputer` role
+    /// whose scope (if any) includes `engagement_id`.
     pub(crate) fn is_company_disputer(
         env: &Env,
         caller: &Address,
         engagement_company: &Address,
+        engagement_id: &String,
     ) -> bool {
         if Self::is_authorized_company(env, caller, engagement_company) {
             return true;
@@ -166,7 +298,105 @@ impl HireSettleContract {
         matches!(
             Self::company_member_role(env, engagement_company, caller),
             Some(CompanyMemberRole::Disputer)
-        )
+        ) && Self::company_member_in_scope(env, engagement_company, caller, engagement_id)
+    }
+
+    // ----------------------------------------------------------
+    // ISSUE #785 — TEMPORARY RECRUITER DELEGATE
+    // ----------------------------------------------------------
+
+    /// Let `delegate` submit and withdraw proofs on every engagement of
+    /// `recruiter` until `until_ledger` (inclusive), e.g. while the recruiter
+    /// is on leave. Replaces any previous delegate.
+    ///
+    /// The delegate cannot accept transfers, change payout settings or take
+    /// any other recruiter action. Payouts still go to `recruiter`. The
+    /// delegation lapses automatically once the ledger passes `until_ledger`,
+    /// and [`Self::revoke_recruiter_delegate`] ends it earlier.
+    ///
+    /// # Caller
+    /// `recruiter` — must sign the transaction.
+    ///
+    /// # Events
+    /// `("recruiter_delegate_set",)` with `(recruiter, delegate, until_ledger)`.
+    pub fn set_recruiter_delegate(
+        env: Env,
+        recruiter: Address,
+        delegate: Address,
+        until_ledger: u32,
+    ) {
+        recruiter.require_auth();
+        let key = DataKey::Ext(ExtKey::RecruiterDelegate(recruiter.clone()));
+        env.storage()
+            .persistent()
+            .set(&key, &(delegate.clone(), until_ledger));
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+        env.events().publish(
+            (Symbol::new(&env, "recruiter_delegate_set"),),
+            (recruiter, delegate, until_ledger),
+        );
+    }
+
+    /// End the recruiter's delegation immediately. Revoking when no delegate
+    /// is set is a no-op that still emits the event.
+    ///
+    /// # Caller
+    /// `recruiter` — must sign the transaction.
+    ///
+    /// # Events
+    /// `("recruiter_delegate_revoked",)` with `recruiter`.
+    pub fn revoke_recruiter_delegate(env: Env, recruiter: Address) {
+        recruiter.require_auth();
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Ext(ExtKey::RecruiterDelegate(recruiter.clone())));
+        env.events().publish(
+            (Symbol::new(&env, "recruiter_delegate_revoked"),),
+            recruiter,
+        );
+    }
+
+    /// The stored `(delegate, until_ledger)` for `recruiter`, or `None` if no
+    /// delegation was ever set or it was revoked. An entry whose
+    /// `until_ledger` is already past is returned as stored; it has no effect.
+    pub fn get_recruiter_delegate(env: Env, recruiter: Address) -> Option<(Address, u32)> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Ext(ExtKey::RecruiterDelegate(recruiter)))
+    }
+
+    /// Internal helper: the recruiter's delegate, if one is set and has not
+    /// expired (the current ledger is at most `until_ledger`).
+    pub(crate) fn active_recruiter_delegate(env: &Env, recruiter: &Address) -> Option<Address> {
+        let (delegate, until_ledger) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, (Address, u32)>(&DataKey::Ext(ExtKey::RecruiterDelegate(
+                recruiter.clone(),
+            )))?;
+        if env.ledger().sequence() <= until_ledger {
+            Some(delegate)
+        } else {
+            None
+        }
+    }
+
+    /// Internal helper: whether `caller` may submit or withdraw proofs for an
+    /// engagement of `engagement_recruiter`. Accepts the recruiter, its
+    /// co-signer, or the unexpired recruiter delegate. Deliberately narrower
+    /// than [`Self::is_authorized_recruiter`], which also gates transfers and
+    /// payout settings.
+    pub(crate) fn is_proof_submitter(
+        env: &Env,
+        caller: &Address,
+        engagement_recruiter: &Address,
+    ) -> bool {
+        if Self::is_authorized_recruiter(env, caller, engagement_recruiter) {
+            return true;
+        }
+        Self::active_recruiter_delegate(env, engagement_recruiter).as_ref() == Some(caller)
     }
 
     /// Internal helper: check if `caller` is either the engagement's recruiter

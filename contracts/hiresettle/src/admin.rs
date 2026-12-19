@@ -1,5 +1,5 @@
-use soroban_sdk::{contractimpl, Address, BytesN, Env, Map, String, Symbol, Vec};
 use crate::*;
+use soroban_sdk::{contractimpl, Address, BytesN, Env, Map, String, Symbol, Vec};
 
 #[contractimpl]
 impl HireSettleContract {
@@ -72,6 +72,7 @@ impl HireSettleContract {
     pub fn set_platform_fee(env: Env, caller: Address, bps: u32, treasury: Address) {
         Self::assert_not_paused(&env);
         Self::assert_fee_manager(&env, &caller);
+        Self::assert_parameter_not_frozen(&env, FN_SET_PLATFORM_FEE);
 
         if bps > MAX_PLATFORM_FEE_BPS {
             panic!("FeeTooHigh");
@@ -121,6 +122,7 @@ impl HireSettleContract {
     pub fn schedule_platform_fee(env: Env, caller: Address, bps: u32, treasury: Address) {
         Self::assert_not_paused(&env);
         Self::assert_fee_manager(&env, &caller);
+        Self::assert_parameter_not_frozen(&env, FN_SET_PLATFORM_FEE);
 
         if bps > MAX_PLATFORM_FEE_BPS {
             panic!("FeeTooHigh");
@@ -142,6 +144,7 @@ impl HireSettleContract {
     /// `("fee_change_applied",)` with `(bps, treasury)`, followed by the usual
     /// `("platform_fee_set",)` with `(bps, treasury)`.
     pub fn apply_scheduled_fee(env: Env) {
+        Self::assert_parameter_not_frozen(&env, FN_SET_PLATFORM_FEE);
         let scheduled: ScheduledPlatformFee = env
             .storage()
             .instance()
@@ -349,8 +352,10 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .extend_ttl(&key, 100_000, 6_300_000);
-        env.events()
-            .publish((Symbol::new(&env, "company_platform_fee_set"),), (company, bps));
+        env.events().publish(
+            (Symbol::new(&env, "company_platform_fee_set"),),
+            (company, bps),
+        );
     }
 
     /// Remove a company's fee override; its engagements fall back to the
@@ -361,8 +366,10 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .remove(&DataKey2::CompanyPlatformFee(company.clone()));
-        env.events()
-            .publish((Symbol::new(&env, "company_platform_fee_removed"),), company);
+        env.events().publish(
+            (Symbol::new(&env, "company_platform_fee_removed"),),
+            company,
+        );
     }
 
     /// Return the company's base bps override, if any.
@@ -474,7 +481,6 @@ impl HireSettleContract {
         (w.dispute_weight, w.replacement_weight, w.extension_weight)
     }
 
-
     /// Admin waives the platform fee for a single engagement (issue #335),
     /// zeroing it for every future milestone payout on that engagement
     /// regardless of the contract-wide fee, fee tiers, or referral discount.
@@ -582,6 +588,7 @@ impl HireSettleContract {
     pub fn set_referral_discount_bps(env: Env, admin: Address, bps: u32) {
         Self::assert_not_paused(&env);
         Self::assert_admin(&env, &admin);
+        Self::assert_parameter_not_frozen(&env, FN_SET_REFERRAL_DISCOUNT_BPS);
         if bps > MAX_PLATFORM_FEE_BPS {
             panic!("discount too high");
         }
@@ -644,6 +651,36 @@ impl HireSettleContract {
             .unwrap_or(0u32)
     }
 
+    /// Admin caps the candidate referrer share, in basis points, that an
+    /// engagement may grant at creation (issue #752). `0` (the default)
+    /// disables candidate referrers.
+    ///
+    /// # Panics
+    /// - `"InvalidCandidateReferralBps"` — `bps` exceeds 10 000.
+    ///
+    /// # Events
+    /// `("max_candidate_referral_set",)` with `bps`.
+    pub fn set_max_candidate_referral_bps(env: Env, admin: Address, bps: u32) {
+        Self::assert_not_paused(&env);
+        Self::assert_admin(&env, &admin);
+        if bps > FULL_SPLIT_BPS {
+            panic!("InvalidCandidateReferralBps");
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::Config(ConfigKey::MaxCandidateReferralBps), &bps);
+        env.events()
+            .publish((Symbol::new(&env, "max_candidate_referral_set"),), bps);
+    }
+
+    /// Return the maximum candidate referral share in basis points (default 0).
+    pub fn get_max_candidate_referral_bps(env: Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Config(ConfigKey::MaxCandidateReferralBps))
+            .unwrap_or(0u32)
+    }
+
     /// Return the discount, in basis points, currently applied for a given
     /// referrer (issue #312): the admin-configured discount if `referrer` is
     /// on the recognised referral list, or 0 if it is not (or the list is
@@ -657,6 +694,143 @@ impl HireSettleContract {
             .persistent()
             .get(&DataKey::Config(ConfigKey::ReferralDiscountBps))
             .unwrap_or(0u32)
+    }
+
+    /// Admin registers a promo code (issue #759) by its `sha256` hash, so the
+    /// plaintext code is never stored. `discount_bps` is the platform-fee
+    /// discount it grants, `max_uses` caps redemptions and `expiry_ledger` is
+    /// the first ledger at which it stops working (`0` never expires).
+    /// Codes cannot be re-registered, so a redemption count cannot be reset.
+    ///
+    /// # Panics
+    /// - `"discount too high"` — `discount_bps` exceeds 500.
+    /// - `"InvalidPromoMaxUses"` — `max_uses` is 0.
+    /// - `"PromoCodeExists"` — `code_hash` is already registered.
+    pub fn register_promo_code(
+        env: Env,
+        admin: Address,
+        code_hash: BytesN<32>,
+        discount_bps: u32,
+        max_uses: u32,
+        expiry_ledger: u32,
+    ) {
+        Self::assert_not_paused(&env);
+        Self::assert_admin(&env, &admin);
+        if discount_bps > MAX_PLATFORM_FEE_BPS {
+            panic!("discount too high");
+        }
+        if max_uses == 0 {
+            panic!("InvalidPromoMaxUses");
+        }
+        let key = DataKey4::PromoCode(code_hash.clone());
+        if env.storage().persistent().has(&key) {
+            panic!("PromoCodeExists");
+        }
+        let promo = PromoCode {
+            discount_bps,
+            max_uses,
+            uses: 0,
+            expiry_ledger,
+        };
+        env.storage().persistent().set(&key, &promo);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+        env.events().publish(
+            (Symbol::new(&env, "promo_code_registered"),),
+            (code_hash, discount_bps, max_uses, expiry_ledger),
+        );
+    }
+
+    /// Admin sets the cap, in basis points, on the referral and promo
+    /// discounts combined (issue #759). Defaults to 500, the max platform fee.
+    ///
+    /// # Panics
+    /// - `"discount too high"` — `bps` exceeds 500.
+    pub fn set_max_stacked_discount_bps(env: Env, admin: Address, bps: u32) {
+        Self::assert_not_paused(&env);
+        Self::assert_admin(&env, &admin);
+        if bps > MAX_PLATFORM_FEE_BPS {
+            panic!("discount too high");
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey4::MaxStackedDiscountBps, &bps);
+        env.events()
+            .publish((Symbol::new(&env, "max_stacked_discount_set"),), bps);
+    }
+
+    /// Return the cap on referral and promo discounts combined, in basis points.
+    pub fn get_max_stacked_discount_bps(env: Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::MaxStackedDiscountBps)
+            .unwrap_or(DEFAULT_MAX_STACKED_DISCOUNT_BPS)
+    }
+
+    /// Admin schedules a time-boxed platform-fee promotion (issue #758). During
+    /// `[start_ledger, end_ledger)` every payout uses `min(effective_bps, bps)`,
+    /// so `get_fee_quote` reflects it too. Fee-tier snapshots are not changed.
+    ///
+    /// Only one promotion may exist at a time: a new one can be scheduled only
+    /// once the previous one has ended (or was never set).
+    ///
+    /// # Panics
+    /// - `"FeeTooHigh"` — `bps` exceeds 500.
+    /// - `"InvalidFeePromotionWindow"` — `start_ledger` is not before
+    ///   `end_ledger`, or `end_ledger` is not after the current ledger.
+    /// - `"FeePromotionActive"` — a previous promotion has not yet ended.
+    ///
+    /// Emits `("fee_promotion_set",)` with `(bps, start_ledger, end_ledger)`.
+    pub fn set_fee_promotion(
+        env: Env,
+        admin: Address,
+        bps: u32,
+        start_ledger: u32,
+        end_ledger: u32,
+    ) {
+        Self::assert_not_paused(&env);
+        Self::assert_admin(&env, &admin);
+        if bps > MAX_PLATFORM_FEE_BPS {
+            panic!("FeeTooHigh");
+        }
+        let current_ledger = env.ledger().sequence();
+        if start_ledger >= end_ledger || end_ledger <= current_ledger {
+            panic!("InvalidFeePromotionWindow");
+        }
+        if let Some(existing) = env
+            .storage()
+            .persistent()
+            .get::<DataKey4, FeePromotion>(&DataKey4::FeePromotion)
+        {
+            if current_ledger < existing.end_ledger {
+                panic!("FeePromotionActive");
+            }
+        }
+        let promo = FeePromotion {
+            bps,
+            start_ledger,
+            end_ledger,
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey4::FeePromotion, &promo);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey4::FeePromotion, 100_000, 6_300_000);
+        env.events().publish(
+            (Symbol::new(&env, "fee_promotion_set"),),
+            (bps, start_ledger, end_ledger),
+        );
+    }
+
+    /// Return the most recently scheduled fee promotion as
+    /// `(bps, start_ledger, end_ledger)`, or `None` if none was ever set.
+    pub fn get_fee_promotion(env: Env) -> Option<(u32, u32, u32)> {
+        env.storage()
+            .persistent()
+            .get::<DataKey4, FeePromotion>(&DataKey4::FeePromotion)
+            .map(|p| (p.bps, p.start_ledger, p.end_ledger))
     }
 
     /// Admin sets fee tiers that scale the platform fee down for larger
@@ -745,10 +919,8 @@ impl HireSettleContract {
                 env.storage()
                     .persistent()
                     .set(&DataKey::FeeTiers, &new_tiers);
-                env.events().publish(
-                    (Symbol::new(&env, "fee_tier_removed"),),
-                    threshold,
-                );
+                env.events()
+                    .publish((Symbol::new(&env, "fee_tier_removed"),), threshold);
             }
             None => panic!("fee tier not found"),
         }
@@ -782,16 +954,9 @@ impl HireSettleContract {
     /// Panics with "unauthorized" if caller is not admin.
     pub fn set_min_amount(env: Env, admin: Address, amount: i128) {
         Self::assert_admin(&env, &admin);
+        Self::assert_parameter_not_frozen(&env, FN_SET_MIN_AMOUNT);
 
-        if Self::defer_if_sensitive(
-            &env,
-            FN_SET_MIN_AMOUNT,
-            0,
-            amount,
-            false,
-            None,
-            None,
-        ) {
+        if Self::defer_if_sensitive(&env, FN_SET_MIN_AMOUNT, 0, amount, false, None, None) {
             return;
         }
 
@@ -933,8 +1098,10 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .set(&DataKey::Config(ConfigKey::TokenMaxAmounts), &overrides);
-        env.events()
-            .publish((Symbol::new(&env, "token_max_amount_set"),), (token, amount));
+        env.events().publish(
+            (Symbol::new(&env, "token_max_amount_set"),),
+            (token, amount),
+        );
     }
 
     /// Admin removes a token's maximum-amount override (issue #680), so it
@@ -1002,6 +1169,7 @@ impl HireSettleContract {
     /// - `"InvalidOutflowLimit"` — `limit` is not positive.
     pub fn set_token_outflow_limit(env: Env, admin: Address, token: Address, limit: i128) {
         Self::assert_admin(&env, &admin);
+        Self::assert_parameter_not_frozen(&env, FN_SET_TOKEN_OUTFLOW_LIMIT);
         if limit <= 0 {
             panic!("InvalidOutflowLimit");
         }
@@ -1028,8 +1196,10 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .set(&DataKey::Config(ConfigKey::TokenOutflowLimits), &limits);
-        env.events()
-            .publish((Symbol::new(&env, "token_outflow_limit_set"),), (token, limit));
+        env.events().publish(
+            (Symbol::new(&env, "token_outflow_limit_set"),),
+            (token, limit),
+        );
     }
 
     // ----------------------------------------------------------
@@ -1047,8 +1217,10 @@ impl HireSettleContract {
         Self::assert_admin(&env, &admin);
 
         Self::set_token_status_internal(&env, &token, &TokenStatus::Deprecated(sunset_ledger));
-        env.events()
-            .publish((Symbol::new(&env, "token_deprecated"),), (token, sunset_ledger));
+        env.events().publish(
+            (Symbol::new(&env, "token_deprecated"),),
+            (token, sunset_ledger),
+        );
     }
 
     /// Pause state-changing contract operations.
@@ -1186,8 +1358,7 @@ impl HireSettleContract {
         );
 
         // Issue #590: (re-)pausing starts the escape-hatch quarantine timer.
-        let started_at_key =
-            DataKey::Config(ConfigKey::QuarantineStartedAt(engagement_id.clone()));
+        let started_at_key = DataKey::Config(ConfigKey::QuarantineStartedAt(engagement_id.clone()));
         env.storage()
             .persistent()
             .set(&started_at_key, &env.ledger().sequence());
@@ -1228,9 +1399,11 @@ impl HireSettleContract {
         Self::unpause_retainer_clocks(&env, engagement);
 
         // Issue #590: unpausing resets the escape-hatch timer.
-        env.storage().persistent().remove(&DataKey::Config(
-            ConfigKey::QuarantineStartedAt(engagement_id.clone()),
-        ));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Config(ConfigKey::QuarantineStartedAt(
+                engagement_id.clone(),
+            )));
 
         env.events().publish(
             (
@@ -1311,8 +1484,7 @@ impl HireSettleContract {
         if escape == 0 {
             panic!("EscapeDisabled");
         }
-        let started_at_key =
-            DataKey::Config(ConfigKey::QuarantineStartedAt(engagement_id.clone()));
+        let started_at_key = DataKey::Config(ConfigKey::QuarantineStartedAt(engagement_id.clone()));
         let paused_at: u32 = env
             .storage()
             .persistent()
@@ -1322,13 +1494,19 @@ impl HireSettleContract {
             panic!("EscapeNotReady");
         }
 
-        let refund = engagement.total_amount - engagement.released_amount;
+        // Issue #755: an offer still awaiting its `fund_on_accept` escrow has
+        // nothing to refund.
+        let refund = if Self::is_pending_funding(&env, &engagement_id) {
+            0
+        } else {
+            engagement.total_amount - engagement.released_amount
+        };
         // Issue #472: pool-funded engagements refund to the pool by default.
         Self::refund_company_escrow(&env, &engagement, &engagement_id, refund);
 
         let old_engagement_status = engagement.status.clone();
         engagement.status = EngagementStatus::Cancelled;
-            Self::clear_candidate_ownership(&env, &engagement);
+        Self::clear_candidate_ownership(&env, &engagement);
         engagement.last_activity_ledger = env.ledger().sequence();
 
         env.storage()
@@ -1345,6 +1523,7 @@ impl HireSettleContract {
 
         Self::decrement_company_active_count(&env, &engagement.company);
         Self::settle_bonds(&env, &engagement);
+        Self::release_exclusive_mandate(&env, &engagement, &engagement_id);
 
         env.storage()
             .persistent()
@@ -1356,8 +1535,6 @@ impl HireSettleContract {
             caller,
         );
     }
-
-
 
     /// Return `true` if this specific engagement is quarantined (issue #239).
     ///
@@ -1432,7 +1609,9 @@ impl HireSettleContract {
 
         let key = DataKey2::MilestoneHold(engagement_id.clone(), milestone_index);
         env.storage().persistent().set(&key, &reason);
-        env.storage().persistent().extend_ttl(&key, 100_000, 6_300_000);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
 
         env.events().publish(
             (Symbol::new(&env, "milestone_held"), engagement_id),
@@ -1464,9 +1643,10 @@ impl HireSettleContract {
         let engagement = Self::get_engagement_internal(&env, &engagement_id);
         let _ = Self::get_milestone_or_panic(&engagement, milestone_index);
 
-        env.storage()
-            .persistent()
-            .remove(&DataKey2::MilestoneHold(engagement_id.clone(), milestone_index));
+        env.storage().persistent().remove(&DataKey2::MilestoneHold(
+            engagement_id.clone(),
+            milestone_index,
+        ));
 
         env.events().publish(
             (Symbol::new(&env, "milestone_hold_released"), engagement_id),
@@ -1534,7 +1714,6 @@ impl HireSettleContract {
         Self::get_admin_internal(&env)
     }
 
-
     // ----------------------------------------------------------
     // ADMIN CONFIG
     // ----------------------------------------------------------
@@ -1567,25 +1746,13 @@ impl HireSettleContract {
     // ISSUE #258 — RESERVED ESCROW CALLBACK CHECKPOINT
     // ----------------------------------------------------------
 
-
-
-
-
     // ----------------------------------------------------------
     // ISSUES #358, #359 — COMPANY / RECRUITER BLACKLIST
     // ----------------------------------------------------------
 
-
-
-
-
-
-
     // ----------------------------------------------------------
     // ISSUE #357 — ADMIN ACTION AUDIT LOG
     // ----------------------------------------------------------
-
-
 
     // ----------------------------------------------------------
     // ISSUE #26 — TOKEN ALLOWLIST
@@ -1648,6 +1815,7 @@ impl HireSettleContract {
     /// (issue #473), stores a pending change instead of applying immediately.
     pub fn set_token_allowlist_enabled(env: Env, admin: Address, enabled: bool) {
         Self::assert_admin(&env, &admin);
+        Self::assert_parameter_not_frozen(&env, FN_SET_TOKEN_ALLOWLIST_ENABLED);
         if Self::defer_if_sensitive(
             &env,
             FN_SET_TOKEN_ALLOWLIST_ENABLED,
@@ -1678,19 +1846,13 @@ impl HireSettleContract {
     // ISSUE #41 — CONFIGURABLE LEDGERS PER DAY
     // ----------------------------------------------------------
 
-
-
     // ----------------------------------------------------------
     // ISSUE #18 — MAX RETENTION DAYS CAP
     // ----------------------------------------------------------
 
-
-
     // ----------------------------------------------------------
     // ISSUE #21 — MAX MILESTONES CAP
     // ----------------------------------------------------------
-
-
 
     // ----------------------------------------------------------
     // PER-COMPANY ACTIVE ENGAGEMENT CAP
@@ -1731,12 +1893,9 @@ impl HireSettleContract {
             .unwrap_or(0u32)
     }
 
-
     // ----------------------------------------------------------
     // ISSUE #38 — INACTIVITY TIMEOUT
     // ----------------------------------------------------------
-
-
 
     /// Mark an engagement as `Expired` and refund the remaining escrow to the company.
     /// This is a **permissionless keeper function** — any address may call it; no signature
@@ -1786,7 +1945,13 @@ impl HireSettleContract {
             panic!("engagement is in a terminal state");
         }
 
-        let refund = engagement.total_amount - engagement.released_amount;
+        // Issue #755: an offer still awaiting its `fund_on_accept` escrow has
+        // nothing to refund.
+        let refund = if Self::is_pending_funding(&env, &engagement_id) {
+            0
+        } else {
+            engagement.total_amount - engagement.released_amount
+        };
         // Issue #472: pool-funded engagements refund to the pool by default.
         Self::refund_company_escrow(&env, &engagement, &engagement_id, refund);
 
@@ -1821,8 +1986,6 @@ impl HireSettleContract {
     // ----------------------------------------------------------
     // ISSUE #40 — STORAGE TTL EXTENSION
     // ----------------------------------------------------------
-
-
 
     /// Helper to extend TTL for engagement storage.
     pub(crate) fn bump_engagement_ttl(env: &Env, engagement_id: &String) {
@@ -1890,10 +2053,26 @@ impl HireSettleContract {
 
         for i in 0..engagement.milestones.len() {
             let id = engagement_id.clone();
-            Self::extend_persistent_if_present(&env, &DataKey::LastProofAt(id.clone(), i), extend_to);
-            Self::extend_persistent_if_present(&env, &DataKey::StreamedPayout(id.clone(), i), extend_to);
-            Self::extend_persistent_if_present(&env, &DataKey2::ProofMerkleRoot(id.clone(), i), extend_to);
-            Self::extend_persistent_if_present(&env, &DataKey3::MilestoneReceipt(id.clone(), i), extend_to);
+            Self::extend_persistent_if_present(
+                &env,
+                &DataKey::LastProofAt(id.clone(), i),
+                extend_to,
+            );
+            Self::extend_persistent_if_present(
+                &env,
+                &DataKey::StreamedPayout(id.clone(), i),
+                extend_to,
+            );
+            Self::extend_persistent_if_present(
+                &env,
+                &DataKey2::ProofMerkleRoot(id.clone(), i),
+                extend_to,
+            );
+            Self::extend_persistent_if_present(
+                &env,
+                &DataKey3::MilestoneReceipt(id.clone(), i),
+                extend_to,
+            );
             Self::extend_persistent_if_present(&env, &DataKey3::ProofHistory(id, i), extend_to);
         }
 
@@ -1905,6 +2084,8 @@ impl HireSettleContract {
         Self::extend_persistent_if_present(&env, &DataKey2::FeeTierSnapshot(id.clone()), extend_to);
         Self::extend_persistent_if_present(&env, &DataKey::FeeWaived(id.clone()), extend_to);
         Self::extend_persistent_if_present(&env, &DataKey2::PoolFunded(id.clone()), extend_to);
+        Self::extend_persistent_if_present(&env, &DataKey4::RetainerAutoFund(id.clone()), extend_to);
+        Self::extend_persistent_if_present(&env, &DataKey4::RetainerAutoFunded(id.clone()), extend_to);
         Self::extend_persistent_if_present(&env, &DataKey2::PullPayouts(id.clone()), extend_to);
         Self::extend_persistent_if_present(&env, &DataKey2::DisputeHistory(id.clone()), extend_to);
         Self::extend_persistent_if_present(&env, &DataKey2::StatusHistory(id), extend_to);
@@ -1970,6 +2151,14 @@ impl HireSettleContract {
                 new_status.clone(),
                 actor,
             );
+            // ISSUE #768 — anchor the rating window on the completion ledger.
+            if new_status == EngagementStatus::Completed {
+                let key = DataKey3::EngagementCompletedAt(engagement_id.clone());
+                env.storage().persistent().set(&key, &env.ledger().sequence());
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, 100_000, 6_300_000);
+            }
             env.events().publish(
                 (Symbol::new(env, "status_changed"), engagement_id.clone()),
                 (old_status, new_status),
@@ -2223,12 +2412,23 @@ impl HireSettleContract {
             panic!("MigrationTargetUnsupported");
         }
 
+        // Issue #797: freezing is permanent, so no migration step may drop a
+        // frozen parameter.
+        let frozen_before = Self::frozen_parameters_internal(&env);
+
         let mut version = current;
         while version < target_version {
             version += 1;
             match version {
                 1 => Self::migration_step_v1(&env),
                 _ => panic!("UnknownMigrationStep"),
+            }
+        }
+
+        let frozen_after = Self::frozen_parameters_internal(&env);
+        for fn_id in frozen_before.iter() {
+            if !frozen_after.contains(fn_id) {
+                panic!("FrozenParameterRemoved");
             }
         }
 
@@ -2249,9 +2449,10 @@ impl HireSettleContract {
             .get::<DataKey, u32>(&DataKey::StorageSchemaVersion)
             .is_none()
         {
-            env.storage()
-                .persistent()
-                .set(&DataKey::StorageSchemaVersion, &LEGACY_STORAGE_SCHEMA_VERSION);
+            env.storage().persistent().set(
+                &DataKey::StorageSchemaVersion,
+                &LEGACY_STORAGE_SCHEMA_VERSION,
+            );
         }
 
         if env
@@ -2261,13 +2462,9 @@ impl HireSettleContract {
             .is_none()
         {
             let treasury = Self::get_admin_internal(env);
-            env.storage().persistent().set(
-                &DataKey::PlatformFee,
-                &PlatformFee {
-                    bps: 0,
-                    treasury,
-                },
-            );
+            env.storage()
+                .persistent()
+                .set(&DataKey::PlatformFee, &PlatformFee { bps: 0, treasury });
         }
 
         if env
@@ -2276,9 +2473,10 @@ impl HireSettleContract {
             .get::<DataKey, u32>(&DataKey::Config(ConfigKey::UpgradeLockDuration))
             .is_none()
         {
-            env.storage()
-                .instance()
-                .set(&DataKey::Config(ConfigKey::UpgradeLockDuration), &LEDGERS_PER_DAY);
+            env.storage().instance().set(
+                &DataKey::Config(ConfigKey::UpgradeLockDuration),
+                &LEDGERS_PER_DAY,
+            );
         }
 
         env.storage()
@@ -2290,8 +2488,6 @@ impl HireSettleContract {
     // ISSUE #68 — ADMIN-CONFIGURABLE MAX PROOF HASH LENGTH
     // ----------------------------------------------------------
 
-
-
     // ----------------------------------------------------------
     // ISSUE #52 — ARBITER FEE
     // ----------------------------------------------------------
@@ -2300,18 +2496,11 @@ impl HireSettleContract {
     /// Panics with "ArbiterFeeTooHigh" if bps > 200.
     pub fn set_arbiter_fee(env: Env, admin: Address, bps: u32) {
         Self::assert_admin(&env, &admin);
+        Self::assert_parameter_not_frozen(&env, FN_SET_ARBITER_FEE);
         if bps > MAX_ARBITER_FEE_BPS {
             panic!("ArbiterFeeTooHigh");
         }
-        if Self::defer_if_sensitive(
-            &env,
-            FN_SET_ARBITER_FEE,
-            bps,
-            0,
-            false,
-            None,
-            None,
-        ) {
+        if Self::defer_if_sensitive(&env, FN_SET_ARBITER_FEE, bps, 0, false, None, None) {
             return;
         }
         env.storage()
@@ -2330,10 +2519,75 @@ impl HireSettleContract {
             .unwrap_or(0u32)
     }
 
+    /// Configure whether arbiter fees are paid only to voters matching the
+    /// resolution. Disabled by default to preserve existing payouts.
+    pub fn set_arbiter_fee_majority_only(env: Env, admin: Address, enabled: bool) {
+        Self::assert_admin(&env, &admin);
+        env.storage().instance().set(
+            &DataKey::Config(ConfigKey::ArbiterFeeMajorityOnly),
+            &enabled,
+        );
+        env.events().publish(
+            (Symbol::new(&env, "arbiter_fee_majority_only_set"),),
+            enabled,
+        );
+    }
+
+    pub fn get_arbiter_fee_majority_only(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::ArbiterFeeMajorityOnly))
+            .unwrap_or(false)
+    }
+
+    /// Set how far a split vote may differ from the resolved percentage and
+    /// still qualify for an arbiter fee.
+    pub fn set_arbiter_split_fee_tolerance(env: Env, admin: Address, tolerance: u32) {
+        Self::assert_admin(&env, &admin);
+        if tolerance > 100 {
+            panic!("SplitFeeToleranceTooHigh");
+        }
+        env.storage().instance().set(
+            &DataKey::Config(ConfigKey::ArbiterSplitFeeTolerance),
+            &tolerance,
+        );
+        env.events().publish(
+            (Symbol::new(&env, "arbiter_split_fee_tolerance_set"),),
+            tolerance,
+        );
+    }
+
+    pub fn get_arbiter_split_fee_tolerance(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::ArbiterSplitFeeTolerance))
+            .unwrap_or(0)
+    }
+
+    /// Configure the optional mediator fee charged on the recruiter share of
+    /// accepted mediator settlements.
+    pub fn set_mediator_fee_bps(env: Env, admin: Address, bps: u32) {
+        Self::assert_admin(&env, &admin);
+        if bps > MAX_MEDIATOR_FEE_BPS {
+            panic!("MediatorFeeTooHigh");
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::Config(ConfigKey::MediatorFeeBps), &bps);
+        env.events()
+            .publish((Symbol::new(&env, "mediator_fee_bps_set"),), bps);
+    }
+
+    pub fn get_mediator_fee_bps(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::MediatorFeeBps))
+            .unwrap_or(0)
+    }
+
     // ----------------------------------------------------------
     // ISSUE #240 — FULL CONFIG SNAPSHOT
     // ----------------------------------------------------------
-
 
     // ----------------------------------------------------------
     // ISSUE #59 — ADMIN ROLE RENOUNCEMENT
@@ -2370,11 +2624,14 @@ impl HireSettleContract {
     /// Default 0 means no cooldown (immediate re-proposal allowed).
     pub fn set_amendment_reprop_cooldown(env: Env, admin: Address, ledgers: u32) {
         Self::assert_admin(&env, &admin);
-        env.storage()
-            .instance()
-            .set(&DataKey::Config(ConfigKey::AmendmentReproposalCooldown), &ledgers);
-        env.events()
-            .publish((Symbol::new(&env, "amendment_reprop_cooldown_set"),), ledgers);
+        env.storage().instance().set(
+            &DataKey::Config(ConfigKey::AmendmentReproposalCooldown),
+            &ledgers,
+        );
+        env.events().publish(
+            (Symbol::new(&env, "amendment_reprop_cooldown_set"),),
+            ledgers,
+        );
     }
 
     /// Return the amendment reproposal cooldown in ledgers (default 0, no cooldown).
@@ -2497,21 +2754,18 @@ impl HireSettleContract {
     /// Emits `("pauser_set",)` with `(pauser_address,)` or `()` if cleared.
     pub fn set_pauser(env: Env, admin: Address, pauser: Option<Address>) {
         Self::assert_admin(&env, &admin);
-        
+
         let key = DataKey::Ext(ExtKey::Pauser);
         if let Some(p) = pauser.clone() {
             env.storage().persistent().set(&key, &p);
-            env.storage().persistent().extend_ttl(&key, 100_000, 6_300_000);
-            env.events().publish(
-                (Symbol::new(&env, "pauser_set"),),
-                p,
-            );
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
+            env.events().publish((Symbol::new(&env, "pauser_set"),), p);
         } else {
             env.storage().persistent().remove(&key);
-            env.events().publish(
-                (Symbol::new(&env, "pauser_cleared"),),
-                (),
-            );
+            env.events()
+                .publish((Symbol::new(&env, "pauser_cleared"),), ());
         }
     }
 
@@ -2530,21 +2784,19 @@ impl HireSettleContract {
     /// Emits `("fee_manager_set",)` with `(manager_address,)` or `()` if cleared.
     pub fn set_fee_manager(env: Env, admin: Address, fee_manager: Option<Address>) {
         Self::assert_admin(&env, &admin);
-        
+
         let key = DataKey::Ext(ExtKey::FeeManager);
         if let Some(fm) = fee_manager.clone() {
             env.storage().persistent().set(&key, &fm);
-            env.storage().persistent().extend_ttl(&key, 100_000, 6_300_000);
-            env.events().publish(
-                (Symbol::new(&env, "fee_manager_set"),),
-                fm,
-            );
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
+            env.events()
+                .publish((Symbol::new(&env, "fee_manager_set"),), fm);
         } else {
             env.storage().persistent().remove(&key);
-            env.events().publish(
-                (Symbol::new(&env, "fee_manager_cleared"),),
-                (),
-            );
+            env.events()
+                .publish((Symbol::new(&env, "fee_manager_cleared"),), ());
         }
     }
 
@@ -2563,21 +2815,19 @@ impl HireSettleContract {
     /// Emits `("arbiter_pool_manager_set",)` with `(manager_address,)` or `()` if cleared.
     pub fn set_arbiter_pool_manager(env: Env, admin: Address, manager: Option<Address>) {
         Self::assert_admin(&env, &admin);
-        
+
         let key = DataKey::Ext(ExtKey::ArbiterPoolManager);
         if let Some(m) = manager.clone() {
             env.storage().persistent().set(&key, &m);
-            env.storage().persistent().extend_ttl(&key, 100_000, 6_300_000);
-            env.events().publish(
-                (Symbol::new(&env, "arbiter_pool_manager_set"),),
-                m,
-            );
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
+            env.events()
+                .publish((Symbol::new(&env, "arbiter_pool_manager_set"),), m);
         } else {
             env.storage().persistent().remove(&key);
-            env.events().publish(
-                (Symbol::new(&env, "arbiter_pool_manager_cleared"),),
-                (),
-            );
+            env.events()
+                .publish((Symbol::new(&env, "arbiter_pool_manager_cleared"),), ());
         }
     }
 
@@ -2784,12 +3034,9 @@ impl HireSettleContract {
     /// # Returns
     /// `Some((old_signer, new_signer, voters, started_at_ledger))` if a vote
     /// is active, `None` otherwise.
-    pub fn get_signer_rotation_vote(
-        env: Env,
-    ) -> Option<(Address, Address, Vec<Address>, u32)> {
+    pub fn get_signer_rotation_vote(env: Env) -> Option<(Address, Address, Vec<Address>, u32)> {
         let vote_key = DataKey::EmergencySignerRotationVote;
-        let vote: Option<EmergencySignerRotationVote> =
-            env.storage().persistent().get(&vote_key);
+        let vote: Option<EmergencySignerRotationVote> = env.storage().persistent().get(&vote_key);
 
         vote.map(|v| (v.old_signer, v.new_signer, v.voters, v.started_at_ledger))
     }
@@ -2829,5 +3076,4 @@ impl HireSettleContract {
             (vote.old_signer, vote.new_signer, vote.voters.len()),
         );
     }
-
 }

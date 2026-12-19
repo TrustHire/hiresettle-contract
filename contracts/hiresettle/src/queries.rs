@@ -58,21 +58,13 @@ impl HireSettleContract {
     /// Return the admin-wide maximum engagement amount in stroops; `0`
     /// disables the cap (issue #680).
     pub fn get_max_amount(env: Env) -> i128 {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Config(ConfigKey::MaxEngagementAmount))
-            .unwrap_or(0)
+        Self::get_max_amount_internal(&env)
     }
 
     /// Return the maximum engagement amount override for `token`, if the
     /// admin set one (issue #680). `None` means the admin-wide value applies.
     pub fn get_token_max_amount(env: Env, token: Address) -> Option<i128> {
-        let overrides: Map<Address, i128> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Config(ConfigKey::TokenMaxAmounts))
-            .unwrap_or_else(|| Map::new(&env));
-        overrides.get(token)
+        Self::get_token_max_amount_internal(&env, &token)
     }
 
     /// Return the admin-configured per-token TVL cap for `token` (issue #679).
