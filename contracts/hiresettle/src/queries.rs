@@ -58,21 +58,13 @@ impl HireSettleContract {
     /// Return the admin-wide maximum engagement amount in stroops; `0`
     /// disables the cap (issue #680).
     pub fn get_max_amount(env: Env) -> i128 {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Config(ConfigKey::MaxEngagementAmount))
-            .unwrap_or(0)
+        Self::get_max_amount_internal(&env)
     }
 
     /// Return the maximum engagement amount override for `token`, if the
     /// admin set one (issue #680). `None` means the admin-wide value applies.
     pub fn get_token_max_amount(env: Env, token: Address) -> Option<i128> {
-        let overrides: Map<Address, i128> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Config(ConfigKey::TokenMaxAmounts))
-            .unwrap_or_else(|| Map::new(&env));
-        overrides.get(token)
+        Self::get_token_max_amount_internal(&env, &token)
     }
 
     /// Return the admin-configured per-token TVL cap for `token` (issue #679).
@@ -1317,9 +1309,6 @@ impl HireSettleContract {
                     });
                     continue;
                 }
-                let raised_at: u32 = storage
-                    .get(&DataKey::DisputeRaisedAt(engagement_id.clone(), i))
-                    .unwrap_or(now);
                 let cycles: u32 = storage
                     .get(&DataKey2::DisputeCycles(engagement_id.clone(), i))
                     .unwrap_or(0);
@@ -1422,7 +1411,7 @@ impl HireSettleContract {
             }
             if best
                 .as_ref()
-                .map_or(true, |b| c.available_at_ledger < b.available_at_ledger)
+                .is_none_or(|b| c.available_at_ledger < b.available_at_ledger)
             {
                 best = Some(c);
             }

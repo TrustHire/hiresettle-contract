@@ -1,4 +1,4 @@
-use soroban_sdk::{contractimpl, token, Address, BytesN, Env, String, Symbol, Vec};
+use soroban_sdk::{contractimpl, token, Address, Bytes, BytesN, Env, String, Symbol, Vec};
 use crate::*;
 
 #[contractimpl]
@@ -161,7 +161,15 @@ impl HireSettleContract {
             panic!("ProofHashTooLong");
         }
 
-        Self::submit_proof_internal(env, recruiter, engagement_id, milestone_index, proof_hash, None);
+        Self::submit_proof_internal(
+            env,
+            recruiter,
+            engagement_id,
+            milestone_index,
+            proof_hash,
+            None,
+            0,
+        );
     }
 
     /// Submit a Placement proof together with a salted hash of the candidate's
@@ -222,6 +230,7 @@ impl HireSettleContract {
             milestone_index,
             proof_hash,
             None,
+            0,
         );
 
         let commitment_key =
@@ -295,6 +304,55 @@ impl HireSettleContract {
         );
     }
 
+    /// The configured candidate declines the offer on the Placement milestone
+    /// (issue #786). Only the configured candidate may decline, and only while
+    /// the Placement milestone is not yet confirmed.
+    ///
+    /// A declined placement blocks confirmation of its current proof, and the
+    /// company may start a replacement via `request_replacement` without
+    /// raising a dispute.
+    ///
+    /// # Events
+    /// `("candidate_declined", engagement_id)` with `candidate` as data.
+    pub fn candidate_decline(env: Env, candidate: Address, engagement_id: String) {
+        Self::assert_not_paused(&env);
+        Self::assert_engagement_not_paused(&env, &engagement_id);
+        candidate.require_auth();
+
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        let configured = engagement
+            .candidate
+            .clone()
+            .unwrap_or_else(|| panic!("NoCandidateConfigured"));
+        if candidate != configured {
+            panic!("{}", ERR_UNAUTHORIZED);
+        }
+
+        if engagement.status != EngagementStatus::Active {
+            panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
+        }
+
+        // The Placement milestone is always index 0 (see `request_replacement`).
+        let milestone = Self::get_milestone_or_panic(&engagement, 0);
+        if milestone.kind != MilestoneKind::Placement {
+            panic!("OnlyPlacementMilestonesCanBeDeclined");
+        }
+        if milestone.status == MilestoneStatus::Confirmed
+            || milestone.status == MilestoneStatus::Resolved
+        {
+            panic!("placement already confirmed");
+        }
+
+        let key = DataKey4::PlacementDeclined(engagement_id.clone(), 0);
+        env.storage().persistent().set(&key, &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+
+        env.events()
+            .publish((Symbol::new(&env, "candidate_declined"), engagement_id), candidate);
+    }
+
     /// Admin sets the candidate-duplicate window in ledgers (issue #573).
     /// `0` disables duplicate detection while commitments are still recorded.
     pub fn set_candidate_duplicate_window(env: Env, admin: Address, window_ledgers: u32) {
@@ -355,9 +413,15 @@ impl HireSettleContract {
     /// Resubmitting with plain `submit_proof` replaces the root; resubmitting
     /// with another root replaces it too.
     ///
+    /// `leaf_count` is the number of leaves the root commits to. On a
+    /// `Shortlist` milestone it must be at least the milestone's required
+    /// candidate count (issue #754); other milestone kinds ignore it.
+    ///
     /// # Panics
     /// Same as [`Self::submit_proof`], except `"InvalidProofHash"` and
-    /// `"ProofHashTooLong"`, which cannot occur for a fixed-size root.
+    /// `"ProofHashTooLong"`, which cannot occur for a fixed-size root. A
+    /// `Shortlist` milestone also panics with `"ShortlistTooFewCandidates"`
+    /// when `leaf_count` is below the required count.
     ///
     /// # Events
     /// Emits the same `proof_submitted` / `proof_resubmitted` event as
@@ -369,6 +433,7 @@ impl HireSettleContract {
         engagement_id: String,
         milestone_index: u32,
         merkle_root: BytesN<32>,
+        leaf_count: u32,
     ) {
         Self::assert_not_paused(&env);
         Self::assert_engagement_not_paused(&env, &engagement_id);
@@ -381,6 +446,7 @@ impl HireSettleContract {
             milestone_index,
             proof_hash,
             Some(merkle_root.clone()),
+            leaf_count,
         );
 
         env.events().publish(
@@ -404,6 +470,7 @@ impl HireSettleContract {
         milestone_index: u32,
         proof_hash: String,
         merkle_root: Option<BytesN<32>>,
+        leaf_count: u32,
     ) {
         recruiter.require_auth();
 
@@ -415,7 +482,7 @@ impl HireSettleContract {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
 
-        if !Self::is_authorized_recruiter(&env, &recruiter, &engagement.recruiter) {
+        if !Self::is_proof_submitter(&env, &recruiter, &engagement.recruiter) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 
@@ -423,6 +490,17 @@ impl HireSettleContract {
 
         if milestone.status != MilestoneStatus::Pending {
             panic!("milestone is not pending");
+        }
+
+        // Issue #754: a shortlist is proven only by a Merkle root committing
+        // to at least the required number of candidates.
+        if let MilestoneKind::Shortlist(required) = &milestone.kind {
+            if merkle_root.is_none() {
+                panic!("ShortlistRequiresMerkleRoot");
+            }
+            if leaf_count < *required {
+                panic!("ShortlistTooFewCandidates");
+            }
         }
 
         // Rate-limit resubmissions — first submission (no stored ledger) is always allowed.
@@ -578,7 +656,7 @@ impl HireSettleContract {
         if engagement.status != EngagementStatus::Active {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
-        if !Self::is_authorized_recruiter(&env, &recruiter, &engagement.recruiter) {
+        if !Self::is_proof_submitter(&env, &recruiter, &engagement.recruiter) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 
@@ -740,7 +818,49 @@ impl HireSettleContract {
         engagement_id: String,
         milestone_index: u32,
     ) {
-        Self::confirm_milestone_internal(env, company, engagement_id, milestone_index, None);
+        Self::confirm_milestone_internal(env, company, engagement_id, milestone_index, None, None);
+    }
+
+    /// Issue #748: confirm a salary-percentage engagement's Placement milestone
+    /// while revealing its salary. The contract checks `sha256(salary || salt)`
+    /// against the commitment, sets `total_amount = salary * fee_bps / 10_000`,
+    /// and settles escrow: the company funds any shortfall or is refunded any
+    /// excess. Otherwise behaves like [`Self::confirm_milestone`].
+    ///
+    /// # Panics
+    /// - `"OnlyPlacementMilestonesCanBeConfirmedWithSalary"` — milestone is not a Placement.
+    /// - `"NotSalaryEngagement"` — engagement has no salary terms.
+    /// - `"SalaryAlreadyRevealed"` — the salary was already revealed.
+    /// - `"InvalidSalary"` — `salary` is not positive, or the fee rounds to zero.
+    /// - `"SalaryCommitmentMismatch"` — `salary` and `salt` do not match the commitment.
+    /// - `"SalaryRevealAfterPayout"` — a payout was already made before the reveal.
+    /// - Everything [`Self::confirm_milestone`] panics on.
+    ///
+    /// # Events
+    /// - `("salary_revealed", engagement_id)` with `(total_amount, escrow_delta)`,
+    ///   emitted before the usual confirmation events.
+    pub fn confirm_placement_with_salary(
+        env: Env,
+        company: Address,
+        engagement_id: String,
+        milestone_index: u32,
+        salary: i128,
+        salt: BytesN<32>,
+    ) {
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        if Self::get_milestone_or_panic(&engagement, milestone_index).kind
+            != MilestoneKind::Placement
+        {
+            panic!("OnlyPlacementMilestonesCanBeConfirmedWithSalary");
+        }
+        Self::confirm_milestone_internal(
+            env,
+            company,
+            engagement_id,
+            milestone_index,
+            None,
+            Some((salary, salt)),
+        );
     }
 
     /// Same as [`Self::confirm_milestone`], but records `note_hash` (e.g. an
@@ -781,16 +901,20 @@ impl HireSettleContract {
             engagement_id,
             milestone_index,
             Some(note_hash),
+            None,
         );
     }
 
-    /// Shared body of `confirm_milestone` and `confirm_milestone_with_note`.
+    /// Shared body of `confirm_milestone`, `confirm_milestone_with_note` and
+    /// `confirm_placement_with_salary`. `salary_reveal` (issue #748) settles the
+    /// salary-percentage fee before the payout is computed.
     fn confirm_milestone_internal(
         env: Env,
         company: Address,
         engagement_id: String,
         milestone_index: u32,
         note_hash: Option<String>,
+        salary_reveal: Option<(i128, BytesN<32>)>,
     ) {
         Self::assert_not_paused(&env);
         Self::assert_function_not_paused(&env, FN_CONFIRM_MILESTONE);
@@ -798,14 +922,19 @@ impl HireSettleContract {
         Self::assert_milestone_not_on_hold(&env, &engagement_id, milestone_index);
         company.require_auth();
 
-        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        let mut engagement = Self::get_engagement_internal(&env, &engagement_id);
 
         if engagement.status != EngagementStatus::Active {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
 
-        if !Self::is_company_confirmer(&env, &company, &engagement.company) {
+        if !Self::is_company_confirmer(&env, &company, &engagement.company, &engagement_id) {
             panic!("{}", ERR_UNAUTHORIZED);
+        }
+        Self::assert_member_confirm_cap(&env, &company, &engagement, milestone_index);
+
+        if let Some((salary, salt)) = salary_reveal {
+            Self::settle_salary_reveal(&env, &mut engagement, &engagement_id, salary, salt);
         }
 
         Self::confirm_milestone_core(
@@ -816,6 +945,132 @@ impl HireSettleContract {
             &company,
             false,
             note_hash,
+        );
+
+        if bonus > 0 {
+            Self::pay_milestone_bonus(&env, &engagement_id, milestone_index, &company, bonus);
+        }
+    }
+
+    /// Issue #777: pay a performance bonus funded by the company alongside a
+    /// milestone confirmation. Runs after `confirm_milestone_core`, so the
+    /// milestone receipt already exists.
+    ///
+    /// The bonus is pulled from `company` and passes straight through: the
+    /// platform fee is collected, then the net goes to the recruiter side
+    /// (withholding applies). Escrow and `total_amount` are not touched.
+    fn pay_milestone_bonus(
+        env: &Env,
+        engagement_id: &String,
+        milestone_index: u32,
+        company: &Address,
+        bonus: i128,
+    ) {
+        let engagement = Self::get_engagement_internal(env, engagement_id);
+        let token_client = token::Client::new(env, &engagement.token);
+        token_client.transfer(company, &env.current_contract_address(), &bonus);
+
+        let effective_bps = Self::payout_fee_bps(env, engagement_id, &engagement);
+        let fee_amount = Self::platform_fee_amount(env, engagement_id, bonus, effective_bps);
+        if fee_amount > 0 {
+            Self::collect_platform_fee(
+                env,
+                &engagement,
+                engagement_id,
+                milestone_index,
+                fee_amount,
+            );
+        }
+        Self::distribute_recruiter_payout(
+            env,
+            &engagement,
+            bonus - fee_amount,
+            &token_client,
+            true,
+        );
+
+        let key = DataKey3::MilestoneReceipt(engagement_id.clone(), milestone_index);
+        let mut receipt: MilestoneReceipt = env.storage().persistent().get(&key).unwrap();
+        receipt.bonus = bonus;
+        env.storage().persistent().set(&key, &receipt);
+
+        env.events().publish(
+            (
+                Symbol::new(env, "milestone_bonus_paid"),
+                engagement_id.clone(),
+            ),
+            (milestone_index, bonus, fee_amount),
+        );
+    }
+
+    /// Issue #748: verify a salary reveal, set `engagement.total_amount` to the
+    /// fee it implies, and move the escrow by the difference (pulling any
+    /// shortfall from the company, refunding any excess). Persists the
+    /// engagement and marks the terms revealed. Panics as documented on
+    /// [`Self::confirm_placement_with_salary`].
+    fn settle_salary_reveal(
+        env: &Env,
+        engagement: &mut Engagement,
+        engagement_id: &String,
+        salary: i128,
+        salt: BytesN<32>,
+    ) {
+        let key = DataKey4::SalaryTerms(engagement_id.clone());
+        let mut terms: SalaryTerms = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| panic!("NotSalaryEngagement"));
+        if terms.revealed {
+            panic!("SalaryAlreadyRevealed");
+        }
+        if salary <= 0 {
+            panic!("InvalidSalary");
+        }
+        let mut preimage = Bytes::new(env);
+        preimage.extend_from_array(&salary.to_be_bytes());
+        preimage.extend_from_array(&salt.to_array());
+        if env.crypto().sha256(&preimage).to_bytes() != terms.commitment {
+            panic!("SalaryCommitmentMismatch");
+        }
+        if engagement.released_amount != 0 {
+            panic!("SalaryRevealAfterPayout");
+        }
+
+        let total = salary
+            .checked_mul(terms.fee_bps as i128)
+            .map(|v| v / FULL_SPLIT_BPS as i128)
+            .unwrap_or_else(|| panic!("InvalidSalary"));
+        if total <= 0 {
+            panic!("InvalidSalary");
+        }
+
+        let delta = total - engagement.total_amount;
+        let token_client = token::Client::new(env, &engagement.token);
+        if delta > 0 {
+            token_client.transfer(&engagement.company, &env.current_contract_address(), &delta);
+            Self::adjust_escrow(env, engagement_id, &engagement.token, delta);
+        } else if delta < 0 {
+            token_client.transfer(&env.current_contract_address(), &engagement.company, &-delta);
+            Self::adjust_escrow(env, engagement_id, &engagement.token, delta);
+        }
+
+        engagement.total_amount = total;
+        engagement.last_activity_ledger = env.ledger().sequence();
+        env.storage()
+            .persistent()
+            .set(&DataKey::Engagement(engagement_id.clone()), &*engagement);
+        Self::bump_engagement_ttl(env, engagement_id);
+
+        terms.revealed = true;
+        env.storage().persistent().set(&key, &terms);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+
+        env.events().publish(
+            (Symbol::new(env, "salary_revealed"), engagement_id.clone()),
+            (total, delta),
         );
     }
 
@@ -834,10 +1089,32 @@ impl HireSettleContract {
         by_oracle: bool,
         note_hash: Option<String>,
     ) {
+        // Issue #748: a salary-percentage engagement pays nothing until its
+        // salary is revealed, since the fee is not known before then.
+        if let Some(terms) = env
+            .storage()
+            .persistent()
+            .get::<_, SalaryTerms>(&DataKey4::SalaryTerms(engagement_id.clone()))
+        {
+            if !terms.revealed {
+                panic!("SalaryNotRevealed");
+            }
+        }
+
         let mut milestone = Self::get_milestone_or_panic(&engagement, milestone_index);
 
         if milestone.status != MilestoneStatus::ProofSubmitted {
             panic!("milestone proof not yet submitted");
+        }
+
+        // Issue #786: a candidate who declined the Placement blocks its proof.
+        if milestone.kind == MilestoneKind::Placement
+            && env
+                .storage()
+                .persistent()
+                .has(&DataKey4::PlacementDeclined(engagement_id.clone(), milestone_index))
+        {
+            panic!("PlacementDeclined");
         }
 
         // Issue #654: when a candidate is configured, a Placement proof cannot
@@ -869,7 +1146,7 @@ impl HireSettleContract {
         // share (which may have grown via top_up_escrow) and what was already
         // paid — this ensures escrow added after a replacement still reaches
         // the recruiter instead of getting stuck in the contract.
-        let full_share = Self::milestone_gross_amount(&env, &engagement, milestone_index);
+        let full_share = Self::milestone_gross_amount(env, &engagement, milestone_index);
         let payment = full_share - milestone.replacement_paid_out;
         if payment > 0 {
             let effective_bps = Self::payout_fee_bps(env, engagement_id, &engagement);
@@ -900,11 +1177,45 @@ impl HireSettleContract {
                     net_payment,
                     duration,
                 ),
-                None => {
-                    Self::distribute_recruiter_payout(env, &engagement, net_payment, &token_client, true)
-                }
+                None => Self::distribute_recruiter_payout_for(
+                    env,
+                    &engagement,
+                    net_payment,
+                    &token_client,
+                    true,
+                    milestone.kind == MilestoneKind::Placement,
+                ),
             }
         }
+
+        // Issue #747: a milestone confirmed after the confirm window costs the
+        // company a penalty, paid from its pooled balance (never from any
+        // engagement's escrow) and credited to the recruiter. Debiting the pool
+        // panics without mutating state if it cannot cover the penalty.
+        let penalty_bps = Self::get_late_confirm_penalty_bps(env.clone());
+        let window = Self::get_confirm_window(env.clone());
+        if penalty_bps > 0
+            && env.ledger().sequence() > milestone.proof_submitted_at.saturating_add(window)
+        {
+            let penalty = full_share * penalty_bps as i128 / FULL_SPLIT_BPS as i128;
+            if penalty > 0 {
+                Self::debit_company_pool(env, &engagement.company, &engagement.token, penalty);
+                let token_client = token::Client::new(env, &engagement.token);
+                Self::distribute_recruiter_payout(env, &engagement, penalty, &token_client, true);
+                env.events().publish(
+                    (
+                        Symbol::new(env, "late_confirmation_penalty"),
+                        engagement_id.clone(),
+                    ),
+                    (milestone_index, penalty),
+                );
+            }
+        }
+
+        // Issue #753: pay the candidate's sign-on bonus before `settle_bonds`
+        // below, so a bonus paid here is not refunded when this confirmation
+        // completes the engagement.
+        Self::pay_candidate_bonus(env, &engagement, milestone_index);
 
         let old_status = milestone.status.clone();
         milestone.status = MilestoneStatus::Confirmed;
@@ -912,6 +1223,7 @@ impl HireSettleContract {
             .milestones
             .set(milestone_index, milestone.clone());
         Self::bond_clear_rejection(env, engagement_id, milestone_index);
+        Self::record_placement_fill(env, &engagement, milestone_index);
 
         let all_done = (0..engagement.milestones.len()).all(|i| {
             let s = engagement.milestones.get(i).unwrap().status;
@@ -932,7 +1244,7 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .set(&DataKey::Engagement(engagement_id.clone()), &engagement);
-        Self::bump_engagement_ttl(&env, &engagement_id);
+        Self::bump_engagement_ttl(env, engagement_id);
 
         Self::emit_milestone_status_changed(
             env,
@@ -1210,10 +1522,14 @@ impl HireSettleContract {
             }
         }
 
+        // Issue #753: partial confirmation of a Placement confirms it too.
+        Self::pay_candidate_bonus(&env, &engagement, milestone_index);
+
         let old_status = milestone.status.clone();
         milestone.status = MilestoneStatus::Confirmed;
         engagement.milestones.set(milestone_index, milestone);
         Self::bond_clear_rejection(&env, &engagement_id, milestone_index);
+        Self::record_placement_fill(&env, &engagement, milestone_index);
 
         let all_done = (0..engagement.milestones.len()).all(|i| {
             let s = engagement.milestones.get(i).unwrap().status;
@@ -1317,8 +1633,36 @@ impl HireSettleContract {
         if !Self::is_authorized_company(&env, &company, &engagement.company) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
+        Self::propose_early_departure(
+            &env,
+            &engagement,
+            &engagement_id,
+            milestone_index,
+            company,
+            departure_ledgers,
+            false,
+        );
+    }
 
-        let milestone = Self::get_milestone_or_panic(&engagement, milestone_index);
+    /// Shared body of `report_early_departure` and `oracle_report_departure`
+    /// (issue #789): validates the retention milestone and stores the
+    /// proposal the recruiter must accept. The caller has already checked
+    /// pauses, the engagement status and `proposer`'s authority.
+    ///
+    /// With `absolute`, `departure` is the ledger the candidate left, which
+    /// must lie inside the retention window (after it started, no later than
+    /// its end) and not in the future. Otherwise `departure` is the number of
+    /// ledgers served, clamped to the window.
+    pub(crate) fn propose_early_departure(
+        env: &Env,
+        engagement: &Engagement,
+        engagement_id: &String,
+        milestone_index: u32,
+        proposer: Address,
+        departure: u32,
+        absolute: bool,
+    ) {
+        let milestone = Self::get_milestone_or_panic(engagement, milestone_index);
         if milestone.kind != MilestoneKind::Retention {
             panic!("only retention milestones can be reported early");
         }
@@ -1342,14 +1686,25 @@ impl HireSettleContract {
         if retention_window_ledgers == 0 {
             panic!("invalid retention window");
         }
+        let now = env.ledger().sequence();
+        let departure_ledgers = if absolute {
+            if departure <= retention_started_at
+                || departure > milestone.valid_after_ledger
+                || departure > now
+            {
+                panic!("DepartureOutsideRetentionWindow");
+            }
+            departure - retention_started_at
+        } else {
+            departure
+        };
         if departure_ledgers == 0 {
             panic!("departure_ledgers must be positive");
         }
 
-        let now = env.ledger().sequence();
         let proposal = EarlyDepartureProposal {
-            proposer: company,
-            payment: (engagement.total_amount * milestone.payment_percent as i128) / 100
+            proposer,
+            payment: Self::milestone_gross_amount(env, engagement, milestone_index)
                 - milestone.replacement_paid_out,
             retention_started_at,
             retention_window_ledgers,
@@ -1365,7 +1720,7 @@ impl HireSettleContract {
 
         env.events().publish(
             (
-                Symbol::new(&env, "early_departure_reported"),
+                Symbol::new(env, "early_departure_reported"),
                 engagement_id.clone(),
             ),
             (
@@ -1419,7 +1774,7 @@ impl HireSettleContract {
             || (milestone.status != MilestoneStatus::Locked
                 && milestone.status != MilestoneStatus::Pending)
             || milestone.valid_after_ledger != proposal.valid_after_ledger
-            || (engagement.total_amount * milestone.payment_percent as i128) / 100
+            || Self::milestone_gross_amount(&env, &engagement, milestone_index)
                 - milestone.replacement_paid_out
                 != proposal.payment
         {
@@ -1670,7 +2025,7 @@ impl HireSettleContract {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
 
-        if !Self::is_company_confirmer(&env, &company, &engagement.company) {
+        if !Self::is_company_confirmer(&env, &company, &engagement.company, &engagement_id) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 
@@ -1685,6 +2040,7 @@ impl HireSettleContract {
             {
                 panic!("retention window has not elapsed — cannot confirm yet");
             }
+            Self::assert_member_confirm_cap(&env, &company, &engagement, idx);
             // Prerequisites must be done on-chain or included in this batch.
             for j in 0..m.prerequisites.len() {
                 let prereq_idx = m.prerequisites.get(j).unwrap();
@@ -1727,10 +2083,14 @@ impl HireSettleContract {
             }
             Self::distribute_recruiter_payout(&env, &engagement, net_payment, &token_client, true);
 
+            // Issue #753: batch confirmation pays the candidate bonus too.
+            Self::pay_candidate_bonus(&env, &engagement, idx);
+
             let old_status = m.status.clone();
             m.status = MilestoneStatus::Confirmed;
             engagement.milestones.set(idx, m);
             Self::bond_clear_rejection(&env, &engagement_id, idx);
+            Self::record_placement_fill(&env, &engagement, idx);
 
             Self::emit_milestone_status_changed(
                 &env,
@@ -1832,6 +2192,33 @@ impl HireSettleContract {
             .instance()
             .get(&DataKey::Config(ConfigKey::ConfirmWindow))
             .unwrap_or(DEFAULT_CONFIRM_WINDOW_LEDGERS)
+    }
+
+    /// Issue #747: admin sets the late-confirmation penalty in basis points
+    /// of the milestone gross. `0` (the default) disables it. A milestone
+    /// confirmed after `proof_submitted_at + confirm_window` costs the company
+    /// this much from its pooled balance, credited to the recruiter.
+    ///
+    /// # Panics
+    /// - `"InvalidPenaltyBps"` — `bps` exceeds 10 000.
+    pub fn set_late_confirm_penalty_bps(env: Env, admin: Address, bps: u32) {
+        Self::assert_admin(&env, &admin);
+        if bps > FULL_SPLIT_BPS {
+            panic!("InvalidPenaltyBps");
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::Config(ConfigKey::LateConfirmPenaltyBps), &bps);
+        env.events()
+            .publish((Symbol::new(&env, "late_confirm_penalty_set"),), bps);
+    }
+
+    /// Return the late-confirmation penalty in basis points (`0` = disabled).
+    pub fn get_late_confirm_penalty_bps(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::LateConfirmPenaltyBps))
+            .unwrap_or(0u32)
     }
 
     // ----------------------------------------------------------
@@ -2098,7 +2485,19 @@ impl HireSettleContract {
         Self::add_token_aggregate(&env, DataKey3::TokenStreamed(engagement.token.clone()), -amount);
 
         let token_client = token::Client::new(&env, &engagement.token);
-        Self::distribute_recruiter_payout(&env, &engagement, amount, &token_client, true);
+        // Issue #752: streamed Placement payouts pay the candidate referrer too.
+        let is_placement = engagement
+            .milestones
+            .get(milestone_index)
+            .is_some_and(|m| m.kind == MilestoneKind::Placement);
+        Self::distribute_recruiter_payout_for(
+            &env,
+            &engagement,
+            amount,
+            &token_client,
+            true,
+            is_placement,
+        );
 
         env.events().publish(
             (

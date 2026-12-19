@@ -1,3 +1,4 @@
+use soroban_sdk::{contractimpl, xdr::ToXdr, Address, Env, String, Symbol, Vec};
 use crate::*;
 use soroban_sdk::{contractimpl, Address, Env, String, Symbol};
 
@@ -17,6 +18,7 @@ impl HireSettleContract {
     /// - `"unauthorized"` — caller is not the engagement's company or co-signer.
     /// - `"EngagementNotCompleted"` — the engagement is not `Completed`.
     /// - `"AlreadyRated"` — this engagement has already been rated.
+    /// - `"RatingWindowClosed"` — the admin rating window has elapsed since completion.
     ///
     /// # Events
     /// Emits `("recruiter_rated", engagement_id)` with `(recruiter, stars)`.
@@ -66,6 +68,22 @@ impl HireSettleContract {
 
         if engagement.status != EngagementStatus::Completed {
             panic!("EngagementNotCompleted");
+        }
+
+        // ISSUE #768 — the rating window runs from the completion ledger.
+        // Engagements completed before the window existed have no marker and
+        // stay ratable, so the window never locks out pre-existing engagements.
+        let window = Self::get_rating_window_ledgers_internal(&env);
+        if window > 0 {
+            if let Some(completed_at) = env
+                .storage()
+                .persistent()
+                .get::<_, u32>(&DataKey3::EngagementCompletedAt(engagement_id.clone()))
+            {
+                if env.ledger().sequence() > completed_at.saturating_add(window) {
+                    panic!("RatingWindowClosed");
+                }
+            }
         }
 
         let rated_key = DataKey2::EngagementRated(engagement_id.clone());
@@ -271,6 +289,37 @@ impl HireSettleContract {
             (Symbol::new(&env, "rating_responded"), engagement_id),
             (engagement.recruiter, response_hash),
         );
+    }
+
+    // ----------------------------------------------------------
+    // ISSUE #768 — RATING SUBMISSION WINDOW
+    // ----------------------------------------------------------
+
+    /// Admin sets how many ledgers after completion a company may still rate
+    /// the recruiter. `0` disables the window (unlimited). Existing ratings
+    /// are unaffected; the window only gates future rating submissions.
+    pub fn set_rating_window_ledgers(env: Env, admin: Address, window_ledgers: u32) {
+        Self::assert_admin(&env, &admin);
+        env.storage().instance().set(
+            &DataKey::Config(ConfigKey::RatingWindowLedgers),
+            &window_ledgers,
+        );
+        env.events().publish(
+            (Symbol::new(&env, "rating_window_set"),),
+            window_ledgers,
+        );
+    }
+
+    /// Return the configured rating window in ledgers (`0` ⇒ unlimited).
+    pub fn get_rating_window_ledgers(env: Env) -> u32 {
+        Self::get_rating_window_ledgers_internal(&env)
+    }
+
+    pub(crate) fn get_rating_window_ledgers_internal(env: &Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::RatingWindowLedgers))
+            .unwrap_or(0)
     }
 
     /// Return the rating recorded for `engagement_id` together with the
@@ -524,6 +573,98 @@ impl HireSettleContract {
             (Symbol::new(&env, "rating_edited"), engagement_id),
             (old_stars, stars),
         );
+    }
+
+    // ----------------------------------------------------------
+    // ISSUE #766 — RECRUITER REPUTATION SNAPSHOT ATTESTATION
+    // ----------------------------------------------------------
+
+    /// Permissionless. Compute the recruiter's current reputation (completed
+    /// engagements, rating count and average, dispute stats, ledger), store it
+    /// as the recruiter's latest snapshot (replacing the previous one) and emit
+    /// it. `hash` is `sha256` over the recruiter's XDR-encoded address followed
+    /// by the big-endian `u32` fields in declaration order (`completed_count`,
+    /// `rating_count`, `average_rating_x100`, `disputes_raised`, `disputes_won`,
+    /// `disputes_lost`, `escalations`, `ledger`), so it can be recomputed off-chain.
+    ///
+    /// # Events
+    /// Emits `("reputation_snapshot", recruiter)` with the `ReputationSnapshot`.
+    pub fn snapshot_reputation(env: Env, recruiter: Address) -> ReputationSnapshot {
+        let ids: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RecruiterEngagements(recruiter.clone()))
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut completed_count: u32 = 0;
+        for i in 0..ids.len() {
+            let id = ids.get(i).unwrap();
+            // Same skip rule as `get_engagement_ids_by_status`: expired records are ignored.
+            if let Some(engagement) = env
+                .storage()
+                .persistent()
+                .get::<_, Engagement>(&DataKey::Engagement(id))
+            {
+                if engagement.recruiter == recruiter
+                    && engagement.status == EngagementStatus::Completed
+                {
+                    completed_count += 1;
+                }
+            }
+        }
+
+        let (rating_count, average_rating_x100) = match env
+            .storage()
+            .persistent()
+            .get::<_, RatingSummary>(&DataKey2::RecruiterRating(recruiter.clone()))
+        {
+            Some(summary) if summary.rating_count > 0 => (
+                summary.rating_count,
+                (summary.total_stars * 100 / summary.rating_count as u64) as u32,
+            ),
+            _ => (0, 0),
+        };
+
+        let dispute_stats = Self::get_party_dispute_stats(env.clone(), recruiter.clone());
+        let ledger = env.ledger().sequence();
+
+        let mut preimage = recruiter.clone().to_xdr(&env);
+        preimage.extend_from_array(&completed_count.to_be_bytes());
+        preimage.extend_from_array(&rating_count.to_be_bytes());
+        preimage.extend_from_array(&average_rating_x100.to_be_bytes());
+        preimage.extend_from_array(&dispute_stats.disputes_raised.to_be_bytes());
+        preimage.extend_from_array(&dispute_stats.disputes_won.to_be_bytes());
+        preimage.extend_from_array(&dispute_stats.disputes_lost.to_be_bytes());
+        preimage.extend_from_array(&dispute_stats.escalations.to_be_bytes());
+        preimage.extend_from_array(&ledger.to_be_bytes());
+        let hash = env.crypto().sha256(&preimage).to_bytes();
+
+        let snapshot = ReputationSnapshot {
+            completed_count,
+            rating_count,
+            average_rating_x100,
+            dispute_stats,
+            ledger,
+            hash,
+        };
+        let key = DataKey4::ReputationSnapshot(recruiter.clone());
+        env.storage().persistent().set(&key, &snapshot);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+
+        env.events().publish(
+            (Symbol::new(&env, "reputation_snapshot"), recruiter),
+            snapshot.clone(),
+        );
+        snapshot
+    }
+
+    /// Return the recruiter's latest stored reputation snapshot, or `None` if
+    /// `snapshot_reputation` has never been called for them.
+    pub fn get_reputation_snapshot(env: Env, recruiter: Address) -> Option<ReputationSnapshot> {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::ReputationSnapshot(recruiter))
     }
 
     // ----------------------------------------------------------
