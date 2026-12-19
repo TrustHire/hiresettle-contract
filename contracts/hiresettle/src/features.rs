@@ -7,6 +7,50 @@ use crate::*;
 #[contractimpl]
 impl HireSettleContract {
     // ----------------------------------------------------------
+    // ISSUE #782 — COMPANY DEPARTMENT BUDGETS
+    // ----------------------------------------------------------
+
+    /// Cap the live escrow a company department may hold in `token`. Creation
+    /// and top-ups of department-tagged engagements fail once their department
+    /// would exceed `cap`. Releases and refunds free budget. `cap` of `0` blocks
+    /// new funding for the department in that token.
+    pub fn set_department_budget(
+        env: Env,
+        company: Address,
+        department: String,
+        token: Address,
+        cap: i128,
+    ) {
+        Self::assert_not_paused(&env);
+        company.require_auth();
+        if department.is_empty() || department.len() > MAX_DEPARTMENT_LENGTH {
+            panic!("InvalidDepartment");
+        }
+        if cap < 0 {
+            panic!("amount must not be negative");
+        }
+        let key = DataKey4::DepartmentBudget(company, department, token);
+        env.storage().persistent().set(&key, &cap);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+    }
+
+    /// Live escrow currently held by a company department in `token`
+    /// (sum of its engagements' escrow balances). `0` if nothing is held.
+    pub fn get_department_usage(
+        env: Env,
+        company: Address,
+        department: String,
+        token: Address,
+    ) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::DepartmentUsage(company, department, token))
+            .unwrap_or(0)
+    }
+
+    // ----------------------------------------------------------
     // ISSUE #472 — POOLED COMPANY ESCROW
     // ----------------------------------------------------------
 
@@ -439,6 +483,11 @@ impl HireSettleContract {
     }
 
     pub(crate) fn apply_pending_config_change(env: &Env, pending: &PendingConfigChange) {
+        // Issue #797: a change proposed before its parameter was frozen can
+        // never be applied.
+        if pending.fn_id != FN_CONFIG_CHANGE_NOOP {
+            Self::assert_parameter_not_frozen(env, pending.fn_id);
+        }
         match pending.fn_id {
             FN_CONFIG_CHANGE_NOOP => {}
             FN_SET_PLATFORM_FEE => {
@@ -723,6 +772,7 @@ impl HireSettleContract {
     pub fn set_fee_rebate_bps(env: Env, admin: Address, bps: u32) {
         Self::assert_not_paused(&env);
         Self::assert_admin(&env, &admin);
+        Self::assert_parameter_not_frozen(&env, FN_SET_FEE_REBATE_BPS);
         if bps > MAX_PLATFORM_FEE_BPS {
             panic!("FeeTooHigh");
         }

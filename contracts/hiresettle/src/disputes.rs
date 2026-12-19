@@ -69,17 +69,19 @@ impl HireSettleContract {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
 
-        if !Self::is_company_disputer(&env, &company, &engagement.company) {
+        if !Self::is_company_disputer(&env, &company, &engagement.company, &engagement_id) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 
         Self::assert_milestone_disputable(&env, &engagement, &engagement_id, milestone_index);
+        let company_party = engagement.company.clone();
         Self::apply_dispute_raised(
             &env,
             &mut engagement,
             &engagement_id,
             milestone_index,
             &company,
+            &company_party,
             &reason,
             &category,
         );
@@ -99,6 +101,135 @@ impl HireSettleContract {
                 ),
                 (milestone_index, company.clone()),
             );
+        }
+    }
+
+    // ----------------------------------------------------------
+    // RECRUITER-INITIATED DISPUTE
+    // ----------------------------------------------------------
+
+    /// Raise a dispute as the recruiter, so that the arbiter panel can decide
+    /// whether the milestone should be paid. Two situations are eligible:
+    ///
+    /// - The milestone is `ProofSubmitted` and the company has left it
+    ///   unconfirmed past the confirm window (`ConfirmWindowNotElapsed`
+    ///   otherwise).
+    /// - The milestone is `Pending` again because an earlier dispute on it was
+    ///   rejected, i.e. it has at least one dispute cycle on record.
+    ///
+    /// From there the flow is the same as a company dispute: the milestone
+    /// becomes `Disputed`, the panel votes, and the result can escalate. The
+    /// per-milestone dispute cycle cap applies, and the raise counts toward the
+    /// recruiter's party dispute stats.
+    ///
+    /// # Caller
+    /// `recruiter`: must be the engagement's recruiter or its registered
+    /// co-signer, and must sign the transaction.
+    ///
+    /// # Panics
+    /// - `"EngagementPaused"`, `"MilestoneOnHold"`, `"ContractPaused"` — frozen.
+    /// - `"ReasonTooLong"` — `reason` is longer than 128 bytes.
+    /// - `"engagement not found"` / `"engagement is not active"` — as for
+    ///   `raise_dispute`.
+    /// - `"unauthorized"` — caller is neither the recruiter nor its co-signer.
+    /// - `"RetainerNotDisputable"` — the milestone is a retainer.
+    /// - `"ConfirmWindowNotElapsed"` — `ProofSubmitted` and the confirm window
+    ///   has not yet passed since `proof_submitted_at`.
+    /// - `"can only dispute a submitted proof"` — the milestone is `Disputed`,
+    ///   or is `Pending` without a rejected dispute on record.
+    /// - `"MaxDisputeCyclesReached"` — the milestone hit its dispute cycle cap.
+    ///
+    /// # Events
+    /// Same as `raise_dispute`, with category `Other`.
+    pub fn raise_recruiter_dispute(
+        env: Env,
+        recruiter: Address,
+        engagement_id: String,
+        milestone_index: u32,
+        reason: String,
+    ) {
+        Self::assert_engagement_not_paused(&env, &engagement_id);
+        Self::assert_function_not_paused(&env, FN_RAISE_DISPUTE);
+        Self::assert_milestone_not_on_hold(&env, &engagement_id, milestone_index);
+        recruiter.require_auth();
+
+        if reason.len() > 128 {
+            panic!("ReasonTooLong");
+        }
+
+        let mut engagement = Self::get_engagement_internal(&env, &engagement_id);
+
+        if engagement.status != EngagementStatus::Active {
+            panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
+        }
+
+        if !Self::is_authorized_recruiter(&env, &recruiter, &engagement.recruiter) {
+            panic!("{}", ERR_UNAUTHORIZED);
+        }
+
+        Self::assert_milestone_recruiter_disputable(
+            &env,
+            &engagement,
+            &engagement_id,
+            milestone_index,
+        );
+        let recruiter_party = engagement.recruiter.clone();
+        Self::apply_dispute_raised(
+            &env,
+            &mut engagement,
+            &engagement_id,
+            milestone_index,
+            &recruiter,
+            &recruiter_party,
+            &reason,
+            &DisputeCategory::Other,
+        );
+
+        engagement.last_activity_ledger = env.ledger().sequence();
+        env.storage()
+            .persistent()
+            .set(&DataKey::Engagement(engagement_id.clone()), &engagement);
+        Self::bump_engagement_ttl(&env, &engagement_id);
+    }
+
+    /// Panic unless the recruiter may dispute `milestone_index` right now. See
+    /// [`Self::raise_recruiter_dispute`] for the eligible states.
+    fn assert_milestone_recruiter_disputable(
+        env: &Env,
+        engagement: &Engagement,
+        engagement_id: &String,
+        milestone_index: u32,
+    ) {
+        let milestone = Self::get_milestone_or_panic(engagement, milestone_index);
+
+        if matches!(&milestone.kind, MilestoneKind::Retainer(_)) {
+            panic!("RetainerNotDisputable");
+        }
+
+        match milestone.status {
+            MilestoneStatus::ProofSubmitted => {
+                let window: u32 = env
+                    .storage()
+                    .instance()
+                    .get(&DataKey::Config(ConfigKey::ConfirmWindow))
+                    .unwrap_or(DEFAULT_CONFIRM_WINDOW_LEDGERS);
+                if env.ledger().sequence() <= milestone.proof_submitted_at + window {
+                    panic!("ConfirmWindowNotElapsed");
+                }
+            }
+            MilestoneStatus::Pending => {
+                // Pending with a dispute cycle on record means an earlier
+                // dispute was rejected back to Pending.
+                if Self::get_dispute_cycles(
+                    env.clone(),
+                    engagement_id.clone(),
+                    milestone_index,
+                ) == 0
+                {
+                    panic!("can only dispute a submitted proof");
+                }
+            }
+            _ => panic!("can only dispute a submitted proof"),
         }
     }
 
@@ -218,7 +349,7 @@ impl HireSettleContract {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
 
-        if !Self::is_company_disputer(&env, &company, &engagement.company) {
+        if !Self::is_company_disputer(&env, &company, &engagement.company, &engagement_id) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
 
@@ -233,6 +364,7 @@ impl HireSettleContract {
             Self::assert_milestone_disputable(&env, &engagement, &engagement_id, idx);
         }
 
+        let company_party = engagement.company.clone();
         for i in 0..milestone_indices.len() {
             let idx = milestone_indices.get(i).unwrap();
             Self::apply_dispute_raised(
@@ -241,6 +373,7 @@ impl HireSettleContract {
                 &engagement_id,
                 idx,
                 &company,
+                &company_party,
                 &reason,
                 &category,
             );
@@ -273,7 +406,7 @@ impl HireSettleContract {
     ) {
         let milestone = Self::get_milestone_or_panic(engagement, milestone_index);
 
-        if matches!(&milestone.kind, MilestoneKind::Retainer(_)) {
+        if milestone.kind.is_retainer() {
             panic!("RetainerNotDisputable");
         }
         if milestone.status != MilestoneStatus::ProofSubmitted {
@@ -292,12 +425,16 @@ impl HireSettleContract {
     /// raise ledger, update arbiter stats and the dispute timeline, and emit
     /// `milestone_status_changed` + `dispute_raised`. Only mutates the
     /// in-memory `engagement`; the caller persists it.
+    ///
+    /// `disputer` is the address that raised the dispute (for the timeline);
+    /// `stats_party` is the party whose dispute counter is incremented.
     fn apply_dispute_raised(
         env: &Env,
         engagement: &mut Engagement,
         engagement_id: &String,
         milestone_index: u32,
-        company: &Address,
+        disputer: &Address,
+        stats_party: &Address,
         reason: &String,
         category: &DisputeCategory,
     ) {
@@ -330,7 +467,7 @@ impl HireSettleContract {
             env,
             engagement_id,
             milestone_index,
-            company,
+            disputer,
             reason,
             category,
         );
@@ -362,8 +499,8 @@ impl HireSettleContract {
             (milestone_index, reason.clone(), category.clone()),
         );
 
-        // Issue #581: count the newly raised dispute against the company.
-        Self::record_dispute_raised_party(env, &engagement.company);
+        // Issue #581: count the newly raised dispute against the raising party.
+        Self::record_dispute_raised_party(env, stats_party);
         // Issue #659: maintain the category index on raise. Resolution paths
         // deliberately leave this index untouched.
         Self::record_dispute_category(env, engagement_id, milestone_index);
@@ -712,7 +849,8 @@ impl HireSettleContract {
             panic!("EvidenceWindowClosed");
         }
 
-        let company_side = Self::is_company_disputer(&env, &party, &engagement.company);
+        let company_side =
+            Self::is_company_disputer(&env, &party, &engagement.company, &engagement_id);
         let recruiter_side = Self::is_authorized_recruiter(&env, &party, &engagement.recruiter);
         if !company_side && !recruiter_side {
             panic!("{}", ERR_UNAUTHORIZED);
@@ -726,6 +864,7 @@ impl HireSettleContract {
             .unwrap_or(DisputeEvidence {
                 company_hash: None,
                 recruiter_hash: None,
+                candidate_hash: None,
             });
         if company_side {
             evidence.company_hash = Some(evidence_hash.clone());
@@ -743,6 +882,67 @@ impl HireSettleContract {
                 engagement_id,
             ),
             (milestone_index, party, evidence_hash),
+        );
+    }
+
+    /// Attach the engagement candidate's evidence hash while a dispute's
+    /// evidence window is open (issue #774). Only the candidate configured on
+    /// the engagement may call this; it occupies a single slot per dispute,
+    /// so a later call replaces the earlier hash. Engagements without a
+    /// candidate can never use it.
+    pub fn attach_candidate_evidence(
+        env: Env,
+        candidate: Address,
+        engagement_id: String,
+        milestone_index: u32,
+        evidence_hash: String,
+    ) {
+        Self::assert_engagement_not_paused(&env, &engagement_id);
+        candidate.require_auth();
+        if evidence_hash.is_empty() {
+            panic!("InvalidEvidenceHash");
+        }
+        if evidence_hash.len() > Self::get_max_proof_hash_length_internal(&env) {
+            panic!("EvidenceHashTooLong");
+        }
+
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        let configured = engagement
+            .candidate
+            .clone()
+            .unwrap_or_else(|| panic!("NoCandidateConfigured"));
+        if candidate != configured {
+            panic!("{}", ERR_UNAUTHORIZED);
+        }
+        let milestone = Self::get_milestone_or_panic(&engagement, milestone_index);
+        if milestone.status != MilestoneStatus::Disputed {
+            panic!("milestone is not in disputed status");
+        }
+        if env.ledger().sequence() >= Self::evidence_window_end(&env, &engagement_id, milestone_index) {
+            panic!("EvidenceWindowClosed");
+        }
+
+        let key = DataKey3::DisputeEvidence(engagement_id.clone(), milestone_index);
+        let mut evidence: DisputeEvidence = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(DisputeEvidence {
+                company_hash: None,
+                recruiter_hash: None,
+                candidate_hash: None,
+            });
+        evidence.candidate_hash = Some(evidence_hash.clone());
+        env.storage().persistent().set(&key, &evidence);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+        env.events().publish(
+            (
+                Symbol::new(&env, "dispute_evidence_attached"),
+                engagement_id,
+            ),
+            (milestone_index, candidate, evidence_hash),
         );
     }
 
@@ -804,13 +1004,17 @@ impl HireSettleContract {
         if let Some(co) = &engagement.co_recruiter {
             Self::record_party_result(env, co, recruiter_won);
         }
+        // Issue #764: a lost dispute slashes the recruiter's stake to the company.
+        if !recruiter_won {
+            Self::slash_recruiter_stake(env, &engagement.recruiter, &engagement.company);
+        }
     }
 
-    /// Count a newly raised dispute against the raising company.
-    pub(crate) fn record_dispute_raised_party(env: &Env, company: &Address) {
-        let mut stats = Self::load_party_dispute_stats(env, company);
+    /// Count a newly raised dispute against the party that raised it.
+    pub(crate) fn record_dispute_raised_party(env: &Env, party: &Address) {
+        let mut stats = Self::load_party_dispute_stats(env, party);
         stats.disputes_raised = stats.disputes_raised.saturating_add(1);
-        Self::store_party_dispute_stats(env, company, &stats);
+        Self::store_party_dispute_stats(env, party, &stats);
     }
 
     /// Count an escalation against every party to the engagement.
@@ -961,7 +1165,9 @@ impl HireSettleContract {
         let quorum = engagement.quorum;
 
         if record.approve_weight >= quorum {
-            let payment = Self::milestone_gross_amount(env, engagement, milestone_index);
+            let milestone = engagement.milestones.get(milestone_index).unwrap();
+            let payment = (engagement.total_amount * milestone.payment_percent as i128) / 100;
+            Self::score_panel_votes(env, engagement_id, milestone_index, record, true);
             Self::release_dispute_payout(
                 env,
                 engagement,
@@ -974,6 +1180,7 @@ impl HireSettleContract {
             // Issue #581: approve pays out — recruiter side wins.
             Self::record_dispute_outcome(env, engagement, true);
         } else if record.reject_weight > total_weight - quorum {
+            Self::score_panel_votes(env, engagement_id, milestone_index, record, false);
             Self::finish_dispute_rejected(env, engagement, engagement_id, milestone_index);
             // Issue #581: reject withholds — company wins.
             Self::record_dispute_outcome(env, engagement, false);
@@ -1189,7 +1396,7 @@ impl HireSettleContract {
         milestone.proof_submitted_at = 0;
         // Issue #465: a rejected proof reopens the milestone, so the
         // recruiter's no-show clock restarts from here.
-        if milestone.kind == MilestoneKind::Placement {
+        if matches!(milestone.kind, MilestoneKind::Placement | MilestoneKind::Shortlist(_)) {
             Self::mark_milestone_pending_since(env, engagement_id, milestone_index);
         }
         engagement.milestones.set(milestone_index, milestone);
@@ -2101,6 +2308,17 @@ impl HireSettleContract {
             &DataKey::EscalatedDispute(engagement_id.clone(), milestone_index),
             &true,
         );
+        // Issue #772: escalated votes are scored against the majority that
+        // stood now, so later votes cannot move the reference. A tie has none.
+        if record.approve_weight != record.reject_weight {
+            let majority_key = DataKey3::EscalatedMajority(engagement_id.clone(), milestone_index);
+            env.storage()
+                .persistent()
+                .set(&majority_key, &(record.approve_weight > record.reject_weight));
+            env.storage()
+                .persistent()
+                .extend_ttl(&majority_key, 100_000, 6_300_000);
+        }
         // Issue #581: count the escalation against every party.
         Self::record_dispute_escalation(&env, &engagement);
         env.storage().persistent().extend_ttl(
@@ -2232,6 +2450,12 @@ impl HireSettleContract {
 
         let vote_key = DataKey::ArbiterVotes(engagement_id.clone(), milestone_index);
         let escalated_at_key = DataKey::EscalatedAt(engagement_id.clone(), milestone_index);
+        let panel_record: ArbiterVoteRecord = env
+            .storage()
+            .persistent()
+            .get(&vote_key)
+            .unwrap_or_else(|| Self::empty_vote_record(&env));
+        Self::score_panel_votes(&env, &engagement_id, milestone_index, &panel_record, approve);
         env.storage()
             .persistent()
             .remove(&DataKey2::ArbiterSplitVotes(engagement_id.clone(), milestone_index));
@@ -2339,7 +2563,7 @@ impl HireSettleContract {
             milestone.proof_submitted_at = 0;
             // Issue #465: a rejected proof reopens the milestone, so the
             // recruiter's no-show clock restarts from here.
-            if milestone.kind == MilestoneKind::Placement {
+            if matches!(milestone.kind, MilestoneKind::Placement | MilestoneKind::Shortlist(_)) {
                 Self::mark_milestone_pending_since(&env, &engagement_id, milestone_index);
             }
             engagement.milestones.set(milestone_index, milestone);
@@ -2472,6 +2696,14 @@ impl HireSettleContract {
         Self::increment_super_arbiter_resolution_count(&env);
 
         let vote_key = DataKey::ArbiterVotes(engagement_id.clone(), milestone_index);
+        let panel_record: ArbiterVoteRecord = env
+            .storage()
+            .persistent()
+            .get(&vote_key)
+            .unwrap_or_else(|| Self::empty_vote_record(&env));
+        // Issue #772: the timeout's recruiter win is scored against the
+        // majority that stood at escalation, not against the timeout itself.
+        Self::score_panel_votes(&env, &engagement_id, milestone_index, &panel_record, true);
         env.storage()
             .persistent()
             .remove(&DataKey2::ArbiterSplitVotes(engagement_id.clone(), milestone_index));
@@ -2910,6 +3142,9 @@ impl HireSettleContract {
         }
         Self::distribute_recruiter_payout(&env, &engagement, net_payment, &token_client, true);
 
+        // Issue #753: a Placement confirmed by the window lapse pays the bonus.
+        Self::pay_candidate_bonus(&env, &engagement, milestone_index);
+
         let old_status = milestone.status.clone();
         milestone.status = MilestoneStatus::Confirmed;
         engagement.milestones.set(milestone_index, milestone);
@@ -3283,7 +3518,14 @@ impl HireSettleContract {
                 (Some(record), _) => {
                     if record.approve_weight >= effective_quorum {
                         let payment =
-                            Self::milestone_gross_amount(&env, &engagement, milestone_index);
+                            (engagement.total_amount * milestone.payment_percent as i128) / 100;
+                        Self::score_panel_votes(
+                            &env,
+                            &engagement_id,
+                            milestone_index,
+                            &record,
+                            true,
+                        );
                         Self::release_dispute_payout(
                             &env,
                             &mut engagement,
@@ -3304,6 +3546,13 @@ impl HireSettleContract {
                         true
                     } else if record.reject_weight > active_weight.saturating_sub(effective_quorum)
                     {
+                        Self::score_panel_votes(
+                            &env,
+                            &engagement_id,
+                            milestone_index,
+                            &record,
+                            false,
+                        );
                         Self::finish_dispute_rejected(
                             &env,
                             &mut engagement,
@@ -3339,6 +3588,140 @@ impl HireSettleContract {
                 .persistent()
                 .extend_ttl(&key, 100_000, 6_300_000);
         }
+
+        engagement.last_activity_ledger = env.ledger().sequence();
+        env.storage()
+            .persistent()
+            .set(&DataKey::Engagement(engagement_id.clone()), &engagement);
+        Self::bump_engagement_ttl(&env, &engagement_id);
+    }
+
+    // ----------------------------------------------------------
+    // ISSUE #775 — DEFAULT JUDGMENT ON RECRUITER NON-RESPONSE
+    // ----------------------------------------------------------
+
+    /// Admin sets how many ledgers after a dispute is raised the recruiter has
+    /// to attach evidence. Once that response window has passed with no
+    /// recruiter evidence, the company may call `claim_default_judgment`.
+    /// `0` (the default) disables default judgment.
+    ///
+    /// # Events
+    /// Emits `("dispute_response_ledgers_set",)` with `ledgers`.
+    pub fn set_dispute_response_ledgers(env: Env, admin: Address, ledgers: u32) {
+        Self::assert_admin(&env, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::Config(ConfigKey::DisputeResponseLedgers), &ledgers);
+        env.events()
+            .publish((Symbol::new(&env, "dispute_response_ledgers_set"),), ledgers);
+    }
+
+    /// Return the dispute response window in ledgers (`0` = disabled).
+    pub fn get_dispute_response_ledgers(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::DisputeResponseLedgers))
+            .unwrap_or(0u32)
+    }
+
+    /// Resolve a disputed milestone against the recruiter when the recruiter
+    /// attached no evidence within the response window. Arbiters may still
+    /// vote until the window ends; once it has passed, this resolves the
+    /// dispute exactly like a rejection by vote: the proof is cleared, the
+    /// milestone returns to `Pending`, and the company wins. Bond forfeiture
+    /// follows the normal rejection rules.
+    ///
+    /// # Caller
+    /// `company`: must be the engagement's company address or its registered
+    /// company co-signer (or a company team member with the disputer role),
+    /// and must sign the transaction.
+    ///
+    /// # Panics
+    /// - `"DefaultJudgmentDisabled"` — the response window is `0`.
+    /// - `"engagement is not active"` / `"unauthorized"`.
+    /// - `"milestone is not in disputed status"`.
+    /// - `"no dispute in progress"` — no dispute raise ledger is recorded.
+    /// - `"ResponseWindowOpen"` — the response window has not yet passed.
+    /// - `"EvidenceWindowOpen"` — the dispute's evidence window is still open.
+    /// - `"RecruiterEvidenceAttached"` — the recruiter attached evidence.
+    ///
+    /// # Events
+    /// Emits `("default_judgment_claimed", engagement_id)` with
+    /// `(milestone_index, company)`, then the usual rejection events.
+    pub fn claim_default_judgment(
+        env: Env,
+        company: Address,
+        engagement_id: String,
+        milestone_index: u32,
+    ) {
+        Self::assert_not_paused(&env);
+        Self::assert_engagement_not_paused(&env, &engagement_id);
+        Self::assert_milestone_not_on_hold(&env, &engagement_id, milestone_index);
+        company.require_auth();
+
+        let response_ledgers = Self::get_dispute_response_ledgers(env.clone());
+        if response_ledgers == 0 {
+            panic!("DefaultJudgmentDisabled");
+        }
+
+        let mut engagement = Self::get_engagement_internal(&env, &engagement_id);
+        if engagement.status != EngagementStatus::Active {
+            panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
+        }
+        if !Self::is_company_disputer(&env, &company, &engagement.company) {
+            panic!("{}", ERR_UNAUTHORIZED);
+        }
+        let milestone = Self::get_milestone_or_panic(&engagement, milestone_index);
+        if milestone.status != MilestoneStatus::Disputed {
+            panic!("milestone is not in disputed status");
+        }
+
+        let raised_at: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DisputeRaisedAt(
+                engagement_id.clone(),
+                milestone_index,
+            ))
+            .unwrap_or_else(|| panic!("no dispute in progress"));
+        if env.ledger().sequence() <= raised_at.saturating_add(response_ledgers) {
+            panic!("ResponseWindowOpen");
+        }
+        // The recruiter may attach evidence until the evidence window closes,
+        // so the judgment must wait for that too.
+        Self::assert_evidence_window_closed(&env, &engagement_id, milestone_index);
+
+        let recruiter_evidenced = env
+            .storage()
+            .persistent()
+            .get::<DataKey3, DisputeEvidence>(&DataKey3::DisputeEvidence(
+                engagement_id.clone(),
+                milestone_index,
+            ))
+            .and_then(|evidence| evidence.recruiter_hash)
+            .is_some();
+        if recruiter_evidenced {
+            panic!("RecruiterEvidenceAttached");
+        }
+
+        // Same outcome as a rejection by vote: the proof is cleared, the
+        // rejection is recorded on the bonds and the company wins the dispute.
+        let panel_record: ArbiterVoteRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ArbiterVotes(engagement_id.clone(), milestone_index))
+            .unwrap_or_else(|| Self::empty_vote_record(&env));
+        Self::score_panel_votes(&env, &engagement_id, milestone_index, &panel_record, false);
+        Self::finish_dispute_rejected(&env, &mut engagement, &engagement_id, milestone_index);
+        Self::record_dispute_outcome(&env, &engagement, false);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "default_judgment_claimed"),
+                engagement_id.clone(),
+            ),
+            (milestone_index, company),
+        );
 
         engagement.last_activity_ledger = env.ledger().sequence();
         env.storage()

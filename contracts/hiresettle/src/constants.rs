@@ -37,6 +37,10 @@ pub(crate) const MAX_HOLD_REASON_LEN: u32 = 128;
 pub(crate) const MAX_INVOICE_REF_LEN: u32 = 64;
 /// Maximum length (in characters) of an engagement external reference (issue #572).
 pub(crate) const MAX_EXTERNAL_REF_LEN: u32 = 64;
+
+/// Maximum placement oracles per engagement (issue #787). Bounds the per-vote
+/// tally, which reads every oracle's vote.
+pub(crate) const MAX_PLACEMENT_ORACLES: u32 = 8;
 pub(crate) const DEFAULT_MIN_ENGAGEMENT_AMOUNT: i128 = 100_000; // 0.01 USDC
 pub(crate) const DEFAULT_CONFIRM_WINDOW_LEDGERS: u32 = 86_400; // ~5 days
 pub(crate) const DEFAULT_DISPUTE_WINDOW_LEDGERS: u32 = 51_840; // ~3 days
@@ -54,6 +58,8 @@ pub(crate) const DEFAULT_SUPER_ARBITER_RESPONSE_WINDOW_LEDGERS: u32 = 51_840;
 pub(crate) const MAX_TAGS: u32 = 10;
 /// Maximum length, in characters, of a single engagement tag (issue #248).
 pub(crate) const MAX_TAG_LENGTH: u32 = 32;
+/// Maximum length, in characters, of an engagement's department name (issue #782).
+pub(crate) const MAX_DEPARTMENT_LENGTH: u32 = 64;
 /// Selection weight given to arbiter-pool members with no dispute history yet
 /// (issue #468): the midpoint of the 1–100 weight range, so newcomers are
 /// neither favoured nor excluded.
@@ -75,6 +81,8 @@ pub(crate) const MAX_AMENDMENT_LOG_ENTRIES: u32 = 20;
 pub(crate) const MAX_DISPUTE_HISTORY_ENTRIES: u32 = 50;
 /// FIFO cap on per-engagement status history entries (issue #501).
 pub(crate) const MAX_STATUS_HISTORY_ENTRIES: u32 = 50;
+/// FIFO cap on per-engagement notes (issue #778).
+pub(crate) const MAX_ENGAGEMENT_NOTES: u32 = 50;
 /// Maximum number of sibling hashes accepted by `verify_proof_inclusion`
 /// (issue #486). 32 levels covers 2^32 evidence items, far beyond any real
 /// milestone, and bounds the hashing cost of the read-only helper.
@@ -104,6 +112,9 @@ pub(crate) const FN_RECOVER_STRAY_TOKENS: u32 = 7;
 /// Maximum size of an open offer's `eligible_recruiters` allowlist
 /// (issue #677). Bounds the scan in `accept_engagement`.
 pub(crate) const MAX_ELIGIBLE_RECRUITERS: u32 = 20;
+/// Maximum applications stored per open offer (issue #757). Applicants must be
+/// eligible recruiters, so this matches the allowlist bound.
+pub(crate) const MAX_OPEN_OFFER_APPLICATIONS: u32 = MAX_ELIGIBLE_RECRUITERS;
 /// Per-function pause ids for `set_function_paused` (issue #589). They share
 /// the same `u32` id scheme as the sensitive setters but live in a disjoint
 /// range so the two features never collide.
@@ -152,11 +163,19 @@ pub(crate) const MAX_RECRUITER_STAKE_TIERS: u32 = 10;
 /// Default ledgers unstaked recruiter stake waits before withdrawal
 /// (issue #663): ~7 days.
 pub(crate) const DEFAULT_STAKE_UNBONDING_DELAY_LEDGERS: u32 = 120_960;
+/// Ledgers an underwriter's withdrawn shares wait before they can be claimed
+/// (issue #761): ~7 days.
+pub(crate) const UNDERWRITING_UNBONDING_DELAY_LEDGERS: u32 = 120_960;
+/// Ledgers an arbiter panel has to approve a filed insurance claim (issue
+/// #760) before it lapses: ~3 days, matching the dispute window.
+pub(crate) const INSURANCE_CLAIM_VOTING_LEDGERS: u32 = 51_840;
 /// FIFO cap on per-milestone proof history entries (issue #666).
 pub(crate) const MAX_PROOF_HISTORY_ENTRIES: u32 = 20;
 /// Maximum number of job-category specialization tags a pool arbiter may
 /// carry (issue #683).
 pub(crate) const MAX_ARBITER_SPECIALIZATIONS: u32 = 8;
+/// Maximum number of pre-approved arbiters a company may list (issue #751).
+pub(crate) const MAX_PREFERRED_ARBITERS: u32 = 10;
 /// Maximum length, in bytes, of a cancellation reason (issue #700).
 pub(crate) const MAX_CANCEL_REASON_LEN: u32 = 128;
 /// Ledgers after the first public rating reply during which the recruiter may
@@ -168,6 +187,10 @@ pub(crate) const DEFAULT_CIRCUIT_BREAKER_WINDOW_LEDGERS: u32 = 17_280;
 /// Sensitive-setter function id for `set_token_outflow_limit` (issue #690):
 /// the per-token outflow cap may only be raised via a co-signed config change.
 pub(crate) const FN_SET_TOKEN_OUTFLOW_LIMIT: u32 = 18;
-/// Largest page `get_insured_engagements` returns; bigger requests are
-/// clamped (issue #794).
-pub(crate) const MAX_INSURED_PAGE_SIZE: u32 = 100;
+
+/// Maximum number of weighted payout routes a recruiter may set (issue #799).
+pub(crate) const MAX_PAYOUT_ROUTES: u32 = 5;
+
+/// Domain tag prefixed to the payload of a relayed, signed milestone
+/// confirmation (issue #798).
+pub(crate) const SIGNED_CONFIRM_DOMAIN: &str = "hiresettle:confirm_milestone_signed:v1";

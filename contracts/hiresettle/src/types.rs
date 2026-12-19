@@ -30,6 +30,32 @@ pub struct PaymentPlanParams {
     pub config: EngagementConfig,
 }
 
+/// Issue #748: bundled arguments for `create_salary_engagement`, keeping the
+/// contract function within Soroban's 10-parameter limit.
+#[contracttype]
+#[derive(Clone)]
+pub struct SalaryEngagementParams {
+    pub token: Address,
+    pub fee_bps: u32,
+    pub salary_commitment: BytesN<32>,
+    pub escrow_estimate: i128,
+    pub job_title: String,
+    pub milestones: Vec<Milestone>,
+    pub retention_days: Vec<u32>,
+    pub config: EngagementConfig,
+}
+
+/// Issue #748: hidden fee terms of a salary-percentage engagement. The fee is
+/// `salary * fee_bps / 10_000`, where `salary` is revealed (with its salt) when
+/// the Placement milestone is confirmed and checked against `commitment`.
+#[contracttype]
+#[derive(Clone)]
+pub struct SalaryTerms {
+    pub fee_bps: u32,
+    pub commitment: BytesN<32>,
+    pub revealed: bool,
+}
+
 /// A payment and workflow checkpoint belonging to an [`Engagement`]'s `milestones`.
 #[contracttype]
 #[derive(Clone)]
@@ -149,6 +175,9 @@ pub struct Engagement {
     pub withholding_address: Option<Address>,
     /// Withholding rate in basis points (issue #670).
     pub withholding_bps: u32,
+    /// Optional department the escrow is charged against (issue #782). Its
+    /// live escrow is capped by `set_department_budget`. `None` = no department.
+    pub department: Option<String>,
 }
 /// A lightweight read-only view of an engagement, suitable for list/dashboard APIs.
 ///
@@ -353,6 +382,34 @@ pub struct FeeTier {
     /// `threshold`). Replaces the default platform fee for those engagements.
     pub bps: u32,
 }
+/// A promo code registered by the admin (issue #759). Only `sha256(code)` is
+/// stored, so the plaintext code is never kept on-chain.
+#[contracttype]
+#[derive(Clone)]
+pub struct PromoCode {
+    /// Platform-fee discount in basis points granted to a redeeming engagement.
+    pub discount_bps: u32,
+    /// Maximum number of engagements that may redeem this code.
+    pub max_uses: u32,
+    /// Redemptions so far; incremented atomically at `create_engagement`.
+    pub uses: u32,
+    /// First ledger at which the code no longer works; `0` never expires.
+    pub expiry_ledger: u32,
+}
+
+/// A time-boxed platform-fee promotion (issue #758). While the current ledger
+/// is in `[start_ledger, end_ledger)`, payouts use `min(effective_bps, bps)`.
+#[contracttype]
+#[derive(Clone)]
+pub struct FeePromotion {
+    /// Platform-fee cap, in basis points, applied during the window.
+    pub bps: u32,
+    /// First ledger at which the promotion applies (inclusive).
+    pub start_ledger: u32,
+    /// First ledger at which the promotion no longer applies (exclusive).
+    pub end_ledger: u32,
+}
+
 /// Bundled optional configuration passed as the last argument of `create_engagement`.
 /// Combines `metadata_hash` with the new co-recruiter split fields (issue #56)
 /// to stay within Soroban's 10-parameter limit.
@@ -396,6 +453,12 @@ pub struct EngagementConfig {
     /// company's pooled balance instead of a fresh token transfer
     /// (issue #472). Default `false` preserves existing behaviour.
     pub fund_from_pool: bool,
+    /// Issue #755: when `true`, nothing is escrowed at creation. The escrow
+    /// (`total_amount`, from the company or its pool per `fund_from_pool`) is
+    /// pulled by `accept_engagement`, so an offer the recruiter never accepts
+    /// locks no company funds. Requires an `Offered` engagement. Default
+    /// `false` funds at creation as before.
+    pub fund_on_accept: bool,
     /// Issue #662: when `true`, each payout also collects the admin-configured
     /// insurance premium into the per-token pool. Premiums are separate from,
     /// and excluded from, platform-fee calculations.
@@ -406,6 +469,10 @@ pub struct EngagementConfig {
     /// and fee waivers still apply on top at payout time. Default `false`
     /// re-resolves the tier against the live list on every payout.
     pub snapshot_fee_tier: bool,
+    /// Optional promo code (issue #759). The contract hashes it and redeems
+    /// the matching registered code, adding its discount to the referral one
+    /// up to the admin's stacked-discount cap.
+    pub promo_code: Option<String>,
     /// Optional co-recruiter collateral bond, escrowed from `co_recruiter` at
     /// creation (issue #506). Ignored when `co_recruiter` is `None`. See
     /// `get_co_recruiter_bond` for the forfeiture rule.
@@ -425,12 +492,18 @@ pub struct EngagementConfig {
     /// retention milestone's earliest unlock when set. `None` keeps today's
     /// behaviour.
     pub end_ledger: Option<u32>,
-    /// Optional registered placement oracle (issue #667), e.g. an HRIS
-    /// integration, allowed to confirm this engagement's `Placement`
-    /// milestones via `oracle_confirm_milestone`. Must be in the admin
-    /// registry at creation. The company keeps its manual confirm and
-    /// dispute rights. `None` keeps manual-only confirmation.
-    pub placement_oracle: Option<Address>,
+    /// Registered placement oracles (issue #667, #787), e.g. HRIS
+    /// integrations, allowed to confirm this engagement's `Placement`
+    /// milestones via `oracle_confirm_milestone`. All must be in the admin
+    /// registry at creation, be distinct, and sit off the recruiter side.
+    /// The company keeps its manual confirm and dispute rights. Empty keeps
+    /// manual-only confirmation.
+    pub placement_oracles: Vec<Address>,
+    /// Distinct oracle votes needed to confirm a `Placement` milestone
+    /// (issue #787). Must be `0` when `placement_oracles` is empty, otherwise
+    /// between `1` and `placement_oracles.len()`. A quorum of `1` confirms on
+    /// the first vote.
+    pub oracle_quorum: u32,
     /// Optional ATS / job-board identifier (issue #572), at most 64
     /// characters and unique per company. Looked up with
     /// `get_engagement_by_external_ref`.
@@ -443,6 +516,11 @@ pub struct EngagementConfig {
     pub withholding_address: Option<Address>,
     /// Withholding rate in basis points (issue #670).
     pub withholding_bps: u32,
+    /// Optional candidate referrer `(address, bps)` (issue #752). `bps` is the
+    /// share of the recruiter's net payout, after platform fee and withholding,
+    /// paid to the referrer on each Placement payout. Capped by the admin's
+    /// `set_max_candidate_referral_bps`. `None` pays no referrer.
+    pub candidate_referrer: Option<(Address, u32)>,
 }
 /// Vesting record for a streamed milestone payout (issue #466), stored under
 /// `DataKey::StreamedPayout(engagement_id, milestone_index)`.
@@ -498,6 +576,33 @@ pub struct ArbiterStats {
     /// Disputes on which this address was recused by `enforce_vote_deadline`
     /// for not voting before the vote deadline (issue #560).
     pub missed_vote_deadlines: u32,
+    /// Binary votes on settled disputes that were scored for accuracy
+    /// (issue #772). Votes still pending a verdict are not counted.
+    pub votes_scored: u32,
+    /// Scored votes that matched the dispute's majority (issue #772).
+    pub votes_with_majority: u32,
+    /// Scored votes that backed the original majority of an escalated dispute
+    /// which the escalation then overturned (issue #772).
+    pub votes_overturned: u32,
+}
+
+/// An arbiter's vote-accuracy summary (issue #772). Basis points are out of
+/// 10 000 of `votes_scored`, and `0` while nothing has been scored.
+#[contracttype]
+#[derive(Clone)]
+pub struct ArbiterAccuracy {
+    /// Binary votes cast, including those on disputes not yet settled.
+    pub votes_cast: u32,
+    /// Binary votes on settled disputes that were scored.
+    pub votes_scored: u32,
+    /// Scored votes that matched the dispute's majority.
+    pub votes_with_majority: u32,
+    /// Scored votes overturned by escalation.
+    pub votes_overturned: u32,
+    /// `votes_with_majority` as basis points of `votes_scored`.
+    pub majority_bps: u32,
+    /// `votes_overturned` as basis points of `votes_scored`.
+    pub overturned_bps: u32,
 }
 /// A recruiter's public reply to a rating (issue #685).
 #[contracttype]
@@ -529,6 +634,17 @@ pub struct RatingSummary {
     /// Sum of every star rating (1–5) received.
     pub total_stars: u64,
     /// Number of ratings received; always ≥ 1 once a summary exists.
+    pub rating_count: u32,
+}
+/// Aggregate reputation of an agency's current members (issue #783).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgencyStats {
+    /// Number of recruiters currently in the agency.
+    pub member_count: u32,
+    /// Sum of `total_stars` over every member's rating summary.
+    pub total_stars: u64,
+    /// Sum of `rating_count` over every member's rating summary.
     pub rating_count: u32,
 }
 /// Recency-weighted rating totals (issue #596), in `WEIGHTED_RATING_SCALE`
@@ -579,6 +695,15 @@ pub struct RecruiterBond {
     /// Milestone indices whose dispute resolved against the recruiter and
     /// have not yet been re-confirmed/resolved.
     pub rejected_milestones: Vec<u32>,
+}
+/// Candidate sign-on bonus escrowed at engagement creation (issue #753).
+#[contracttype]
+#[derive(Clone)]
+pub struct CandidateBonus {
+    /// Bonus amount locked in escrow.
+    pub amount: i128,
+    /// Whether the bonus was paid to the candidate or refunded to the company.
+    pub settled: bool,
 }
 /// Shared arbiter panel registered under a bundle id (issue #464).
 #[contracttype]
@@ -742,8 +867,9 @@ pub struct TimelineEntry {
     /// Ledger at which the event happened.
     pub ledger: u32,
     /// Position of the event in its own history, for fetching full detail:
-    /// the index into `get_split_amendment_log`, `get_dispute_history` or
-    /// `get_status_history`, or the `replacement_index` for
+    /// the index into `get_split_amendment_log`, `get_dispute_history`,
+    /// `get_status_history` or `get_engagement_notes`, or the
+    /// `replacement_index` for
     /// `get_replacement_reason` / `get_replacement_record`.
     pub source_index: u32,
 }
@@ -820,11 +946,13 @@ pub struct ConflictDeclaration {
 
 /// Evidence hashes attached by the two parties while a dispute's evidence
 /// window is open (issue #657). `None` means that side has not attached one.
+/// `candidate_hash` is the engagement candidate's evidence (issue #774).
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisputeEvidence {
     pub company_hash: Option<String>,
     pub recruiter_hash: Option<String>,
+    pub candidate_hash: Option<String>,
 }
 
 /// Rolling-window outflow accumulator backing the per-token circuit breaker
@@ -1018,8 +1146,25 @@ pub struct CounterOffer {
     pub total_amount: i128,
     /// Proposed `payment_percent` per milestone, by index; sums to 100.
     pub milestone_percents: Vec<u32>,
+    /// Proposed retention window in days, one per `Retention` milestone, if
+    /// the counter changes them. `None` keeps the current windows.
+    pub retention_days: Option<Vec<u32>>,
     /// Ledger at which the counter was made.
     pub proposed_at_ledger: u32,
+}
+
+/// A recruiter's application to an open offer (issue #757), returned by
+/// `get_open_offer_applications`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenOfferApplication {
+    /// Eligible recruiter the application is for (the co-signer's recruiter
+    /// when the co-signer applied).
+    pub applicant: Address,
+    /// Hash of the recruiter's pitch, stored off-chain.
+    pub pitch_hash: String,
+    /// Ledger at which the application was made.
+    pub applied_at_ledger: u32,
 }
 
 /// Pending mutual settlement of a disputed milestone (issue #564), stored
@@ -1062,14 +1207,48 @@ pub struct RecruiterStake {
     /// Token the stake is held in. A recruiter holds stake in one token at a
     /// time.
     pub token: Address,
-    /// Active stake: counts toward the tier bonus.
+    /// Active stake: counts toward the tier bonus. Includes sponsored stake
+    /// (issue #765), which is tracked per sponsor in `SponsorStake`.
     pub amount: i128,
     /// Stake queued by `unstake_recruiter`. It no longer counts toward the
-    /// tier bonus and is paid out by `withdraw_unbonded_stake`.
+    /// tier bonus and is paid out by `withdraw_unbonded_stake`. Excludes
+    /// sponsored stake.
     pub unbonding_amount: i128,
     /// Ledger at or after which `unbonding_amount` can be withdrawn. Every
     /// new `unstake_recruiter` call restarts it.
     pub unbonding_release_ledger: u32,
+}
+
+/// Shares an underwriter queued for withdrawal (issue #761), stored under
+/// `DataKey4::UnderwriterUnbonding(provider, token)`. The shares stay in the
+/// token's total until they are claimed, so they keep absorbing claims.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnderwriterUnbond {
+    /// Shares waiting for the unbonding delay to elapse.
+    pub shares: i128,
+    /// Ledger at or after which the shares can be claimed. Every new
+    /// `withdraw_underwriting` call restarts it.
+    pub release_ledger: u32,
+}
+
+/// Insurance claim filed by a company against an engagement (issue #760),
+/// stored under `DataKey4::EngagementInsuranceClaim(engagement_id)`. A claim
+/// is open while `paid` is false and the ledger is at or before
+/// `voting_deadline_ledger`; after that it has lapsed.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct InsuranceClaim {
+    /// Hash of the off-chain evidence supporting the claim.
+    pub evidence_hash: BytesN<32>,
+    /// Ledger at which the claim was filed.
+    pub filed_at_ledger: u32,
+    /// Last ledger at which arbiters may approve the claim.
+    pub voting_deadline_ledger: u32,
+    /// Arbiters who have approved the claim so far.
+    pub approvals: Vec<Address>,
+    /// Set once quorum approval has paid the claim out.
+    pub paid: bool,
 }
 
 /// Receipt written when the company confirms a milestone through
@@ -1095,6 +1274,21 @@ pub struct MilestoneReceipt {
     /// Optional note hash (e.g. an IPFS CID) the company attached, recording
     /// why or with what caveats it confirmed (issue #665).
     pub note_hash: Option<String>,
+    /// Gross performance bonus paid with the confirmation, before the platform
+    /// fee and withholding; `0` when none was paid (issue #777).
+    pub bonus: i128,
+}
+
+/// One entry of `get_engagement_notes` (issue #778).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngagementNote {
+    /// Address that added the note.
+    pub author: Address,
+    /// Hash of the off-chain note (e.g. an IPFS CID).
+    pub note_hash: String,
+    /// Ledger at which the note was added.
+    pub ledger: u32,
 }
 
 /// One entry of `get_proof_history` (issue #666).
@@ -1233,6 +1427,45 @@ pub struct PayoutBreakdown {
     pub gross: i128,
     pub platform_fee: i128,
     pub withholding: i128,
+    /// Candidate referrer share carved out of the net (issue #752). Quoted as
+    /// a Placement payout; Retention and Retainer payouts never pay it.
+    pub candidate_referral: i128,
     pub net: i128,
     pub total_bps: u32,
+}
+
+/// Terms of a [`MilestoneKind::FixedRetainer`] milestone (issue #802).
+#[contracttype]
+#[derive(Clone, PartialEq, Debug)]
+pub struct RetainerSchedule {
+    /// Ledgers between instalment unlocks. Must be non-zero.
+    pub interval_ledgers: u32,
+    /// Number of instalments agreed up front. Must be non-zero.
+    pub max_instalments: u32,
+}
+
+/// Progress of a retainer milestone, returned by `get_retainer_progress`
+/// (issue #802).
+#[contracttype]
+#[derive(Clone, PartialEq, Debug)]
+pub struct RetainerProgress {
+    /// Instalments claimed so far.
+    pub claimed: u32,
+    /// Agreed instalment count; `None` for an unbounded retainer.
+    pub total: Option<u32>,
+    /// Gross amount released by the claimed instalments.
+    pub released: i128,
+}
+
+/// Certificate a withholding address attached for one recruiter, token and
+/// UTC calendar year (issue #803).
+#[contracttype]
+#[derive(Clone, PartialEq, Debug)]
+pub struct WithholdingCertificate {
+    /// Hash of the off-chain withholding certificate document.
+    pub certificate_hash: BytesN<32>,
+    /// Amount withheld by this address for the period when it was attached.
+    pub amount: i128,
+    /// Ledger at which the certificate was (last) attached.
+    pub attached_at_ledger: u32,
 }

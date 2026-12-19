@@ -72,6 +72,7 @@ impl HireSettleContract {
     pub fn set_platform_fee(env: Env, caller: Address, bps: u32, treasury: Address) {
         Self::assert_not_paused(&env);
         Self::assert_fee_manager(&env, &caller);
+        Self::assert_parameter_not_frozen(&env, FN_SET_PLATFORM_FEE);
 
         if bps > MAX_PLATFORM_FEE_BPS {
             panic!("FeeTooHigh");
@@ -121,6 +122,7 @@ impl HireSettleContract {
     pub fn schedule_platform_fee(env: Env, caller: Address, bps: u32, treasury: Address) {
         Self::assert_not_paused(&env);
         Self::assert_fee_manager(&env, &caller);
+        Self::assert_parameter_not_frozen(&env, FN_SET_PLATFORM_FEE);
 
         if bps > MAX_PLATFORM_FEE_BPS {
             panic!("FeeTooHigh");
@@ -142,6 +144,7 @@ impl HireSettleContract {
     /// `("fee_change_applied",)` with `(bps, treasury)`, followed by the usual
     /// `("platform_fee_set",)` with `(bps, treasury)`.
     pub fn apply_scheduled_fee(env: Env) {
+        Self::assert_parameter_not_frozen(&env, FN_SET_PLATFORM_FEE);
         let scheduled: ScheduledPlatformFee = env
             .storage()
             .instance()
@@ -582,6 +585,7 @@ impl HireSettleContract {
     pub fn set_referral_discount_bps(env: Env, admin: Address, bps: u32) {
         Self::assert_not_paused(&env);
         Self::assert_admin(&env, &admin);
+        Self::assert_parameter_not_frozen(&env, FN_SET_REFERRAL_DISCOUNT_BPS);
         if bps > MAX_PLATFORM_FEE_BPS {
             panic!("discount too high");
         }
@@ -644,6 +648,36 @@ impl HireSettleContract {
             .unwrap_or(0u32)
     }
 
+    /// Admin caps the candidate referrer share, in basis points, that an
+    /// engagement may grant at creation (issue #752). `0` (the default)
+    /// disables candidate referrers.
+    ///
+    /// # Panics
+    /// - `"InvalidCandidateReferralBps"` — `bps` exceeds 10 000.
+    ///
+    /// # Events
+    /// `("max_candidate_referral_set",)` with `bps`.
+    pub fn set_max_candidate_referral_bps(env: Env, admin: Address, bps: u32) {
+        Self::assert_not_paused(&env);
+        Self::assert_admin(&env, &admin);
+        if bps > FULL_SPLIT_BPS {
+            panic!("InvalidCandidateReferralBps");
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::Config(ConfigKey::MaxCandidateReferralBps), &bps);
+        env.events()
+            .publish((Symbol::new(&env, "max_candidate_referral_set"),), bps);
+    }
+
+    /// Return the maximum candidate referral share in basis points (default 0).
+    pub fn get_max_candidate_referral_bps(env: Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Config(ConfigKey::MaxCandidateReferralBps))
+            .unwrap_or(0u32)
+    }
+
     /// Return the discount, in basis points, currently applied for a given
     /// referrer (issue #312): the admin-configured discount if `referrer` is
     /// on the recognised referral list, or 0 if it is not (or the list is
@@ -657,6 +691,143 @@ impl HireSettleContract {
             .persistent()
             .get(&DataKey::Config(ConfigKey::ReferralDiscountBps))
             .unwrap_or(0u32)
+    }
+
+    /// Admin registers a promo code (issue #759) by its `sha256` hash, so the
+    /// plaintext code is never stored. `discount_bps` is the platform-fee
+    /// discount it grants, `max_uses` caps redemptions and `expiry_ledger` is
+    /// the first ledger at which it stops working (`0` never expires).
+    /// Codes cannot be re-registered, so a redemption count cannot be reset.
+    ///
+    /// # Panics
+    /// - `"discount too high"` — `discount_bps` exceeds 500.
+    /// - `"InvalidPromoMaxUses"` — `max_uses` is 0.
+    /// - `"PromoCodeExists"` — `code_hash` is already registered.
+    pub fn register_promo_code(
+        env: Env,
+        admin: Address,
+        code_hash: BytesN<32>,
+        discount_bps: u32,
+        max_uses: u32,
+        expiry_ledger: u32,
+    ) {
+        Self::assert_not_paused(&env);
+        Self::assert_admin(&env, &admin);
+        if discount_bps > MAX_PLATFORM_FEE_BPS {
+            panic!("discount too high");
+        }
+        if max_uses == 0 {
+            panic!("InvalidPromoMaxUses");
+        }
+        let key = DataKey4::PromoCode(code_hash.clone());
+        if env.storage().persistent().has(&key) {
+            panic!("PromoCodeExists");
+        }
+        let promo = PromoCode {
+            discount_bps,
+            max_uses,
+            uses: 0,
+            expiry_ledger,
+        };
+        env.storage().persistent().set(&key, &promo);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+        env.events().publish(
+            (Symbol::new(&env, "promo_code_registered"),),
+            (code_hash, discount_bps, max_uses, expiry_ledger),
+        );
+    }
+
+    /// Admin sets the cap, in basis points, on the referral and promo
+    /// discounts combined (issue #759). Defaults to 500, the max platform fee.
+    ///
+    /// # Panics
+    /// - `"discount too high"` — `bps` exceeds 500.
+    pub fn set_max_stacked_discount_bps(env: Env, admin: Address, bps: u32) {
+        Self::assert_not_paused(&env);
+        Self::assert_admin(&env, &admin);
+        if bps > MAX_PLATFORM_FEE_BPS {
+            panic!("discount too high");
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey4::MaxStackedDiscountBps, &bps);
+        env.events()
+            .publish((Symbol::new(&env, "max_stacked_discount_set"),), bps);
+    }
+
+    /// Return the cap on referral and promo discounts combined, in basis points.
+    pub fn get_max_stacked_discount_bps(env: Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::MaxStackedDiscountBps)
+            .unwrap_or(DEFAULT_MAX_STACKED_DISCOUNT_BPS)
+    }
+
+    /// Admin schedules a time-boxed platform-fee promotion (issue #758). During
+    /// `[start_ledger, end_ledger)` every payout uses `min(effective_bps, bps)`,
+    /// so `get_fee_quote` reflects it too. Fee-tier snapshots are not changed.
+    ///
+    /// Only one promotion may exist at a time: a new one can be scheduled only
+    /// once the previous one has ended (or was never set).
+    ///
+    /// # Panics
+    /// - `"FeeTooHigh"` — `bps` exceeds 500.
+    /// - `"InvalidFeePromotionWindow"` — `start_ledger` is not before
+    ///   `end_ledger`, or `end_ledger` is not after the current ledger.
+    /// - `"FeePromotionActive"` — a previous promotion has not yet ended.
+    ///
+    /// Emits `("fee_promotion_set",)` with `(bps, start_ledger, end_ledger)`.
+    pub fn set_fee_promotion(
+        env: Env,
+        admin: Address,
+        bps: u32,
+        start_ledger: u32,
+        end_ledger: u32,
+    ) {
+        Self::assert_not_paused(&env);
+        Self::assert_admin(&env, &admin);
+        if bps > MAX_PLATFORM_FEE_BPS {
+            panic!("FeeTooHigh");
+        }
+        let current_ledger = env.ledger().sequence();
+        if start_ledger >= end_ledger || end_ledger <= current_ledger {
+            panic!("InvalidFeePromotionWindow");
+        }
+        if let Some(existing) = env
+            .storage()
+            .persistent()
+            .get::<DataKey4, FeePromotion>(&DataKey4::FeePromotion)
+        {
+            if current_ledger < existing.end_ledger {
+                panic!("FeePromotionActive");
+            }
+        }
+        let promo = FeePromotion {
+            bps,
+            start_ledger,
+            end_ledger,
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey4::FeePromotion, &promo);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey4::FeePromotion, 100_000, 6_300_000);
+        env.events().publish(
+            (Symbol::new(&env, "fee_promotion_set"),),
+            (bps, start_ledger, end_ledger),
+        );
+    }
+
+    /// Return the most recently scheduled fee promotion as
+    /// `(bps, start_ledger, end_ledger)`, or `None` if none was ever set.
+    pub fn get_fee_promotion(env: Env) -> Option<(u32, u32, u32)> {
+        env.storage()
+            .persistent()
+            .get::<DataKey4, FeePromotion>(&DataKey4::FeePromotion)
+            .map(|p| (p.bps, p.start_ledger, p.end_ledger))
     }
 
     /// Admin sets fee tiers that scale the platform fee down for larger
@@ -782,6 +953,7 @@ impl HireSettleContract {
     /// Panics with "unauthorized" if caller is not admin.
     pub fn set_min_amount(env: Env, admin: Address, amount: i128) {
         Self::assert_admin(&env, &admin);
+        Self::assert_parameter_not_frozen(&env, FN_SET_MIN_AMOUNT);
 
         if Self::defer_if_sensitive(
             &env,
@@ -1002,6 +1174,7 @@ impl HireSettleContract {
     /// - `"InvalidOutflowLimit"` — `limit` is not positive.
     pub fn set_token_outflow_limit(env: Env, admin: Address, token: Address, limit: i128) {
         Self::assert_admin(&env, &admin);
+        Self::assert_parameter_not_frozen(&env, FN_SET_TOKEN_OUTFLOW_LIMIT);
         if limit <= 0 {
             panic!("InvalidOutflowLimit");
         }
@@ -1322,7 +1495,13 @@ impl HireSettleContract {
             panic!("EscapeNotReady");
         }
 
-        let refund = engagement.total_amount - engagement.released_amount;
+        // Issue #755: an offer still awaiting its `fund_on_accept` escrow has
+        // nothing to refund.
+        let refund = if Self::is_pending_funding(&env, &engagement_id) {
+            0
+        } else {
+            engagement.total_amount - engagement.released_amount
+        };
         // Issue #472: pool-funded engagements refund to the pool by default.
         Self::refund_company_escrow(&env, &engagement, &engagement_id, refund);
 
@@ -1345,6 +1524,7 @@ impl HireSettleContract {
 
         Self::decrement_company_active_count(&env, &engagement.company);
         Self::settle_bonds(&env, &engagement);
+        Self::release_exclusive_mandate(&env, &engagement, &engagement_id);
 
         env.storage()
             .persistent()
@@ -1648,6 +1828,7 @@ impl HireSettleContract {
     /// (issue #473), stores a pending change instead of applying immediately.
     pub fn set_token_allowlist_enabled(env: Env, admin: Address, enabled: bool) {
         Self::assert_admin(&env, &admin);
+        Self::assert_parameter_not_frozen(&env, FN_SET_TOKEN_ALLOWLIST_ENABLED);
         if Self::defer_if_sensitive(
             &env,
             FN_SET_TOKEN_ALLOWLIST_ENABLED,
@@ -1786,7 +1967,13 @@ impl HireSettleContract {
             panic!("engagement is in a terminal state");
         }
 
-        let refund = engagement.total_amount - engagement.released_amount;
+        // Issue #755: an offer still awaiting its `fund_on_accept` escrow has
+        // nothing to refund.
+        let refund = if Self::is_pending_funding(&env, &engagement_id) {
+            0
+        } else {
+            engagement.total_amount - engagement.released_amount
+        };
         // Issue #472: pool-funded engagements refund to the pool by default.
         Self::refund_company_escrow(&env, &engagement, &engagement_id, refund);
 
@@ -1905,6 +2092,8 @@ impl HireSettleContract {
         Self::extend_persistent_if_present(&env, &DataKey2::FeeTierSnapshot(id.clone()), extend_to);
         Self::extend_persistent_if_present(&env, &DataKey::FeeWaived(id.clone()), extend_to);
         Self::extend_persistent_if_present(&env, &DataKey2::PoolFunded(id.clone()), extend_to);
+        Self::extend_persistent_if_present(&env, &DataKey4::RetainerAutoFund(id.clone()), extend_to);
+        Self::extend_persistent_if_present(&env, &DataKey4::RetainerAutoFunded(id.clone()), extend_to);
         Self::extend_persistent_if_present(&env, &DataKey2::PullPayouts(id.clone()), extend_to);
         Self::extend_persistent_if_present(&env, &DataKey2::DisputeHistory(id.clone()), extend_to);
         Self::extend_persistent_if_present(&env, &DataKey2::StatusHistory(id), extend_to);
@@ -1970,6 +2159,14 @@ impl HireSettleContract {
                 new_status.clone(),
                 actor,
             );
+            // ISSUE #768 — anchor the rating window on the completion ledger.
+            if new_status == EngagementStatus::Completed {
+                let key = DataKey3::EngagementCompletedAt(engagement_id.clone());
+                env.storage().persistent().set(&key, &env.ledger().sequence());
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, 100_000, 6_300_000);
+            }
             env.events().publish(
                 (Symbol::new(env, "status_changed"), engagement_id.clone()),
                 (old_status, new_status),
@@ -2223,12 +2420,23 @@ impl HireSettleContract {
             panic!("MigrationTargetUnsupported");
         }
 
+        // Issue #797: freezing is permanent, so no migration step may drop a
+        // frozen parameter.
+        let frozen_before = Self::frozen_parameters_internal(&env);
+
         let mut version = current;
         while version < target_version {
             version += 1;
             match version {
                 1 => Self::migration_step_v1(&env),
                 _ => panic!("UnknownMigrationStep"),
+            }
+        }
+
+        let frozen_after = Self::frozen_parameters_internal(&env);
+        for fn_id in frozen_before.iter() {
+            if !frozen_after.contains(fn_id) {
+                panic!("FrozenParameterRemoved");
             }
         }
 
@@ -2300,6 +2508,7 @@ impl HireSettleContract {
     /// Panics with "ArbiterFeeTooHigh" if bps > 200.
     pub fn set_arbiter_fee(env: Env, admin: Address, bps: u32) {
         Self::assert_admin(&env, &admin);
+        Self::assert_parameter_not_frozen(&env, FN_SET_ARBITER_FEE);
         if bps > MAX_ARBITER_FEE_BPS {
             panic!("ArbiterFeeTooHigh");
         }
