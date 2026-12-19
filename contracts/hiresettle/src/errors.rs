@@ -277,6 +277,7 @@
 /// on these strings.
 pub(crate) const ERR_UNAUTHORIZED: &str = "unauthorized";
 pub(crate) const ERR_ENGAGEMENT_NOT_ACTIVE: &str = "engagement is not active";
+pub(crate) const ERR_ENGAGEMENT_NOT_COMPLETED: &str = "engagement is not completed";
 pub(crate) const ERR_INVALID_MILESTONE_INDEX: &str = "invalid milestone index";
 /// Raised when an operation targets an engagement the admin has quarantined
 /// via `pause_engagement` (issue #239). Distinct from `"ContractPaused"` so

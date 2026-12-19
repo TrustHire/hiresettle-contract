@@ -101,6 +101,7 @@ impl HireSettleContract {
             retention_days,
             config,
             true,
+            None,
         );
 
         let key = DataKey4::EligibleRecruiters(id.clone());

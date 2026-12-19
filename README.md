@@ -504,6 +504,7 @@ Each milestone transitions through the following states. For `Retention` milesto
 | **Unlock progress query**         | `get_unlock_progress()` returns `(unlocked_count, total)` — how many milestones are past `Locked` status.                                                                                                                                                             |
 | **Cosigners**                     | A company or recruiter can register a secondary [cosigner](#cosigners) address equally authorized to act on its behalf, without sharing the primary key.                                                                                                              |
 | **Emergency M-of-N pause**        | Admin configures an emergency signer set (M-of-N) that can pause the contract or individual engagements without admin approval. See [Emergency Multi-Sig Pause](#emergency-multi-sig-pause-474).                                                                      |
+| **Emergency signer rotation**     | Emergency signers replace a member by M-of-N vote, or a signer replaces its own key via `rotate_emergency_signer`. See [Emergency Signer Rotation](#emergency-signer-rotation).                                                                                  |
 | **Dispute cycle cap**             | Admin sets a maximum number of dispute cycles per milestone. When reached, escalation becomes instant. Default: unlimited. See [Dispute Cycle Cap](#dispute-cycle-cap-481).                                                                                           |
 | **Per-engagement dispute window** | Company and recruiter can agree on a custom dispute window (overriding the global default) for a specific engagement. See [Per-Engagement Dispute Window Override](#per-engagement-dispute-window-override-469).                                                      |
 
@@ -1867,7 +1868,16 @@ engagement is quarantined.
 | Let another address vote for my slot                   | `set_arbiter_vote_delegate`                                            | Arbiter               |
 | Step aside from one dispute                            | `recuse_arbiter`                                                       | Arbiter               |
 | Hand my seat to a successor                            | `nominate_arbiter_successor`, then the successor calls `claim_arbiter` | Arbiter, then nominee |
+| Declare a conflict of interest on an engagement        | `declare_conflict_of_interest` ([details](#conflict-of-interest-declarations--pool-suspension-711)) | Arbiter |
 | Decide an escalated dispute                            | `super_arbiter_resolve`                                                | Super-arbiter         |
+
+#### Emergency signers
+
+| I want to…                                               | Call                                                                                  | Caller                             |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------- | ---------------------------------- |
+| Propose replacing an emergency signer                    | `propose_signer_rotation`, then other signers call `vote_signer_rotation`             | Emergency signer                   |
+| Vote on a pending emergency signer rotation              | `vote_signer_rotation`                                                                | Emergency signer                   |
+| Replace my own emergency signer address                  | `rotate_emergency_signer` ([limitation](#current-limitation-of-self-rotation))                  | Emergency signer (self)            |
 
 #### Anyone (permissionless)
 
@@ -1884,6 +1894,7 @@ holds, so a keeper or either party can run them.
 | Close an inactive engagement and refund the company                                    | `expire_engagement`          |
 | Apply a scheduled platform-fee change once its delay has passed | `apply_scheduled_fee` ([details](#scheduled-platform-fee-changes-541)) |
 | Apply a time-locked contract upgrade                                                   | `execute_upgrade`            |
+| Clear an emergency signer rotation vote after its window has passed                    | `expire_signer_rotation`     |
 
 #### Admin
 
@@ -1908,6 +1919,8 @@ holds, so a keeper or either party can run them.
 | Tune limits                                   | `set_max_active_per_company`, `set_max_replacements`, `set_max_active_per_recruiter` ([details](#recruiter-active-engagement-caps-482)) |
 | Configure arbitration                         | `set_super_arbiter`, `set_arbiter_fee`, `set_split_voting_enabled`, `add_arbiter_pool_member`, `remove_arbiter_pool_member`, `set_bond_forfeit_bps`                                                              |
 | Grow or shrink one engagement's arbiter panel | `admin_add_arbiter` / `admin_remove_arbiter`                                                                                                                                                                     |
+| Clear a conflict declaration made in error    | `clear_conflict_declaration` ([details](#conflict-of-interest-declarations--pool-suspension-711))                                                                                                                 |
+| Keep a pool member out of new random draws    | `suspend_arbiter_pool_member` / `unsuspend_arbiter_pool_member` ([details](#conflict-of-interest-declarations--pool-suspension-711))                                                                             |
 | Configure payout-token swaps                  | `set_swap_adapter` / `clear_swap_adapter` ([details](#recruiter-payout-tokens-and-the-swap-adapter-458))                                                                                                         |
 | Mark a recruiter as verified                  | `set_recruiter_verified`                                                                                                                                                                                         |
 | Upgrade the contract                          | `set_upgrade_lock_duration`, `propose_upgrade`, then anyone calls `execute_upgrade`                                                                                                                              |
@@ -2321,7 +2334,7 @@ The contract supports an M-of-N emergency pause mechanism that allows a configur
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | `set_emergency_signers(admin, signers, threshold)` | Configure the M-of-N signer set. Clears any in-flight tallies. Emits `emergency_signers_set`.          |
 | `set_emergency_vote_window(admin, ledgers)`        | Set the vote window duration in ledgers (default: 1,728 ≈ 2 hours). Emits `emergency_vote_window_set`. |
-| `get_emergency_signers()`                          | Returns the current `EmergencySignerConfig` (signers, threshold, vote window).                         |
+| `get_emergency_signers()`                          | Returns `(signers, threshold)`; empty vec and `0` when unset. Does not return the vote window. See [Emergency Signer Rotation](#emergency-signer-rotation). |
 
 #### Voting
 
@@ -2364,6 +2377,101 @@ client.unpause(&admin);
 - The signer set is typically a cold multisig or a set of trusted guardians.
 - Once configured, emergency signers can pause the contract or any engagement without admin approval, so choose signers carefully.
 - The vote window should be short enough to prevent vote manipulation but long enough for M signers to coordinate.
+
+### Emergency Signer Rotation
+
+The emergency signer set from [Emergency Multi-Sig Pause](#emergency-multi-sig-pause-474)
+can be changed on-chain without redeploying. Two paths exist, and they differ in
+who must agree:
+
+| | M-of-N rotation | Self-rotation |
+| --- | --- | --- |
+| Entry points | `propose_signer_rotation`, then `vote_signer_rotation` | `rotate_emergency_signer` |
+| Who authorizes | The proposer and enough other signers to reach `threshold` | The signer being replaced, alone |
+| Scope | One rotation at a time, for any `old_signer` → `new_signer` pair | One tally per `(current_signer, new_signer)` pair |
+| Admin role | Admin can cancel an in-flight vote with `cancel_signer_rotation` | None |
+| Executes when | A vote brings the count to `threshold` | Its tally reaches `threshold` (see [limitation](#current-limitation-of-self-rotation)) |
+
+Both paths replace the address in place: the new signer takes the old signer's
+slot, so the set size and `threshold` do not change.
+
+#### M-of-N rotation flow
+
+```mermaid
+sequenceDiagram
+    participant S1 as Signer 1 (proposer)
+    participant S2 as Signer 2
+    participant K as Anyone (keeper)
+    participant C as Contract
+
+    S1->>C: propose_signer_rotation(S1, S3, N)
+    C-->>C: require_auth(S1); S1 and S3 in set; N not in set; no active vote
+    C-->>S1: signer_rotation_proposed (vote count 1 from S1)
+
+    alt threshold reached within window
+        S2->>C: vote_signer_rotation(S2)
+        C-->>C: require_auth(S2); S2 in set; window open; S2 not yet voted
+        C-->>C: count = 2 >= threshold: S3 replaced by N, vote cleared
+        C-->>S2: signer_rotation_executed(S3, N, 2)
+    else window elapsed first
+        K->>C: expire_signer_rotation()
+        C-->>K: signer_rotation_expired(S3, N, 1)
+    end
+```
+
+#### Threshold, window and expiry
+
+- **Threshold.** The `threshold` set by `set_emergency_signers`. The proposer's
+  call records the first vote. Proposing never executes the rotation, even when
+  `threshold` is `1`; a later `vote_signer_rotation` call is what executes it.
+- **Vote window.** `vote_window_ledgers` from the signer config, set by
+  `set_emergency_vote_window` (default 1,728 ledgers ≈ 2 hours). A vote is accepted
+  while `current_ledger <= started_at_ledger + vote_window_ledgers`.
+- **Expiry.** After the window, `vote_signer_rotation` panics with
+  `vote window expired`. That panic also rolls back the cleanup it attempted, so the
+  stale vote stays in storage until anyone calls `expire_signer_rotation`, which is
+  permissionless and succeeds once `current_ledger > started_at_ledger + vote_window_ledgers`.
+  Only then can a new `propose_signer_rotation` start. The admin can also clear a
+  live vote at any time with `cancel_signer_rotation`.
+- **Self-rotation window.** `rotate_emergency_signer` uses the same window. If the
+  window has passed when the signer calls again, its tally restarts from zero.
+
+#### Current limitation of self-rotation
+
+`rotate_emergency_signer` records only the calling signer in its tally. The
+per-pair tally therefore never holds more than one vote, and a second call with the
+same pair panics with `already voted`. The tally reaches `threshold` only when
+`threshold` is `1`. For `threshold` ≥ 2, the call never executes a replacement.
+Use `propose_signer_rotation` / `vote_signer_rotation` for any rotation when
+`threshold` ≥ 2.
+
+#### Function reference
+
+| Function | Caller | Panics |
+| --- | --- | --- |
+| `propose_signer_rotation(proposer, old_signer, new_signer)` | Emergency signer (`proposer`) | `emergency signers not configured`, `proposer not in emergency signer set`, `old signer not in emergency signer set`, `new signer already in emergency signer set`, `signer rotation vote already in progress` |
+| `vote_signer_rotation(voter)` | Emergency signer | `emergency signers not configured`, `no active signer rotation vote`, `voter not in emergency signer set`, `vote window expired`, `already voted` |
+| `cancel_signer_rotation(admin)` | Admin | `NoAdmin` (admin renounced), `unauthorized` (not the admin), `no active signer rotation vote` |
+| `expire_signer_rotation()` | Anyone | `emergency signers not configured`, `no active signer rotation vote`, `vote window not yet expired` |
+| `rotate_emergency_signer(current_signer, new_signer)` | Emergency signer (`current_signer`) | `no emergency signers`, `unauthorized` (caller not in set), `DuplicateEmergencySigner`, `already voted` |
+| `get_signer_rotation_vote()` → `Option<(Address, Address, Vec<Address>, u32)>` | Anyone | None |
+| `get_emergency_signers()` → `(Vec<Address>, u32)` | Anyone | None |
+
+Each state-changing call requires auth from its named caller via `require_auth()`
+before any other check, so a missing signature fails before the panics above.
+`cancel_signer_rotation` checks auth, then the admin role, then the active vote.
+
+#### Events
+
+| Event | Payload | Emitted by |
+| --- | --- | --- |
+| `signer_rotation_proposed` | `(proposer, old_signer, new_signer)` | `propose_signer_rotation` |
+| `signer_rotation_vote_cast` | `(voter, vote_count)` | `vote_signer_rotation` (before the threshold check) |
+| `signer_rotation_executed` | `(old_signer, new_signer, vote_count)` | `vote_signer_rotation` when threshold is reached |
+| `signer_rotation_cancelled` | `(old_signer, new_signer)` | `cancel_signer_rotation` |
+| `signer_rotation_expired` | `(old_signer, new_signer, voter_count)` | `expire_signer_rotation` |
+| `emergency_signer_rotation_vote` | `(current_signer, new_signer, vote_count, threshold)` | `rotate_emergency_signer` (threshold not reached) |
+| `emergency_signer_rotated` | `(current_signer, new_signer)` | `rotate_emergency_signer` (threshold reached) |
 
 ### Milestone Due-Soon Notifications
 
@@ -2559,6 +2667,47 @@ The drawn panel is passed straight into the normal engagement-creation path with
 Panics: `ArbiterPoolTooSmall` (the pool, after excluding the company, recruiter, and suspended members, has fewer than `panel_size` eligible candidates), `AlreadyInPool`, `NotInPool`, `InvalidUntilLedger`, plus everything `create_engagement` panics on (including `invalid quorum` when `quorum` is 0 or exceeds `panel_size`).
 
 Events: `("arbiter_pool_added",)` with `address`; `("arbiter_pool_removed",)` with `address`; `("arbiter_suspended",)` with `(arbiter, until_ledger)`; `("arbiter_unsuspended",)` with `arbiter`; `("arbiters_drawn", engagement_id)` with the drawn panel, emitted before `engagement_created`.
+
+#### Conflict-of-Interest Declarations & Pool Suspension (#711)
+
+An arbiter on an engagement's panel can declare a conflict of interest on that engagement, and the admin can suspend a pool member from new random panel draws for a period. **A declaration is informational only.** It does not stop the arbiter from voting, does not change quorum, and does not affect panel draws (see **Effect of a conflict** below).
+
+| Function                                                                                    | Caller  | Description                                                                                                                                                                                                                       |
+| ------------------------------------------------------------------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `declare_conflict_of_interest(arbiter, engagement_id, reason)`                              | Arbiter | Record a conflict on this engagement. The arbiter must be on its panel. `reason` is at most 256 characters. Panics `engagement not found`, `unauthorized`, `ConflictReasonTooLong`, `ConflictAlreadyDeclared`.                         |
+| `clear_conflict_declaration(admin, engagement_id, arbiter)`                                 | Admin   | Mark an active declaration inactive, e.g. if it was made in error. The record is kept. Panics `engagement not found`, `unauthorized`, `NoConflictDeclaration`.                                                                    |
+| `get_conflict_declaration(engagement_id, arbiter)` → `Option<ConflictDeclaration>`          | Anyone  | The arbiter's active declaration on this engagement, or `None` if there is none (including after a clear).                                                                                                                         |
+| `get_engagement_conflicts(engagement_id)` → `Vec<ConflictDeclaration>`                      | Anyone  | Active declarations held by the engagement's current panel members. Panics `engagement not found`.                                                                                                                                |
+| `suspend_arbiter_pool_member(admin, arbiter, until_ledger)`                                 | Admin   | Exclude a pool member from new random panel draws while the current ledger is below `until_ledger`. Replaces any existing suspension. Panics `NotInPool`, `InvalidUntilLedger`.                                                    |
+| `unsuspend_arbiter_pool_member(admin, arbiter)`                                             | Admin   | Lift a suspension early. No-op if not suspended. Panics `NotInPool`.                                                                                                                                                              |
+| `get_arbiter_suspension(arbiter)` → `Option<u32>`                                           | Anyone  | The ledger a member is suspended until, or `None` if it is not currently suspended.                                                                                                                                               |
+
+Admin calls in this table also panic `NoAdmin` once the admin role has been renounced.
+
+**`ConflictDeclaration` fields.**
+
+- `arbiter: Address`: the arbiter who made the declaration.
+- `reason: String`: free text, at most 256 characters.
+- `declared_at_ledger: u32`: the ledger in which it was declared. Declaring again after a clear overwrites the record, so this reflects the newer declaration.
+- `active: bool`: `true` after `declare_conflict_of_interest`, `false` after `clear_conflict_declaration`. The two getters return only active declarations.
+
+**Effect of a conflict.** None of the following change when a declaration is active:
+
+- **Voting.** `cast_arbiter_vote` and `cast_arbiter_split_vote` do not check declarations, so a conflicted arbiter can still vote. To step aside from one dispute, the arbiter must call [`recuse_arbiter`](#arbiter-self-recusal-477) instead.
+- **Quorum.** The approval quorum and the rejection math are computed as if the arbiter were still live.
+- **Panel.** The arbiter stays on the panel. Removing it needs the normal [succession](#arbiter-succession) or [panel resize](#admin-panel-resize-507) flows.
+- **Random draws.** Draws on other engagements do not exclude an arbiter because it has declared a conflict on this one. To keep a member out of draws, the admin suspends it.
+
+Integrations that need to enforce a conflict must do so off-chain or through per-dispute recusal.
+
+**Pool suspension semantics.**
+
+- Only random draws (`create_engagement_random_panel`) check suspension. Suspended members keep their stats and any seats they already hold, and they can still vote on existing panels.
+- A suspension is in force while the current ledger is below `until_ledger`. `until_ledger` must be in the future when set, or the call panics `InvalidUntilLedger`.
+- Expiry is automatic and lazy. Nothing is cleaned up and no event is emitted. From the expiry ledger onward, `get_arbiter_suspension` returns `None` and the member is drawable again.
+- Removing a member from the pool does not clear its suspension record. If the member is re-added before `until_ledger`, it is still suspended.
+
+Events: `("conflict_declared", engagement_id)` with `arbiter`; `("conflict_cleared", engagement_id)` with `arbiter`; `("arbiter_suspended",)` with `(arbiter, until_ledger)`; `("arbiter_unsuspended",)` with `arbiter`.
 
 #### Admin Panel Resize (#507)
 
@@ -3200,6 +3349,8 @@ argument and return-type details.
 | Show a pending partial confirmation for a milestone | `get_pending_partial_confirmation` |
 | Show a pending dispute settlement for a milestone | `get_pending_dispute_settlement` |
 | Show a company team member's role | `get_company_member_role` |
+| Show the emergency signer set and threshold | `get_emergency_signers` |
+| Show the in-flight emergency signer rotation vote | `get_signer_rotation_vote` |
 | Show open dispute count on an engagement                               | `get_active_dispute_count`                                                    |
 | Show a pending platform-fee change, or the fee-change delay | `get_scheduled_fee` / `get_fee_change_delay` ([details](#scheduled-platform-fee-changes-541)) |
 | Show who holds the pauser / fee manager / arbiter pool manager role    | `get_pauser` / `get_fee_manager` / `get_arbiter_pool_manager` ([details](#role-based-admin-pauser-fee-manager-arbiter-pool-manager)) |

@@ -86,6 +86,112 @@ impl HireSettleContract {
             retention_days,
             config,
             false,
+            None,
+        )
+    }
+
+    /// Renew a `Completed` engagement as a new engagement with the same
+    /// recruiter, arbiters, milestone structure and config. Milestones restart
+    /// from their initial status, and each retention window keeps its original
+    /// length, restarting from now. Funds for `total_amount` are escrowed as in
+    /// `create_engagement`, and all creation-time validation applies.
+    ///
+    /// # Panics
+    /// - `"unauthorized"` — `company` is not the source engagement's company.
+    /// - `"engagement is not completed"` — the source is not `Completed`.
+    /// - Any panic that `create_engagement` can raise for the new engagement.
+    pub fn renew_engagement(
+        env: Env,
+        company: Address,
+        source_id: String,
+        new_id: String,
+        total_amount: i128,
+    ) -> String {
+        Self::assert_not_paused(&env);
+        company.require_auth();
+
+        let source = Self::get_engagement_internal(&env, &source_id);
+        if company != source.company {
+            panic!("{}", ERR_UNAUTHORIZED);
+        }
+        if source.status != EngagementStatus::Completed {
+            panic!("{}", ERR_ENGAGEMENT_NOT_COMPLETED);
+        }
+
+        // Retention windows are stored as days in `create_engagement`, so
+        // recover each one from the gap between its start and unlock ledgers.
+        let ledgers_per_day = Self::get_ledgers_per_day_internal(&env);
+        let mut retention_days: Vec<u32> = Vec::new(&env);
+        let mut milestones: Vec<Milestone> = Vec::new(&env);
+        for i in 0..source.milestones.len() {
+            let m = source.milestones.get(i).unwrap();
+            if matches!(m.kind, MilestoneKind::Retention) {
+                let started_at: u32 = env
+                    .storage()
+                    .persistent()
+                    .get(&DataKey3::RetentionStartedAt(source_id.clone(), i))
+                    .unwrap_or(source.created_at_ledger);
+                let window = m.valid_after_ledger.saturating_sub(started_at);
+                retention_days.push_back(window / ledgers_per_day);
+            }
+            milestones.push_back(Milestone {
+                name: m.name,
+                payment_percent: m.payment_percent,
+                kind: m.kind,
+                valid_after_ledger: 0,
+                proof_hash: String::from_str(&env, ""),
+                status: MilestoneStatus::Pending,
+                proof_submitted_at: 0,
+                replacement_paid_out: 0,
+                prerequisites: m.prerequisites,
+            });
+        }
+
+        let config = EngagementConfig {
+            metadata_hash: source.metadata_hash,
+            co_recruiter: source.co_recruiter,
+            recruiter_splits: source.recruiter_splits,
+            recruiter_split_bps: source.recruiter_split_bps,
+            contract_pdf_hash: source.contract_pdf_hash,
+            referrer: source.referrer,
+            tags: source.tags,
+            is_public: source.is_public,
+            stream_duration_ledgers: source.stream_duration_ledgers,
+            recruiter_bond_amount: None,
+            bundle_id: None,
+            fund_from_pool: false,
+            insured: false,
+            snapshot_fee_tier: false,
+            co_recruiter_bond_amount: None,
+            pull_payouts: false,
+            require_recruiter_acceptance: false,
+            end_ledger: None,
+            placement_oracle: None,
+            external_ref: None,
+            candidate: source.candidate,
+            withholding_address: source.withholding_address,
+            withholding_bps: source.withholding_bps,
+            exclusive_until_ledger: None,
+        };
+
+        Self::create_engagement_impl(
+            env,
+            new_id,
+            company,
+            source.recruiter,
+            ArbiterSetup {
+                arbiters: source.arbiters,
+                quorum: source.quorum,
+                weights: source.arbiter_weights,
+            },
+            source.token,
+            total_amount,
+            source.job_title,
+            milestones,
+            retention_days,
+            config,
+            false,
+            Some(source_id),
         )
     }
 
@@ -180,6 +286,7 @@ impl HireSettleContract {
             retention_days,
             config,
             false,
+            None,
         );
         let key = DataKey3::AbsoluteMilestoneAmounts(engagement_id);
         env.storage().persistent().set(&key, &amounts);
@@ -395,6 +502,7 @@ impl HireSettleContract {
         retention_days: Vec<u32>,
         config: EngagementConfig,
         open_offer: bool,
+        renewed_from: Option<String>,
     ) -> String {
         Self::assert_function_not_paused(&env, FN_CREATE_ENGAGEMENT);
         // Validate engagement_id format: non-empty, ≤ 64 chars, [A-Za-z0-9-] only.
@@ -618,6 +726,18 @@ impl HireSettleContract {
         // Issue #572: bounded external reference, unique per company.
         if let Some(ref external_ref) = config.external_ref {
             Self::validate_external_ref(&env, &company, external_ref);
+        }
+
+        // Issue #750: an active exclusive mandate on (company, job_title) blocks
+        // every other recruiter. Open offers have no bound recruiter yet, so
+        // they are blocked too while a mandate is active.
+        if let Some(mandate) = Self::active_exclusive_mandate(&env, &company, &job_title) {
+            if open_offer || mandate.recruiter != recruiter {
+                panic!("ExclusiveMandateActive");
+            }
+        }
+        if open_offer && config.exclusive_until_ledger.is_some() {
+            panic!("ExclusiveMandateOpenOffer");
         }
 
         // Issue #56: validate co-recruiter split basis points.
@@ -963,6 +1083,20 @@ impl HireSettleContract {
                 .extend_ttl(&key, 100_000, 6_300_000);
         }
 
+        // Issue #750: record the exclusive mandate on (company, job_title).
+        if let Some(exclusive_until_ledger) = config.exclusive_until_ledger {
+            let key = DataKey4::ExclusiveMandate(company.clone(), engagement.job_title.clone());
+            let mandate = ExclusiveMandate {
+                recruiter: engagement.recruiter.clone(),
+                until_ledger: exclusive_until_ledger,
+                engagement_id: engagement_id.clone(),
+            };
+            env.storage().persistent().set(&key, &mandate);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, 100_000, 6_300_000);
+        }
+
         // Issue #547: credit payouts instead of pushing them.
         if config.pull_payouts {
             Self::mark_pull_payouts(&env, &engagement_id);
@@ -1250,6 +1384,7 @@ impl HireSettleContract {
 
         Self::decrement_company_active_count(&env, &engagement.company);
         Self::settle_bonds(&env, &engagement);
+        Self::release_exclusive_mandate(&env, &engagement, &engagement_id);
 
         env.events().publish(
             (
@@ -1696,6 +1831,7 @@ impl HireSettleContract {
 
         Self::decrement_company_active_count(&env, &engagement.company);
         Self::settle_bonds(&env, &engagement);
+        Self::release_exclusive_mandate(&env, &engagement, &engagement_id);
 
         env.events().publish(
             (
@@ -1718,6 +1854,53 @@ impl HireSettleContract {
                 ),
                 reason,
             );
+        }
+    }
+
+    // ----------------------------------------------------------
+    // ISSUE #750 — EXCLUSIVE SEARCH MANDATES
+    // ----------------------------------------------------------
+
+    /// Return the active exclusive search mandate on `(company, job_title)`,
+    /// or `None` when there is none or it has lapsed. A mandate is active
+    /// while the current ledger is before its `until_ledger`.
+    pub fn get_exclusive_mandate(
+        env: Env,
+        company: Address,
+        job_title: String,
+    ) -> Option<ExclusiveMandate> {
+        Self::active_exclusive_mandate(&env, &company, &job_title)
+    }
+
+    pub(crate) fn active_exclusive_mandate(
+        env: &Env,
+        company: &Address,
+        job_title: &String,
+    ) -> Option<ExclusiveMandate> {
+        let key = DataKey4::ExclusiveMandate(company.clone(), job_title.clone());
+        let mandate: ExclusiveMandate = env.storage().persistent().get(&key)?;
+        if env.ledger().sequence() < mandate.until_ledger {
+            Some(mandate)
+        } else {
+            None
+        }
+    }
+
+    /// End the exclusive mandate granted by `engagement_id` when it is
+    /// cancelled. A mandate later granted by another engagement is left alone.
+    pub(crate) fn release_exclusive_mandate(
+        env: &Env,
+        engagement: &Engagement,
+        engagement_id: &String,
+    ) {
+        let key = DataKey4::ExclusiveMandate(
+            engagement.company.clone(),
+            engagement.job_title.clone(),
+        );
+        if let Some(mandate) = env.storage().persistent().get::<_, ExclusiveMandate>(&key) {
+            if mandate.engagement_id == *engagement_id {
+                env.storage().persistent().remove(&key);
+            }
         }
     }
 
@@ -2031,6 +2214,7 @@ impl HireSettleContract {
 
         Self::decrement_company_active_count(&env, &engagement.company);
         Self::settle_bonds(&env, &engagement);
+        Self::release_exclusive_mandate(&env, &engagement, &engagement_id);
 
         env.events().publish(
             (
