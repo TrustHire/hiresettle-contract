@@ -1,4 +1,4 @@
-use soroban_sdk::{contractimpl, token, Address, Env, String, Symbol, Vec};
+use soroban_sdk::{contractimpl, token, Address, Bytes, BytesN, Env, String, Symbol, Vec};
 use crate::*;
 
 #[contractimpl]
@@ -183,6 +183,77 @@ impl HireSettleContract {
             .persistent()
             .extend_ttl(&key, 100_000, 6_300_000);
         id
+    }
+
+    /// Issue #748: create an engagement whose recruiter fee is a percentage of
+    /// the candidate's salary. The salary stays hidden: `salary_commitment` must
+    /// be `sha256(salary || salt)` (see [`Self::hash_salary_commitment`]). The
+    /// company escrows `escrow_estimate` now; [`Self::confirm_placement_with_salary`]
+    /// reveals the salary and settles the escrow to `salary * fee_bps / 10_000`.
+    ///
+    /// # Panics
+    /// - `"InvalidSalaryFeeBps"` — `fee_bps` is 0 or above 10 000.
+    /// - Everything [`Self::create_engagement`] panics on, with `escrow_estimate`
+    ///   as its `total_amount`.
+    pub fn create_salary_engagement(
+        env: Env,
+        engagement_id: String,
+        company: Address,
+        recruiter: Address,
+        arbiter_setup: ArbiterSetup,
+        params: SalaryEngagementParams,
+    ) -> String {
+        let SalaryEngagementParams {
+            token,
+            fee_bps,
+            salary_commitment,
+            escrow_estimate,
+            job_title,
+            milestones,
+            retention_days,
+            config,
+        } = params;
+        Self::assert_not_paused(&env);
+        company.require_auth();
+        if fee_bps == 0 || fee_bps > FULL_SPLIT_BPS {
+            panic!("InvalidSalaryFeeBps");
+        }
+        let id = Self::create_engagement_impl(
+            env.clone(),
+            engagement_id.clone(),
+            company,
+            recruiter,
+            arbiter_setup,
+            token,
+            escrow_estimate,
+            job_title,
+            milestones,
+            retention_days,
+            config,
+            false,
+        );
+        let key = DataKey4::SalaryTerms(engagement_id);
+        env.storage().persistent().set(
+            &key,
+            &SalaryTerms {
+                fee_bps,
+                commitment: salary_commitment,
+                revealed: false,
+            },
+        );
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 100_000, 6_300_000);
+        id
+    }
+
+    /// Issue #748: hash a salary and salt exactly as `create_salary_engagement`
+    /// expects: `sha256(salary as 16-byte big-endian || salt)`.
+    pub fn hash_salary_commitment(env: Env, salary: i128, salt: BytesN<32>) -> BytesN<32> {
+        let mut preimage = Bytes::new(&env);
+        preimage.extend_from_array(&salary.to_be_bytes());
+        preimage.extend_from_array(&salt.to_array());
+        env.crypto().sha256(&preimage).to_bytes()
     }
 
     /// Shared engagement-creation logic behind `create_engagement`, factored
@@ -585,6 +656,17 @@ impl HireSettleContract {
             }
         }
 
+        // Issue #752: the candidate referrer share is capped by the admin
+        // maximum (0 disables it) and cannot be the company or the recruiter.
+        if let Some((referrer, bps)) = &config.candidate_referrer {
+            if *bps == 0 || *bps > Self::get_max_candidate_referral_bps(env.clone()) {
+                panic!("InvalidCandidateReferralBps");
+            }
+            if *referrer == company || *referrer == recruiter {
+                panic!("CandidateReferrerCollision");
+            }
+        }
+
         let mut total_percent: u32 = 0;
         for i in 0..milestones.len() {
             total_percent += milestones.get(i).unwrap().payment_percent;
@@ -598,6 +680,14 @@ impl HireSettleContract {
             env.storage()
                 .persistent()
                 .set(&DataKey4::EngagementInsured(engagement_id.clone()), &true);
+        }
+
+        // Issue #752: persist the candidate referrer; it is paid at Placement payouts.
+        if let Some(referrer) = &config.candidate_referrer {
+            env.storage().persistent().set(
+                &DataKey4::EngagementCandidateReferrer(engagement_id.clone()),
+                referrer,
+            );
         }
 
         // Issue #461: prerequisite indices must be in range and acyclic.
@@ -956,6 +1046,8 @@ impl HireSettleContract {
     /// - `"ContractPaused"` / `"EngagementPaused"`
     /// - `"EngagementNotOffered"` — the engagement is not in `Offered` status.
     /// - `"unauthorized"` — caller is not the recruiter or their co-signer.
+    /// - `"OpenOfferApplicationModeEnabled"` — open offer while application
+    ///   mode is on (issue #757); the company claims it with `select_applicant`.
     /// - `"RecruiterNotEligible"` — open offer, and the caller is not an
     ///   eligible recruiter or the co-signer of one.
     /// - `"RecruiterActiveLimitReached"` — open offer, and the recruiter is at
@@ -977,6 +1069,10 @@ impl HireSettleContract {
         let open_offer = Self::eligible_recruiters_internal(&env, &engagement_id);
         match &open_offer {
             Some(eligible) => {
+                // Issue #757: in application mode the company picks the claimant.
+                if Self::is_open_offer_application_mode(&env) {
+                    panic!("OpenOfferApplicationModeEnabled");
+                }
                 let bound = Self::resolve_eligible_recruiter(&env, eligible, &recruiter);
                 Self::bind_open_offer_recruiter(&env, &mut engagement, &engagement_id, &bound);
             }
