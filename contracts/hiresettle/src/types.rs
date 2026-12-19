@@ -1396,3 +1396,39 @@ pub struct PayoutBreakdown {
     pub net: i128,
     pub total_bps: u32,
 }
+
+/// Terms of a [`MilestoneKind::FixedRetainer`] milestone (issue #802).
+#[contracttype]
+#[derive(Clone, PartialEq, Debug)]
+pub struct RetainerSchedule {
+    /// Ledgers between instalment unlocks. Must be non-zero.
+    pub interval_ledgers: u32,
+    /// Number of instalments agreed up front. Must be non-zero.
+    pub max_instalments: u32,
+}
+
+/// Progress of a retainer milestone, returned by `get_retainer_progress`
+/// (issue #802).
+#[contracttype]
+#[derive(Clone, PartialEq, Debug)]
+pub struct RetainerProgress {
+    /// Instalments claimed so far.
+    pub claimed: u32,
+    /// Agreed instalment count; `None` for an unbounded retainer.
+    pub total: Option<u32>,
+    /// Gross amount released by the claimed instalments.
+    pub released: i128,
+}
+
+/// Certificate a withholding address attached for one recruiter, token and
+/// UTC calendar year (issue #803).
+#[contracttype]
+#[derive(Clone, PartialEq, Debug)]
+pub struct WithholdingCertificate {
+    /// Hash of the off-chain withholding certificate document.
+    pub certificate_hash: BytesN<32>,
+    /// Amount withheld by this address for the period when it was attached.
+    pub amount: i128,
+    /// Ledger at which the certificate was (last) attached.
+    pub attached_at_ledger: u32,
+}

@@ -406,7 +406,7 @@ impl HireSettleContract {
     ) {
         let milestone = Self::get_milestone_or_panic(engagement, milestone_index);
 
-        if matches!(&milestone.kind, MilestoneKind::Retainer(_)) {
+        if milestone.kind.is_retainer() {
             panic!("RetainerNotDisputable");
         }
         if milestone.status != MilestoneStatus::ProofSubmitted {
