@@ -1198,10 +1198,12 @@ pub struct RecruiterStake {
     /// Token the stake is held in. A recruiter holds stake in one token at a
     /// time.
     pub token: Address,
-    /// Active stake: counts toward the tier bonus.
+    /// Active stake: counts toward the tier bonus. Includes sponsored stake
+    /// (issue #765), which is tracked per sponsor in `SponsorStake`.
     pub amount: i128,
     /// Stake queued by `unstake_recruiter`. It no longer counts toward the
-    /// tier bonus and is paid out by `withdraw_unbonded_stake`.
+    /// tier bonus and is paid out by `withdraw_unbonded_stake`. Excludes
+    /// sponsored stake.
     pub unbonding_amount: i128,
     /// Ledger at or after which `unbonding_amount` can be withdrawn. Every
     /// new `unstake_recruiter` call restarts it.

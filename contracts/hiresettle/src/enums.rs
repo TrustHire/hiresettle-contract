@@ -656,6 +656,9 @@ pub enum DataKey3 {
     /// Ledgers unstaked recruiter stake waits before it can be withdrawn
     /// (issue #663). Absent ⇒ `DEFAULT_STAKE_UNBONDING_DELAY_LEDGERS`.
     StakeUnbondingDelay,
+    /// Share of a recruiter's own stake, in basis points, slashed to the
+    /// company when a dispute resolves against them (issue #764). Absent ⇒ 0.
+    StakeSlashBps,
     /// A recruiter's stake record (issue #663).
     RecruiterStake(Address),
     /// Confirmation receipt for (engagement_id, milestone_index) (issue #665).
@@ -735,6 +738,10 @@ pub enum DataKey3 {
     /// Rolling-window outflow accumulator for the per-token circuit breaker
     /// (issue #690).
     TokenCircuitBreaker(Address),
+    /// Ledger at which an engagement reached `Completed`, anchoring the
+    /// rating window (issue #768). Absent for engagements completed before
+    /// the window was introduced.
+    EngagementCompletedAt(String),
 }
 
 /// Third overflow storage key space: [`DataKey3`] would otherwise exceed the

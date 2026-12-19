@@ -109,7 +109,7 @@
 //! | `Inactivity timeout not reached` | — | `admin::expire_engagement` | 1 |
 //! | `InsufficientCompanyBalance` | — | `features::debit_company_pool`, `features::withdraw_company_balance` | 2 |
 //! | `InsufficientRebateBalance` | — | `features::redeem_company_rebate` | 1 |
-//! | `InsufficientStake` | — | `staking::unstake_recruiter` | 2 |
+//! | `InsufficientStake` | — | `staking::unstake_recruiter`, `staking::unstake_sponsor_stake` | 5 |
 //! | `invalid milestone index` | `ERR_INVALID_MILESTONE_INDEX` | `helpers::get_milestone_or_panic` | 1 |
 //! | `invalid quorum` | — | `bonds::create_engagement_bundle`, `engagement::create_engagement_impl`, `transfers::assert_panel_quorum_valid` | 3 |
 //! | `InvalidAmountRange` | — | `queries::get_engagement_count_by_amount`, `queries::get_engagements_by_amount_range` | 2 |
@@ -143,6 +143,7 @@
 //! | `InvalidSlippageBps` | — | `payout::set_recruiter_payout_slippage` | 1 |
 //! | `InvalidSplitBps` | — | `engagement::create_engagement_impl`, `engagement::propose_split_amendment` | 2 |
 //! | `InvalidSplitPercent` | — | `disputes::cast_arbiter_split_vote` | 1 |
+//! | `InvalidStakeSlashBps` | — | `staking::set_stake_slash_bps` | 1 |
 //! | `InvalidStakeTier` | — | `staking::set_recruiter_stake_tiers` | 1 |
 //! | `InvalidStreamDuration` | — | `engagement::create_engagement_impl` | 1 |
 //! | `InvalidSuperArbiterPanel` | — | `disputes::set_super_arbiter_panel` | 2 |
@@ -197,7 +198,7 @@
 //! | `NotInPool` | — | `arbiter_pool::remove_arbiter_pool_member`, `arbiter_pool::set_arbiter_specializations`, `arbiter_pool::suspend_arbiter_pool_member`, `arbiter_pool::unsuspend_arbiter_pool_member` | 4 |
 //! | `NotRated` | — | `ratings::respond_to_rating` | 1 |
 //! | `NotVoted` | — | `disputes::change_arbiter_vote` | 3 |
-//! | `NoUnbondingStake` | — | `staking::withdraw_unbonded_stake` | 2 |
+//! | `NoUnbondingStake` | — | `staking::withdraw_sponsor_stake`, `staking::withdraw_unbonded_stake` | 4 |
 //! | `old signer not in emergency signer set` | — | `admin::propose_signer_rotation` | 1 |
 //! | `only placement milestones can be forfeited` | — | `milestones::trigger_no_show` | 1 |
 //! | `only retention milestones can be unlocked this way` | — | `milestones::unlock_milestone` | 1 |
@@ -234,8 +235,8 @@
 //! | `signer rotation vote already in progress` | — | `admin::propose_signer_rotation` | 1 |
 //! | `SplitVotingDisabled` | — | `disputes::cast_arbiter_split_vote` | 1 |
 //! | `StakeTiersNotAscending` | — | `staking::set_recruiter_stake_tiers` | 1 |
-//! | `StakeTokenMismatch` | — | `staking::stake_recruiter` | 2 |
-//! | `StakingNotConfigured` | — | `staking::stake_recruiter` | 1 |
+//! | `StakeTokenMismatch` | — | `staking::sponsor_stake`, `staking::stake_record_for_token`, `staking::stake_recruiter` | 3 |
+//! | `StakingNotConfigured` | — | `staking::sponsor_stake`, `staking::stake_recruiter` | 2 |
 //! | `SuperArbiterResponseWindowNotElapsed` | — | `disputes::resolve_escalation_timeout` | 1 |
 //! | `SwapOutputBelowMinimum` | — | `payout::try_swap_payout` | 1 |
 //! | `TagEmpty` | — | `engagement::create_engagement_impl` | 1 |
@@ -250,6 +251,7 @@
 //! | `TooManyMilestones` | — | `engagement::create_engagement_impl` | 1 |
 //! | `TooManyPlacementOracles` | — | `integrations::validate_placement_oracles` | 1 |
 //! | `TooManySpecializations` | — | `arbiter_pool::set_arbiter_specializations` | 1 |
+//! | `TooManyStakeSponsors` | — | `staking::sponsor_stake` | 1 |
 //! | `TooManyStakeTiers` | — | `staking::set_recruiter_stake_tiers` | 1 |
 //! | `TooManyTags` | — | `engagement::create_engagement_impl` | 1 |
 //! | `TooManyTreasuries` | — | `admin::set_fee_treasuries` | 1 |
@@ -257,7 +259,7 @@
 //! | `unauthorized` | `ERR_UNAUTHORIZED` | 48 functions in `admin`, `arbiter_pool`, `disputes`, `engagement`, `features`, `helpers`, `milestones`, `ratings`, `transfers` | 50 |
 //! | `UnbondingNotElapsed` | — | `staking::withdraw_unbonded_stake` | 1 |
 //! | `unknown config change fn_id` | — | `features::apply_pending_config_change` | 1 |
-//! | `UnstakeBelowActiveCount` | — | `staking::unstake_recruiter` | 1 |
+//! | `UnstakeBelowActiveCount` | — | `staking::ensure_unstake_keeps_cap` | 1 |
 //! | `UpgradeLockNotElapsed` | — | `admin::execute_upgrade` | 1 |
 //! | `VersionTooLong` | — | `admin::set_version` | 1 |
 //! | `vote window expired` | — | `admin::vote_signer_rotation` | 1 |

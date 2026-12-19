@@ -15143,6 +15143,233 @@ fn test_clearing_stake_tiers_removes_bonus_but_allows_unstake() {
 }
 
 // ============================================================
+// ISSUE #765 — RECRUITER STAKE SPONSORSHIP
+// ============================================================
+
+fn fund_sponsor(env: &Env, token_id: &Address, amount: i128) -> Address {
+    let sponsor = Address::generate(env);
+    token::StellarAssetClient::new(env, token_id).mint(&sponsor, &amount);
+    sponsor
+}
+
+#[test]
+fn test_sponsored_stake_counts_toward_tier() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    let sponsor = fund_sponsor(&env, &token_id, 10_000);
+
+    client.sponsor_stake(&sponsor, &recruiter, &token_id, &5_000);
+    assert_eq!(client.get_recruiter_stake_bonus(&recruiter), 5);
+    assert_eq!(client.get_recruiter_effective_cap(&recruiter), 6);
+    assert_eq!(client.get_recruiter_stake(&recruiter).unwrap().amount, 5_000);
+
+    let sponsors = client.get_stake_sponsors(&recruiter);
+    assert_eq!(sponsors.len(), 1);
+    let (addr, record) = sponsors.get(0).unwrap();
+    assert_eq!(addr, sponsor);
+    assert_eq!(record.amount, 5_000);
+    assert_eq!(record.unbonding_amount, 0);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&sponsor), 5_000);
+}
+
+#[test]
+#[should_panic(expected = "InsufficientStake")]
+fn test_recruiter_cannot_unstake_sponsored_stake() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    client.stake_recruiter(&recruiter, &token_id, &1_000);
+    let sponsor = fund_sponsor(&env, &token_id, 10_000);
+    client.sponsor_stake(&sponsor, &recruiter, &token_id, &5_000);
+
+    // Only the recruiter's own 1_000 is unstakeable.
+    client.unstake_recruiter(&recruiter, &1_001);
+}
+
+#[test]
+fn test_sponsor_unstake_then_withdraw_after_delay() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    client.set_stake_unbonding_delay(&company, &1_000);
+    let sponsor = fund_sponsor(&env, &token_id, 10_000);
+
+    client.sponsor_stake(&sponsor, &recruiter, &token_id, &3_000);
+    client.unstake_sponsor_stake(&sponsor, &recruiter, &3_000);
+    // Unbonding sponsored stake earns no bonus.
+    assert_eq!(client.get_recruiter_stake_bonus(&recruiter), 0);
+
+    assert!(client.try_withdraw_sponsor_stake(&sponsor, &recruiter).is_err());
+    advance_ledger(&env, 1_000);
+
+    assert_eq!(client.withdraw_sponsor_stake(&sponsor, &recruiter), 3_000);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&sponsor), 10_000);
+    assert_eq!(client.get_stake_sponsors(&recruiter).len(), 0);
+}
+
+#[test]
+#[should_panic(expected = "NoUnbondingStake")]
+fn test_only_sponsor_can_withdraw_its_stake() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    client.set_stake_unbonding_delay(&company, &0);
+    let sponsor = fund_sponsor(&env, &token_id, 10_000);
+    client.sponsor_stake(&sponsor, &recruiter, &token_id, &3_000);
+    client.unstake_sponsor_stake(&sponsor, &recruiter, &3_000);
+
+    let other = Address::generate(&env);
+    client.withdraw_sponsor_stake(&other, &recruiter);
+}
+
+// ============================================================
+// ISSUE #764 — RECRUITER STAKE SLASHING ON LOST DISPUTES
+// ============================================================
+
+/// Create a standard engagement, submit a proof and raise a dispute on it.
+/// The caller then casts the arbiter vote.
+fn open_disputed_proof(
+    env: &Env,
+    client: &HireSettleContractClient,
+    token_id: &Address,
+    company: &Address,
+    recruiter: &Address,
+    arbiter: &Address,
+    id: &str,
+) {
+    create_standard_engagement(env, client, token_id, company, recruiter, arbiter, id);
+    let eng_id = String::from_str(env, id);
+    client.submit_proof(recruiter, &eng_id, &0, &String::from_str(env, "ipfs://bad"));
+    client.raise_dispute(
+        company,
+        &eng_id,
+        &0,
+        &String::from_str(env, "not_hired"),
+        &DisputeCategory::ProofInvalid,
+    );
+}
+
+#[test]
+fn test_lost_dispute_slashes_stake_to_company() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    let token_client = token::Client::new(&env, &token_id);
+    client.set_stake_slash_bps(&company, &5_000);
+    assert_eq!(client.get_stake_slash_bps(), 5_000);
+
+    client.stake_recruiter(&recruiter, &token_id, &5_000);
+    assert_eq!(client.get_recruiter_stake_bonus(&recruiter), 5);
+    open_disputed_proof(&env, &client, &token_id, &company, &recruiter, &arbiter, "SLASH-1");
+    let company_before = token_client.balance(&company);
+
+    client.cast_arbiter_vote(&arbiter, &String::from_str(&env, "SLASH-1"), &0, &false, &None);
+
+    // 50% of 5_000 slashed to the company; the tier drops from 5 to 2 slots.
+    assert_eq!(token_client.balance(&company), company_before + 2_500);
+    assert_eq!(client.get_recruiter_stake(&recruiter).unwrap().amount, 2_500);
+    assert_eq!(client.get_recruiter_stake_bonus(&recruiter), 2);
+}
+
+#[test]
+fn test_zero_bps_disables_stake_slashing() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    let token_client = token::Client::new(&env, &token_id);
+    assert_eq!(client.get_stake_slash_bps(), 0);
+
+    client.stake_recruiter(&recruiter, &token_id, &5_000);
+    client.set_stake_slash_bps(&company, &10_000);
+    client.set_stake_slash_bps(&company, &0);
+    open_disputed_proof(&env, &client, &token_id, &company, &recruiter, &arbiter, "SLASH-0");
+    let company_before = token_client.balance(&company);
+
+    client.cast_arbiter_vote(&arbiter, &String::from_str(&env, "SLASH-0"), &0, &false, &None);
+
+    assert_eq!(token_client.balance(&company), company_before);
+    assert_eq!(client.get_recruiter_stake(&recruiter).unwrap().amount, 5_000);
+}
+
+#[test]
+fn test_won_dispute_does_not_slash_stake() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    client.set_stake_slash_bps(&company, &10_000);
+    client.stake_recruiter(&recruiter, &token_id, &5_000);
+
+    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "SLASH-W");
+    let eng_id = String::from_str(&env, "SLASH-W");
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://ok"));
+    client.raise_dispute(
+        &company,
+        &eng_id,
+        &0,
+        &String::from_str(&env, "disagree"),
+        &DisputeCategory::ProofInvalid,
+    );
+    client.cast_arbiter_vote(&arbiter, &eng_id, &0, &true, &None);
+
+    assert_eq!(client.get_recruiter_stake(&recruiter).unwrap().amount, 5_000);
+}
+
+#[test]
+fn test_slash_applies_to_unbonding_stake() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    let token_client = token::Client::new(&env, &token_id);
+    client.set_stake_unbonding_delay(&company, &1_000);
+    client.set_stake_slash_bps(&company, &5_000);
+
+    client.stake_recruiter(&recruiter, &token_id, &5_000);
+    client.unstake_recruiter(&recruiter, &2_000);
+    open_disputed_proof(&env, &client, &token_id, &company, &recruiter, &arbiter, "SLASH-U");
+    let company_before = token_client.balance(&company);
+
+    client.cast_arbiter_vote(&arbiter, &String::from_str(&env, "SLASH-U"), &0, &false, &None);
+
+    // 50% of active 3_000 plus 50% of unbonding 2_000.
+    assert_eq!(token_client.balance(&company), company_before + 2_500);
+    let stake = client.get_recruiter_stake(&recruiter).unwrap();
+    assert_eq!(stake.amount, 1_500);
+    assert_eq!(stake.unbonding_amount, 1_000);
+
+    advance_ledger(&env, 1_000);
+    assert_eq!(client.withdraw_unbonded_stake(&recruiter), 1_000);
+}
+
+#[test]
+fn test_slash_spares_sponsored_stake() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    client.set_stake_slash_bps(&company, &10_000);
+    client.stake_recruiter(&recruiter, &token_id, &1_000);
+    let sponsor = fund_sponsor(&env, &token_id, 10_000);
+    client.sponsor_stake(&sponsor, &recruiter, &token_id, &4_000);
+
+    open_disputed_proof(&env, &client, &token_id, &company, &recruiter, &arbiter, "SLASH-S");
+    client.cast_arbiter_vote(&arbiter, &String::from_str(&env, "SLASH-S"), &0, &false, &None);
+
+    // Only the recruiter's own 1_000 is slashed; the sponsor's 4_000 remains.
+    assert_eq!(client.get_recruiter_stake(&recruiter).unwrap().amount, 4_000);
+    let sponsors = client.get_stake_sponsors(&recruiter);
+    assert_eq!(sponsors.get(0).unwrap().1.amount, 4_000);
+}
+
+#[test]
+#[should_panic(expected = "InvalidStakeSlashBps")]
+fn test_stake_slash_bps_above_full_rejected() {
+    let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    setup_staking(&env, &client, &token_id, &company, &recruiter);
+    client.set_stake_slash_bps(&company, &10_001);
+}
+
+// ============================================================
 // ISSUE #664 — PERMISSIONLESS extend_engagement_ttl
 // ============================================================
 
@@ -16055,8 +16282,8 @@ fn test_cancel_with_reason_wrong_recruiter_rejected() {
 // ISSUE #685 — PUBLIC RATING RESPONSE
 // ============================================================
 
-/// Drive a standard engagement to `Completed` and rate it with `stars`.
-fn complete_and_rate(
+/// Drive a standard engagement to `Completed` without rating it.
+fn complete_only(
     env: &Env,
     client: &HireSettleContractClient,
     token_id: &Address,
@@ -16064,7 +16291,6 @@ fn complete_and_rate(
     recruiter: &Address,
     arbiter: &Address,
     id: &str,
-    stars: u32,
 ) -> String {
     let eng_id = String::from_str(env, id);
     create_standard_engagement(env, client, token_id, company, recruiter, arbiter, id);
@@ -16083,6 +16309,21 @@ fn complete_and_rate(
     client.unlock_milestone(&eng_id, &2);
     client.submit_proof(recruiter, &eng_id, &2, &String::from_str(env, "ipfs://90d"));
     client.confirm_milestone(company, &eng_id, &2);
+    eng_id
+}
+
+/// Drive a standard engagement to `Completed` and rate it with `stars`.
+fn complete_and_rate(
+    env: &Env,
+    client: &HireSettleContractClient,
+    token_id: &Address,
+    company: &Address,
+    recruiter: &Address,
+    arbiter: &Address,
+    id: &str,
+    stars: u32,
+) -> String {
+    let eng_id = complete_only(env, client, token_id, company, recruiter, arbiter, id);
     client.rate_recruiter(company, &eng_id, &stars);
     eng_id
 }
@@ -16195,6 +16436,76 @@ fn test_rating_response_rejects_empty_hash() {
         &env, &client, &token_id, &company, &recruiter, &arbiter, "RSP-6", 1,
     );
     client.respond_to_rating(&recruiter, &eng_id, &String::from_str(&env, ""));
+}
+
+// ============================================================
+// ISSUE #768 — RATING SUBMISSION WINDOW
+// ============================================================
+
+#[test]
+fn test_rating_window_default_is_unlimited() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    assert_eq!(client.get_rating_window_ledgers(), 0);
+    let eng_id = complete_only(&env, &client, &token_id, &company, &recruiter, &arbiter, "RW-0");
+    advance_ledger(&env, 100 * 17_280);
+    client.rate_recruiter(&company, &eng_id, &4);
+    assert_eq!(client.get_recruiter_rating(&recruiter).unwrap().rating_count, 1);
+}
+
+#[test]
+fn test_rating_window_measured_from_completion_ledger() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_rating_window_ledgers(&company, &100);
+    assert_eq!(client.get_rating_window_ledgers(), 100);
+    // Creation to completion takes ~91 days, far beyond the 100-ledger window,
+    // yet the rating is still accepted because the window starts at completion.
+    let eng_id = complete_only(&env, &client, &token_id, &company, &recruiter, &arbiter, "RW-1");
+    advance_ledger(&env, 100);
+    client.rate_recruiter(&company, &eng_id, &5);
+    assert_eq!(client.get_recruiter_rating(&recruiter).unwrap().total_stars, 5);
+}
+
+#[test]
+#[should_panic(expected = "RatingWindowClosed")]
+fn test_rating_window_closed_after_completion_ledgers() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_rating_window_ledgers(&company, &100);
+    let eng_id = complete_only(&env, &client, &token_id, &company, &recruiter, &arbiter, "RW-2");
+    advance_ledger(&env, 101);
+    client.rate_recruiter(&company, &eng_id, &3);
+}
+
+#[test]
+#[should_panic(expected = "RatingWindowClosed")]
+fn test_rating_with_review_respects_window() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_rating_window_ledgers(&company, &100);
+    let eng_id = complete_only(&env, &client, &token_id, &company, &recruiter, &arbiter, "RW-3");
+    advance_ledger(&env, 101);
+    client.rate_recruiter_with_review(
+        &company,
+        &eng_id,
+        &3,
+        &String::from_str(&env, "ipfs://review"),
+    );
+}
+
+#[test]
+fn test_existing_ratings_unaffected_by_window_change() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let eng_id = complete_and_rate(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "RW-4", 4,
+    );
+    client.set_rating_window_ledgers(&company, &1);
+    advance_ledger(&env, 1_000);
+    let detail = client.get_rating_detail(&eng_id).unwrap();
+    assert_eq!(detail.stars, 4);
+    assert_eq!(client.get_recruiter_rating(&recruiter).unwrap().total_stars, 4);
 }
 
 // ============================================================

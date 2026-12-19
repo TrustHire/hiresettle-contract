@@ -2150,6 +2150,14 @@ impl HireSettleContract {
                 new_status.clone(),
                 actor,
             );
+            // ISSUE #768 — anchor the rating window on the completion ledger.
+            if new_status == EngagementStatus::Completed {
+                let key = DataKey3::EngagementCompletedAt(engagement_id.clone());
+                env.storage().persistent().set(&key, &env.ledger().sequence());
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, 100_000, 6_300_000);
+            }
             env.events().publish(
                 (Symbol::new(env, "status_changed"), engagement_id.clone()),
                 (old_status, new_status),
