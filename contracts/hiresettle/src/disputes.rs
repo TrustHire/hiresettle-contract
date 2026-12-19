@@ -1,5 +1,5 @@
-use soroban_sdk::{contractimpl, token, Address, Bytes, BytesN, Env, String, Symbol, Vec};
 use crate::*;
+use soroban_sdk::{contractimpl, token, Address, Bytes, BytesN, Env, String, Symbol, Vec};
 
 #[contractimpl]
 impl HireSettleContract {
@@ -263,18 +263,14 @@ impl HireSettleContract {
     }
 
     /// Add a newly raised dispute to its category index (idempotent).
-    pub(crate) fn record_dispute_category(
-        env: &Env,
-        engagement_id: &String,
-        milestone_index: u32,
-    ) {
-        let Some(category) = env
-            .storage()
-            .persistent()
-            .get::<DataKey3, String>(&DataKey3::DisputeCategory(
-                engagement_id.clone(),
-                milestone_index,
-            ))
+    pub(crate) fn record_dispute_category(env: &Env, engagement_id: &String, milestone_index: u32) {
+        let Some(category) =
+            env.storage()
+                .persistent()
+                .get::<DataKey3, String>(&DataKey3::DisputeCategory(
+                    engagement_id.clone(),
+                    milestone_index,
+                ))
         else {
             return;
         };
@@ -525,14 +521,11 @@ impl HireSettleContract {
     /// dispute is raised.
     pub fn set_commit_reveal_voting(env: Env, admin: Address, enabled: bool) {
         Self::assert_admin(&env, &admin);
-        env.storage().instance().set(
-            &DataKey::Config(ConfigKey::CommitRevealVoting),
-            &enabled,
-        );
-        env.events().publish(
-            (Symbol::new(&env, "commit_reveal_voting_set"),),
-            enabled,
-        );
+        env.storage()
+            .instance()
+            .set(&DataKey::Config(ConfigKey::CommitRevealVoting), &enabled);
+        env.events()
+            .publish((Symbol::new(&env, "commit_reveal_voting_set"),), enabled);
     }
 
     /// Whether commit-reveal voting is currently enabled (default `false`).
@@ -547,10 +540,9 @@ impl HireSettleContract {
         if ledgers == 0 {
             panic!("InvalidCommitPhaseLedgers");
         }
-        env.storage().instance().set(
-            &DataKey::Config(ConfigKey::CommitPhaseLedgers),
-            &ledgers,
-        );
+        env.storage()
+            .instance()
+            .set(&DataKey::Config(ConfigKey::CommitPhaseLedgers), &ledgers);
         env.events()
             .publish((Symbol::new(&env, "commit_phase_ledgers_set"),), ledgers);
     }
@@ -614,14 +606,10 @@ impl HireSettleContract {
         if Self::is_arbiter_recused(&env, &engagement_id, milestone_index, &arbiter) {
             panic!("ArbiterRecused");
         }
-        if env
-            .storage()
-            .persistent()
-            .has(&DataKey2::ArbiterSplitVotes(
-                engagement_id.clone(),
-                milestone_index,
-            ))
-        {
+        if env.storage().persistent().has(&DataKey2::ArbiterSplitVotes(
+            engagement_id.clone(),
+            milestone_index,
+        )) {
             panic!("MixedVoteModes");
         }
 
@@ -741,9 +729,9 @@ impl HireSettleContract {
         let weight = Self::arbiter_weight(&engagement, slot_index);
         record.voted.push_back(arbiter.clone());
         record.approvals.push_back(vote);
-        record.rationale_hashes.push_back(
-            rationale_hash.unwrap_or(String::from_str(&env, "")),
-        );
+        record
+            .rationale_hashes
+            .push_back(rationale_hash.unwrap_or(String::from_str(&env, "")));
         Self::record_arbiter_vote(&env, &arbiter, &engagement_id, milestone_index);
         if vote {
             record.approve_votes += 1;
@@ -781,10 +769,9 @@ impl HireSettleContract {
     /// default) keeps the legacy behaviour: arbiters may vote immediately.
     pub fn set_evidence_window(env: Env, admin: Address, ledgers: u32) {
         Self::assert_admin(&env, &admin);
-        env.storage().instance().set(
-            &DataKey::Config(ConfigKey::EvidenceWindowLedgers),
-            &ledgers,
-        );
+        env.storage()
+            .instance()
+            .set(&DataKey::Config(ConfigKey::EvidenceWindowLedgers), &ledgers);
         env.events()
             .publish((Symbol::new(&env, "evidence_window_set"),), ledgers);
     }
@@ -816,9 +803,72 @@ impl HireSettleContract {
 
     /// Panic while the dispute's evidence window is open.
     fn assert_evidence_window_closed(env: &Env, engagement_id: &String, milestone_index: u32) {
-        if env.ledger().sequence() < Self::evidence_window_end(env, engagement_id, milestone_index) {
+        if env.ledger().sequence() < Self::evidence_window_end(env, engagement_id, milestone_index)
+        {
             panic!("EvidenceWindowOpen");
         }
+        Self::assert_mediation_period_elapsed(env, engagement_id, milestone_index);
+    }
+
+    fn assert_mediation_period_elapsed(env: &Env, engagement_id: &String, milestone_index: u32) {
+        let (mediator, mediation_ledgers) = Self::mediation_config(env, engagement_id);
+        if mediator.is_none() || mediation_ledgers == 0 {
+            return;
+        }
+        let raised_at: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DisputeRaisedAt(
+                engagement_id.clone(),
+                milestone_index,
+            ))
+            .unwrap_or_else(|| panic!("no dispute in progress"));
+        if env.ledger().sequence() < raised_at.saturating_add(mediation_ledgers) {
+            panic!("MediationInProgress");
+        }
+    }
+
+    fn assert_mediation_period_open(env: &Env, engagement_id: &String, milestone_index: u32) {
+        let (mediator, mediation_ledgers) = Self::mediation_config(env, engagement_id);
+        if mediator.is_none() || mediation_ledgers == 0 {
+            panic!("MediationUnavailable");
+        }
+        let raised_at: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DisputeRaisedAt(
+                engagement_id.clone(),
+                milestone_index,
+            ))
+            .unwrap_or_else(|| panic!("no dispute in progress"));
+        if env.ledger().sequence() >= raised_at.saturating_add(mediation_ledgers) {
+            panic!("MediationWindowClosed");
+        }
+    }
+
+    fn mediation_config(env: &Env, engagement_id: &String) -> (Option<Address>, u32) {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::EngagementMediation(engagement_id.clone()))
+            .unwrap_or((None, 0))
+    }
+
+    pub fn get_engagement_mediation(env: Env, engagement_id: String) -> (Option<Address>, u32) {
+        Self::mediation_config(&env, &engagement_id)
+    }
+
+    pub fn get_mediator_acceptances(
+        env: Env,
+        engagement_id: String,
+        milestone_index: u32,
+    ) -> (bool, bool) {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::MediatorSettlementAcceptances(
+                engagement_id,
+                milestone_index,
+            ))
+            .unwrap_or((false, false))
     }
 
     /// Attach an evidence hash (e.g. an IPFS CID or proof URI) while a
@@ -845,7 +895,9 @@ impl HireSettleContract {
         if milestone.status != MilestoneStatus::Disputed {
             panic!("milestone is not in disputed status");
         }
-        if env.ledger().sequence() >= Self::evidence_window_end(&env, &engagement_id, milestone_index) {
+        if env.ledger().sequence()
+            >= Self::evidence_window_end(&env, &engagement_id, milestone_index)
+        {
             panic!("EvidenceWindowClosed");
         }
 
@@ -952,10 +1004,9 @@ impl HireSettleContract {
         engagement_id: String,
         milestone_index: u32,
     ) -> Option<DisputeEvidence> {
-        env.storage().persistent().get(&DataKey3::DisputeEvidence(
-            engagement_id,
-            milestone_index,
-        ))
+        env.storage()
+            .persistent()
+            .get(&DataKey3::DisputeEvidence(engagement_id, milestone_index))
     }
 
     // ----------------------------------------------------------
@@ -1090,11 +1141,10 @@ impl HireSettleContract {
         }
 
         // Issue #462: a dispute is decided by binary or split votes, never both.
-        if env
-            .storage()
-            .persistent()
-            .has(&DataKey2::ArbiterSplitVotes(engagement_id.clone(), milestone_index))
-        {
+        if env.storage().persistent().has(&DataKey2::ArbiterSplitVotes(
+            engagement_id.clone(),
+            milestone_index,
+        )) {
             panic!("MixedVoteModes");
         }
 
@@ -1115,7 +1165,9 @@ impl HireSettleContract {
         let weight = Self::arbiter_weight(&engagement, slot_index);
         record.voted.push_back(arbiter.clone());
         record.approvals.push_back(approve);
-        record.rationale_hashes.push_back(rationale_hash.unwrap_or(String::from_str(&env, "")));
+        record
+            .rationale_hashes
+            .push_back(rationale_hash.unwrap_or(String::from_str(&env, "")));
         Self::record_arbiter_vote(&env, &arbiter, &engagement_id, milestone_index);
         if approve {
             record.approve_votes += 1;
@@ -1175,6 +1227,10 @@ impl HireSettleContract {
                 milestone_index,
                 payment,
                 Some(arbiter),
+                Some(Self::matching_binary_voters(record, true, env)),
+                record.voted.len(),
+                true,
+                None,
             );
             Self::finish_dispute_resolved(env, engagement, engagement_id, milestone_index, caller);
             // Issue #581: approve pays out — recruiter side wins.
@@ -1298,7 +1354,7 @@ impl HireSettleContract {
         }
         record.approvals.set(position, approve);
         record.changed.push_back(arbiter.clone());
-        
+
         // Update rationale hash if provided
         if let Some(hash) = rationale_hash {
             record.rationale_hashes.set(position, hash);
@@ -1342,6 +1398,10 @@ impl HireSettleContract {
         milestone_index: u32,
         payment: i128,
         arbiter: Option<&Address>,
+        matching_voters: Option<Vec<Address>>,
+        total_voters: u32,
+        recruiter_won: bool,
+        mediator: Option<&Address>,
     ) {
         engagement.released_amount += payment;
         // Issue #578: dispute payout releases escrow.
@@ -1352,6 +1412,15 @@ impl HireSettleContract {
             Self::platform_fee_amount(env, engagement_id, payment, effective_bps);
         let after_platform_fee = payment - platform_fee_amount;
 
+        let mediator_fee_amount = mediator
+            .map(|_| {
+                Self::basis_points_amount(
+                    after_platform_fee,
+                    Self::get_mediator_fee_bps(env.clone()),
+                )
+            })
+            .unwrap_or(0);
+        let after_mediator_fee = after_platform_fee - mediator_fee_amount;
         let arbiter_fee_bps: u32 = match arbiter {
             Some(_) => env
                 .storage()
@@ -1360,8 +1429,7 @@ impl HireSettleContract {
                 .unwrap_or(0u32),
             None => 0,
         };
-        let arbiter_fee_amount = (after_platform_fee * arbiter_fee_bps as i128) / 10_000;
-        let net_payment = after_platform_fee - arbiter_fee_amount;
+        let arbiter_fee_amount = Self::basis_points_amount(after_mediator_fee, arbiter_fee_bps);
 
         let token_client = token::Client::new(env, &engagement.token);
         if platform_fee_amount > 0 {
@@ -1373,10 +1441,93 @@ impl HireSettleContract {
                 platform_fee_amount,
             );
         }
-        if let (Some(arbiter), true) = (arbiter, arbiter_fee_amount > 0) {
-            token_client.transfer(&env.current_contract_address(), arbiter, &arbiter_fee_amount);
+        if let (Some(mediator), true) = (mediator, mediator_fee_amount > 0) {
+            token_client.transfer(
+                &env.current_contract_address(),
+                mediator,
+                &mediator_fee_amount,
+            );
+            env.events().publish(
+                (Symbol::new(env, "mediator_fee_paid"), engagement_id.clone()),
+                (milestone_index, mediator.clone(), mediator_fee_amount),
+            );
+        }
+        let mut net_payment = after_mediator_fee - arbiter_fee_amount;
+        let majority_only = Self::get_arbiter_fee_majority_only(env.clone());
+        let mut paid_arbiters = Vec::new(env);
+        let mut allocated_arbiter_fee = 0i128;
+        let mut fee_remainder_to_company = 0i128;
+        if majority_only && arbiter_fee_amount > 0 {
+            let voters = matching_voters.unwrap_or_else(|| {
+                let mut voters = Vec::new(env);
+                if let Some(arbiter) = arbiter {
+                    voters.push_back(arbiter.clone());
+                }
+                voters
+            });
+            let voter_count = total_voters.max(voters.len());
+            if voter_count > 0 {
+                let per_voter = arbiter_fee_amount / i128::from(voter_count);
+                for voter in voters.iter() {
+                    if per_voter > 0 {
+                        token_client.transfer(&env.current_contract_address(), &voter, &per_voter);
+                        paid_arbiters.push_back(voter);
+                        allocated_arbiter_fee += per_voter;
+                    }
+                }
+                let remainder = arbiter_fee_amount - allocated_arbiter_fee;
+                if recruiter_won {
+                    net_payment += remainder;
+                } else {
+                    fee_remainder_to_company = remainder;
+                }
+            }
+            if !paid_arbiters.is_empty() {
+                env.events().publish(
+                    (Symbol::new(env, "arbiter_fees_paid"), engagement_id.clone()),
+                    (milestone_index, paid_arbiters, allocated_arbiter_fee),
+                );
+            }
+        } else if let (Some(arbiter), true) = (arbiter, arbiter_fee_amount > 0) {
+            token_client.transfer(
+                &env.current_contract_address(),
+                arbiter,
+                &arbiter_fee_amount,
+            );
+            paid_arbiters.push_back(arbiter.clone());
+            allocated_arbiter_fee = arbiter_fee_amount;
+            env.events().publish(
+                (Symbol::new(env, "arbiter_fees_paid"), engagement_id.clone()),
+                (milestone_index, paid_arbiters, allocated_arbiter_fee),
+            );
+        }
+        if fee_remainder_to_company > 0 {
+            token_client.transfer(
+                &env.current_contract_address(),
+                &engagement.company,
+                &fee_remainder_to_company,
+            );
         }
         Self::distribute_recruiter_payout(env, engagement, net_payment, &token_client, false);
+    }
+
+    fn basis_points_amount(amount: i128, bps: u32) -> i128 {
+        let bps = i128::from(bps);
+        (amount / 10_000) * bps + ((amount % 10_000) * bps) / 10_000
+    }
+
+    fn matching_binary_voters(
+        record: &ArbiterVoteRecord,
+        approve: bool,
+        env: &Env,
+    ) -> Vec<Address> {
+        let mut matching = Vec::new(env);
+        for i in 0..record.voted.len() {
+            if record.approvals.get(i) == Some(approve) {
+                matching.push_back(record.voted.get(i).unwrap());
+            }
+        }
+        matching
     }
 
     /// Reject a disputed milestone's proof after an arbiter vote: the
@@ -1410,6 +1561,12 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .remove(&DataKey2::DisputeSettlementProposal(
+                engagement_id.clone(),
+                milestone_index,
+            ));
+        env.storage()
+            .persistent()
+            .remove(&DataKey4::MediatorSettlementAcceptances(
                 engagement_id.clone(),
                 milestone_index,
             ));
@@ -1482,13 +1639,21 @@ impl HireSettleContract {
             engagement_id.clone(),
             milestone_index,
         ));
-        env.storage().persistent().remove(&DataKey2::ArbiterSplitVotes(
-            engagement_id.clone(),
-            milestone_index,
-        ));
+        env.storage()
+            .persistent()
+            .remove(&DataKey2::ArbiterSplitVotes(
+                engagement_id.clone(),
+                milestone_index,
+            ));
         env.storage()
             .persistent()
             .remove(&DataKey2::DisputeSettlementProposal(
+                engagement_id.clone(),
+                milestone_index,
+            ));
+        env.storage()
+            .persistent()
+            .remove(&DataKey4::MediatorSettlementAcceptances(
                 engagement_id.clone(),
                 milestone_index,
             ));
@@ -1573,14 +1738,18 @@ impl HireSettleContract {
         if engagement.status != EngagementStatus::Active {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
-        let proposed_by_company =
-            if Self::is_authorized_company(&env, &proposer, &engagement.company) {
-                true
-            } else if Self::is_authorized_recruiter(&env, &proposer, &engagement.recruiter) {
-                false
-            } else {
-                panic!("{}", ERR_UNAUTHORIZED);
-            };
+        let (mediator, _) = Self::mediation_config(&env, &engagement_id);
+        let mediator_proposed = mediator.as_ref() == Some(&proposer);
+        let proposed_by_company = if mediator_proposed {
+            Self::assert_mediation_period_open(&env, &engagement_id, milestone_index);
+            false
+        } else if Self::is_authorized_company(&env, &proposer, &engagement.company) {
+            true
+        } else if Self::is_authorized_recruiter(&env, &proposer, &engagement.recruiter) {
+            false
+        } else {
+            panic!("{}", ERR_UNAUTHORIZED);
+        };
         Self::assert_dispute_settleable(&env, &engagement, &engagement_id, milestone_index);
 
         let proposal = DisputeSettlementProposal {
@@ -1599,6 +1768,18 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .extend_ttl(&key, 100_000, 6_300_000);
+        let acceptance_key =
+            DataKey4::MediatorSettlementAcceptances(engagement_id.clone(), milestone_index);
+        if mediator_proposed {
+            env.storage()
+                .persistent()
+                .set(&acceptance_key, &(false, false));
+            env.storage()
+                .persistent()
+                .extend_ttl(&acceptance_key, 100_000, 6_300_000);
+        } else {
+            env.storage().persistent().remove(&acceptance_key);
+        }
 
         env.events().publish(
             (
@@ -1649,10 +1830,16 @@ impl HireSettleContract {
             .get(&key)
             .unwrap_or_else(|| panic!("no pending dispute settlement"));
 
-        let is_counterparty = if proposal.proposed_by_company {
-            Self::is_authorized_recruiter(&env, &acceptor, &engagement.recruiter)
+        let (mediator, _) = Self::mediation_config(&env, &engagement_id);
+        let mediator_proposed = mediator.as_ref() == Some(&proposal.proposer);
+        let is_company = Self::is_authorized_company(&env, &acceptor, &engagement.company);
+        let is_recruiter = Self::is_authorized_recruiter(&env, &acceptor, &engagement.recruiter);
+        let is_counterparty = if mediator_proposed {
+            is_company || is_recruiter
+        } else if proposal.proposed_by_company {
+            is_recruiter
         } else {
-            Self::is_authorized_company(&env, &acceptor, &engagement.company)
+            is_company
         };
         if !is_counterparty {
             panic!("{}", ERR_UNAUTHORIZED);
@@ -1663,6 +1850,52 @@ impl HireSettleContract {
             != Self::get_dispute_cycles(env.clone(), engagement_id.clone(), milestone_index)
         {
             panic!("no pending dispute settlement");
+        }
+        if mediator_proposed {
+            Self::assert_mediation_period_open(&env, &engagement_id, milestone_index);
+            if mediator.as_ref() == Some(&acceptor) {
+                panic!("MediatorCannotAccept");
+            }
+            let acceptance_key =
+                DataKey4::MediatorSettlementAcceptances(engagement_id.clone(), milestone_index);
+            let (mut accepted_by_company, mut accepted_by_recruiter) = env
+                .storage()
+                .persistent()
+                .get(&acceptance_key)
+                .unwrap_or((false, false));
+            if is_company {
+                if accepted_by_company {
+                    panic!("SettlementAlreadyAccepted");
+                }
+                accepted_by_company = true;
+            } else {
+                if accepted_by_recruiter {
+                    panic!("SettlementAlreadyAccepted");
+                }
+                accepted_by_recruiter = true;
+            }
+            if !accepted_by_company || !accepted_by_recruiter {
+                env.storage().persistent().set(
+                    &acceptance_key,
+                    &(accepted_by_company, accepted_by_recruiter),
+                );
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&acceptance_key, 100_000, 6_300_000);
+                engagement.last_activity_ledger = env.ledger().sequence();
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::Engagement(engagement_id.clone()), &engagement);
+                Self::bump_engagement_ttl(&env, &engagement_id);
+                env.events().publish(
+                    (
+                        Symbol::new(&env, "dispute_settlement_accepted"),
+                        engagement_id,
+                    ),
+                    (milestone_index, acceptor, is_company, false),
+                );
+                return;
+            }
         }
 
         let share = Self::milestone_gross_amount(&env, &engagement, milestone_index);
@@ -1678,6 +1911,10 @@ impl HireSettleContract {
                 milestone_index,
                 released,
                 None,
+                None,
+                0,
+                true,
+                mediator.as_ref().filter(|_| mediator_proposed),
             );
         }
         if refunded > 0 {
@@ -1717,17 +1954,33 @@ impl HireSettleContract {
         engagement_id: String,
         milestone_index: u32,
     ) -> Option<DisputeSettlementProposal> {
-        let proposal: DisputeSettlementProposal = env.storage().persistent().get(
-            &DataKey2::DisputeSettlementProposal(engagement_id.clone(), milestone_index),
-        )?;
+        let proposal: DisputeSettlementProposal =
+            env.storage()
+                .persistent()
+                .get(&DataKey2::DisputeSettlementProposal(
+                    engagement_id.clone(),
+                    milestone_index,
+                ))?;
         let engagement = Self::get_engagement_internal(&env, &engagement_id);
         let disputed = engagement
             .milestones
             .get(milestone_index)
             .is_some_and(|m| m.status == MilestoneStatus::Disputed);
-        let cycle = Self::get_dispute_cycles(env.clone(), engagement_id, milestone_index);
+        let cycle = Self::get_dispute_cycles(env.clone(), engagement_id.clone(), milestone_index);
         if !disputed || proposal.dispute_cycle != cycle {
             return None;
+        }
+        let (mediator, mediation_ledgers) = Self::mediation_config(&env, &engagement_id);
+        if mediator.as_ref() == Some(&proposal.proposer) {
+            let raised_at: u32 = env.storage().persistent().get(&DataKey::DisputeRaisedAt(
+                engagement_id.clone(),
+                milestone_index,
+            ))?;
+            if mediation_ledgers == 0
+                || env.ledger().sequence() >= raised_at.saturating_add(mediation_ledgers)
+            {
+                return None;
+            }
         }
         Some(proposal)
     }
@@ -1756,7 +2009,12 @@ impl HireSettleContract {
     /// Admin enables or disables percentage-split dispute voting for an
     /// engagement. Disabled by default, so binary `cast_arbiter_vote` is the
     /// only way to decide a dispute unless this is turned on.
-    pub fn set_split_voting_enabled(env: Env, admin: Address, engagement_id: String, enabled: bool) {
+    pub fn set_split_voting_enabled(
+        env: Env,
+        admin: Address,
+        engagement_id: String,
+        enabled: bool,
+    ) {
         Self::assert_admin(&env, &admin);
         Self::get_engagement_internal(&env, &engagement_id);
         let key = DataKey2::SplitVotingEnabled(engagement_id.clone());
@@ -1859,24 +2117,23 @@ impl HireSettleContract {
             panic!("ArbiterRecused");
         }
 
-        if env
-            .storage()
-            .persistent()
-            .has(&DataKey::ArbiterVotes(engagement_id.clone(), milestone_index))
-        {
+        if env.storage().persistent().has(&DataKey::ArbiterVotes(
+            engagement_id.clone(),
+            milestone_index,
+        )) {
             panic!("MixedVoteModes");
         }
 
         let split_key = DataKey2::ArbiterSplitVotes(engagement_id.clone(), milestone_index);
-        let mut record: ArbiterSplitVoteRecord =
-            env.storage()
-                .persistent()
-                .get(&split_key)
-                .unwrap_or(ArbiterSplitVoteRecord {
-                    voters: Vec::new(&env),
-                    splits: Vec::new(&env),
-                    cast_weight: 0,
-                });
+        let mut record: ArbiterSplitVoteRecord = env
+            .storage()
+            .persistent()
+            .get(&split_key)
+            .unwrap_or(ArbiterSplitVoteRecord {
+                voters: Vec::new(&env),
+                splits: Vec::new(&env),
+                cast_weight: 0,
+            });
 
         for i in 0..record.voters.len() {
             if record.voters.get(i).unwrap() == arbiter {
@@ -1954,6 +2211,15 @@ impl HireSettleContract {
             milestone_index,
             released,
             fee_arbiter,
+            Some(Self::matching_split_voters(
+                record,
+                settled,
+                Self::get_arbiter_split_fee_tolerance(env.clone()),
+                env,
+            )),
+            record.voters.len(),
+            settled >= 50,
+            None,
         );
         if withheld > 0 {
             let withheld_key = DataKey2::SplitWithheld(engagement_id.clone());
@@ -2013,10 +2279,29 @@ impl HireSettleContract {
         best.unwrap()
     }
 
+    fn matching_split_voters(
+        record: &ArbiterSplitVoteRecord,
+        settled: u32,
+        tolerance: u32,
+        env: &Env,
+    ) -> Vec<Address> {
+        let mut matching = Vec::new(env);
+        for i in 0..record.voters.len() {
+            if record.splits.get(i).unwrap().abs_diff(settled) <= tolerance {
+                matching.push_back(record.voters.get(i).unwrap());
+            }
+        }
+        matching
+    }
+
     /// Individual split percentages submitted so far on a disputed milestone,
     /// in submission order, before aggregation (issue #462). Empty once the
     /// dispute resolves or if no split votes have been cast.
-    pub fn get_dispute_split_votes(env: Env, engagement_id: String, milestone_index: u32) -> Vec<u32> {
+    pub fn get_dispute_split_votes(
+        env: Env,
+        engagement_id: String,
+        milestone_index: u32,
+    ) -> Vec<u32> {
         env.storage()
             .persistent()
             .get::<DataKey2, ArbiterSplitVoteRecord>(&DataKey2::ArbiterSplitVotes(
@@ -2084,9 +2369,10 @@ impl HireSettleContract {
                     if other == arbiter {
                         continue;
                     }
-                    let existing: Option<Address> = env.storage().persistent().get(
-                        &DataKey2::ArbiterVoteDelegate(engagement_id.clone(), other),
-                    );
+                    let existing: Option<Address> = env
+                        .storage()
+                        .persistent()
+                        .get(&DataKey2::ArbiterVoteDelegate(engagement_id.clone(), other));
                     if existing.as_ref() == Some(d) {
                         panic!("DelegateAlreadyAssigned");
                     }
@@ -2100,10 +2386,7 @@ impl HireSettleContract {
         }
 
         env.events().publish(
-            (
-                Symbol::new(&env, "arbiter_delegate_set"),
-                engagement_id,
-            ),
+            (Symbol::new(&env, "arbiter_delegate_set"), engagement_id),
             (arbiter, delegate),
         );
     }
@@ -2127,7 +2410,9 @@ impl HireSettleContract {
     /// on escalated disputes.
     pub fn set_super_arbiter(env: Env, admin: Address, super_arbiter: Address) {
         Self::assert_admin(&env, &admin);
-        env.storage().instance().remove(&DataKey2::SuperArbiterPanel);
+        env.storage()
+            .instance()
+            .remove(&DataKey2::SuperArbiterPanel);
         env.storage()
             .instance()
             .set(&DataKey::SuperArbiter, &super_arbiter);
@@ -2260,7 +2545,10 @@ impl HireSettleContract {
         let cycles: u32 = env
             .storage()
             .persistent()
-            .get(&DataKey2::DisputeCycles(engagement_id.clone(), milestone_index))
+            .get(&DataKey2::DisputeCycles(
+                engagement_id.clone(),
+                milestone_index,
+            ))
             .unwrap_or(0);
         let cap_reached = cycles >= Self::get_max_dispute_cycles(env.clone());
         // Issue #560: once `enforce_vote_deadline` has left the dispute
@@ -2272,8 +2560,13 @@ impl HireSettleContract {
                 engagement_id.clone(),
                 milestone_index,
             ));
-        // Issue #657: the dispute window starts only after the evidence window.
-        let voting_opens_at = raised_at.saturating_add(Self::evidence_window_internal(&env));
+        Self::assert_mediation_period_elapsed(&env, &engagement_id, milestone_index);
+        // The voting window starts after both the evidence window and any
+        // configured mediation period.
+        let (_, mediation_ledgers) = Self::mediation_config(&env, &engagement_id);
+        let voting_opens_at = raised_at
+            .saturating_add(Self::evidence_window_internal(&env))
+            .max(raised_at.saturating_add(mediation_ledgers));
         if !cap_reached
             && !deadline_enforced
             && current_ledger <= voting_opens_at.saturating_add(dispute_window)
@@ -2458,7 +2751,10 @@ impl HireSettleContract {
         Self::score_panel_votes(&env, &engagement_id, milestone_index, &panel_record, approve);
         env.storage()
             .persistent()
-            .remove(&DataKey2::ArbiterSplitVotes(engagement_id.clone(), milestone_index));
+            .remove(&DataKey2::ArbiterSplitVotes(
+                engagement_id.clone(),
+                milestone_index,
+            ));
 
         if approve {
             let payment = Self::milestone_gross_amount(&env, &engagement, milestone_index);
@@ -2706,11 +3002,17 @@ impl HireSettleContract {
         Self::score_panel_votes(&env, &engagement_id, milestone_index, &panel_record, true);
         env.storage()
             .persistent()
-            .remove(&DataKey2::ArbiterSplitVotes(engagement_id.clone(), milestone_index));
+            .remove(&DataKey2::ArbiterSplitVotes(
+                engagement_id.clone(),
+                milestone_index,
+            ));
         // Issue #483: an insufficient panel tally is discarded on timeout.
         env.storage()
             .persistent()
-            .remove(&DataKey2::SuperArbiterVotes(engagement_id.clone(), milestone_index));
+            .remove(&DataKey2::SuperArbiterVotes(
+                engagement_id.clone(),
+                milestone_index,
+            ));
 
         let payment = Self::milestone_gross_amount(&env, &engagement, milestone_index);
         engagement.released_amount += payment;
@@ -2842,8 +3144,6 @@ impl HireSettleContract {
     // ISSUE #363 — DISPUTE EVIDENCE
     // ----------------------------------------------------------
 
-
-
     // ----------------------------------------------------------
     // DISPUTE WINDOW
     // ----------------------------------------------------------
@@ -2907,8 +3207,7 @@ impl HireSettleContract {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
 
-        let proposed_by_company =
-            Self::is_authorized_company(&env, &proposer, &engagement.company);
+        let proposed_by_company = Self::is_authorized_company(&env, &proposer, &engagement.company);
         if !proposed_by_company
             && !Self::is_authorized_recruiter(&env, &proposer, &engagement.recruiter)
         {
@@ -3123,8 +3422,7 @@ impl HireSettleContract {
         // Release payment identically to confirm_milestone.
         let payment = Self::milestone_gross_amount(&env, &engagement, milestone_index);
         let effective_bps = Self::payout_fee_bps(&env, &engagement_id, &engagement);
-        let fee_amount =
-                Self::platform_fee_amount(&env, &engagement_id, payment, effective_bps);
+        let fee_amount = Self::platform_fee_amount(&env, &engagement_id, payment, effective_bps);
         let net_payment = payment - fee_amount;
         engagement.released_amount += payment;
         // Issue #578: payout releases escrow.
@@ -3235,12 +3533,7 @@ impl HireSettleContract {
     /// - `"milestone is not in disputed status"`
     /// - `"already voted"` — arbiter has already cast a vote
     /// - `"already recused"` — arbiter already recused from this dispute
-    pub fn recuse_arbiter(
-        env: Env,
-        arbiter: Address,
-        engagement_id: String,
-        milestone_index: u32,
-    ) {
+    pub fn recuse_arbiter(env: Env, arbiter: Address, engagement_id: String, milestone_index: u32) {
         Self::assert_not_paused(&env);
         Self::assert_engagement_not_paused(&env, &engagement_id);
         Self::assert_milestone_not_on_hold(&env, &engagement_id, milestone_index);
@@ -3336,11 +3629,7 @@ impl HireSettleContract {
         false
     }
 
-    pub(crate) fn clear_recused_arbiters(
-        env: &Env,
-        engagement_id: &String,
-        milestone_index: u32,
-    ) {
+    pub(crate) fn clear_recused_arbiters(env: &Env, engagement_id: &String, milestone_index: u32) {
         env.storage()
             .persistent()
             .remove(&DataKey2::RecusedArbiters(
@@ -3450,8 +3739,13 @@ impl HireSettleContract {
                 milestone_index,
             ))
             .unwrap_or_else(|| panic!("no dispute in progress"));
-        // Issue #657: the vote deadline starts when the evidence window closes.
-        let voting_opens_at = raised_at.saturating_add(Self::evidence_window_internal(&env));
+        Self::assert_mediation_period_elapsed(&env, &engagement_id, milestone_index);
+        // The vote deadline starts after both the evidence window and any
+        // configured mediation period.
+        let (_, mediation_ledgers) = Self::mediation_config(&env, &engagement_id);
+        let voting_opens_at = raised_at
+            .saturating_add(Self::evidence_window_internal(&env))
+            .max(raised_at.saturating_add(mediation_ledgers));
         if env.ledger().sequence() <= voting_opens_at.saturating_add(deadline) {
             panic!("VoteDeadlineNotReached");
         }
@@ -3532,6 +3826,10 @@ impl HireSettleContract {
                             &engagement_id,
                             milestone_index,
                             payment,
+                            None,
+                            None,
+                            0,
+                            true,
                             None,
                         );
                         Self::finish_dispute_resolved(
@@ -3776,5 +4074,4 @@ impl HireSettleContract {
         }
         total
     }
-
 }

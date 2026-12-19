@@ -624,7 +624,6 @@ pub enum DataKey2 {
     DisputeSettlementProposal(String, u32),
 }
 
-
 /// Second overflow storage key space: [`DataKey2`] is at the Soroban
 /// 50-variant union limit.
 #[contracttype]

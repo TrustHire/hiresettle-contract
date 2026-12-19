@@ -1,10 +1,10 @@
 //! Contract data structs (`#[contracttype]`).
 
-use soroban_sdk::{contracttype, Address, BytesN, Map, String, Symbol, Vec};
 use crate::{
-    ActionKind, ActorRole, DisputeCategory, EngagementStatus, MilestoneKind, MilestoneStatus, ProofAction,
-    TimelineKind,
+    ActionKind, ActorRole, DisputeCategory, EngagementStatus, MilestoneKind, MilestoneStatus,
+    ProofAction, TimelineKind,
 };
+use soroban_sdk::{contracttype, Address, BytesN, Map, String, Symbol, Vec};
 
 /// Issue #668: how a milestone's gross payment is specified.
 /// `Percent` preserves the original `payment_percent` behaviour; `Absolute`
@@ -656,6 +656,25 @@ pub struct WeightedRatingSummary {
     pub weighted_count: u64,
     /// Ledger the totals were last decayed to.
     pub last_ledger: u32,
+}
+/// Value-weighted recruiter ratings with a separately decayed recent average.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ValueWeightedRatingSummary {
+    pub total_weighted_stars: u128,
+    pub total_weight: u128,
+    pub recent_weighted_stars: u128,
+    pub recent_weight: u128,
+    pub last_ledger: u32,
+}
+/// Per-engagement rating metadata used to adjust aggregates exactly once.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngagementRating {
+    pub stars: u32,
+    /// Fixed-point contribution weight in `WEIGHTED_RATING_SCALE` units.
+    pub value_weight: u64,
+    pub rated_at_ledger: u32,
 }
 /// Admin-configured curve for the rating-based proof cooldown discount
 /// (issue #470). See `get_effective_proof_cooldown`.

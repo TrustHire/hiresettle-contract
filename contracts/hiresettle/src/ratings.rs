@@ -1,5 +1,6 @@
 use soroban_sdk::{contractimpl, xdr::ToXdr, Address, Env, String, Symbol, Vec};
 use crate::*;
+use soroban_sdk::{contractimpl, Address, Env, String, Symbol};
 
 #[contractimpl]
 impl HireSettleContract {
@@ -42,13 +43,7 @@ impl HireSettleContract {
         if review_hash.len() > Self::get_max_proof_hash_length_internal(&env) {
             panic!("ReviewHashTooLong");
         }
-        Self::rate_recruiter_internal(
-            env,
-            company,
-            engagement_id,
-            stars,
-            Some(review_hash),
-        );
+        Self::rate_recruiter_internal(env, company, engagement_id, stars, Some(review_hash));
     }
 
     fn rate_recruiter_internal(
@@ -124,6 +119,20 @@ impl HireSettleContract {
             .persistent()
             .extend_ttl(&rating_key, 100_000, 6_300_000);
 
+        let value_weight = Self::rating_value_weight(engagement.total_amount, &env);
+        let engagement_rating = EngagementRating {
+            stars,
+            value_weight,
+            rated_at_ledger: env.ledger().sequence(),
+        };
+        let engagement_rating_key = DataKey3::EngagementRating(engagement_id.clone());
+        env.storage()
+            .persistent()
+            .set(&engagement_rating_key, &engagement_rating);
+        env.storage()
+            .persistent()
+            .extend_ttl(&engagement_rating_key, 100_000, 6_300_000);
+
         // ISSUE #596 — recency-weighted rating. Decay the running weighted
         // totals by the configured half-life (in ledgers) before folding in
         // the new rating, so older ratings contribute exponentially less.
@@ -145,6 +154,37 @@ impl HireSettleContract {
         env.storage()
             .persistent()
             .extend_ttl(&weighted_key, 100_000, 6_300_000);
+
+        let value_weighted_key =
+            DataKey3::RecruiterValueWeightedRating(engagement.recruiter.clone());
+        let mut value_weighted: ValueWeightedRatingSummary = env
+            .storage()
+            .persistent()
+            .get(&value_weighted_key)
+            .unwrap_or(ValueWeightedRatingSummary {
+                total_weighted_stars: 0,
+                total_weight: 0,
+                recent_weighted_stars: 0,
+                recent_weight: 0,
+                last_ledger: env.ledger().sequence(),
+            });
+        Self::decay_value_weighted_rating(&env, &mut value_weighted);
+        let weight = u128::from(value_weight);
+        value_weighted.total_weighted_stars = value_weighted
+            .total_weighted_stars
+            .saturating_add(weight.saturating_mul(u128::from(stars)));
+        value_weighted.total_weight = value_weighted.total_weight.saturating_add(weight);
+        value_weighted.recent_weighted_stars = value_weighted
+            .recent_weighted_stars
+            .saturating_add(weight.saturating_mul(u128::from(stars)));
+        value_weighted.recent_weight = value_weighted.recent_weight.saturating_add(weight);
+        value_weighted.last_ledger = env.ledger().sequence();
+        env.storage()
+            .persistent()
+            .set(&value_weighted_key, &value_weighted);
+        env.storage()
+            .persistent()
+            .extend_ttl(&value_weighted_key, 100_000, 6_300_000);
 
         // Issue #595: the review is keyed by engagement, so a recruiter
         // transfer before completion attributes it to the recruiter that
@@ -312,12 +352,227 @@ impl HireSettleContract {
         })
     }
 
+    /// Return the stars and review hash recorded for an engagement.
+    pub fn get_engagement_review(env: Env, engagement_id: String) -> Option<(u32, String)> {
+        env.storage()
+            .persistent()
+            .get(&DataKey3::EngagementReview(engagement_id))
+    }
+
     /// Return the recruiter's accumulated rating, or `None` if they have never
     /// been rated.
     pub fn get_recruiter_rating(env: Env, recruiter: Address) -> Option<RatingSummary> {
         env.storage()
             .persistent()
             .get(&DataKey2::RecruiterRating(recruiter))
+    }
+
+    /// Return the value-weighted lifetime rating as stars × 100.
+    pub fn get_recruiter_value_rating(env: Env, recruiter: Address) -> Option<u32> {
+        let summary: ValueWeightedRatingSummary = env
+            .storage()
+            .persistent()
+            .get(&DataKey3::RecruiterValueWeightedRating(recruiter))?;
+        if summary.total_weight == 0 {
+            return None;
+        }
+        Some((summary.total_weighted_stars.saturating_mul(100) / summary.total_weight) as u32)
+    }
+
+    pub fn set_weight_ratings_by_value(env: Env, admin: Address, enabled: bool) {
+        Self::assert_admin(&env, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::Config(ConfigKey::WeightRatingsByValue), &enabled);
+        env.events()
+            .publish((Symbol::new(&env, "rating_value_weighting_set"),), enabled);
+    }
+
+    pub fn get_weight_ratings_by_value(env: Env) -> bool {
+        Self::weight_ratings_by_value_internal(&env)
+    }
+
+    /// A zero cap means use the full engagement amount, safely clamped to
+    /// `u64::MAX` for the stored contribution weight.
+    pub fn set_rating_value_weight_cap(env: Env, admin: Address, cap: u64) {
+        Self::assert_admin(&env, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::Config(ConfigKey::RatingValueWeightCap), &cap);
+        env.events()
+            .publish((Symbol::new(&env, "rating_value_cap_set"),), cap);
+    }
+
+    pub fn get_rating_value_weight_cap(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::RatingValueWeightCap))
+            .unwrap_or(0)
+    }
+
+    pub fn set_rating_edit_grace_ledgers(env: Env, admin: Address, ledgers: u32) {
+        Self::assert_admin(&env, &admin);
+        env.storage().instance().set(
+            &DataKey::Config(ConfigKey::RatingEditGraceLedgers),
+            &ledgers,
+        );
+        env.events()
+            .publish((Symbol::new(&env, "rating_edit_grace_set"),), ledgers);
+    }
+
+    pub fn get_rating_edit_grace_ledgers(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::RatingEditGraceLedgers))
+            .unwrap_or(0)
+    }
+
+    /// Replace the original stars and review hash once during the configured
+    /// edit grace period. A recruiter response is intentionally left intact.
+    pub fn edit_rating(
+        env: Env,
+        company: Address,
+        engagement_id: String,
+        stars: u32,
+        review_hash: String,
+    ) {
+        Self::assert_not_paused(&env);
+        company.require_auth();
+        if !(MIN_RATING_STARS..=MAX_RATING_STARS).contains(&stars) {
+            panic!("InvalidRating");
+        }
+        if review_hash.is_empty() {
+            panic!("InvalidReviewHash");
+        }
+        if review_hash.len() > Self::get_max_proof_hash_length_internal(&env) {
+            panic!("ReviewHashTooLong");
+        }
+
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        if !Self::is_authorized_company(&env, &company, &engagement.company) {
+            panic!("{}", ERR_UNAUTHORIZED);
+        }
+        if engagement.status != EngagementStatus::Completed {
+            panic!("EngagementNotCompleted");
+        }
+
+        let rating_key = DataKey3::EngagementRating(engagement_id.clone());
+        let mut rating: EngagementRating = env
+            .storage()
+            .persistent()
+            .get(&rating_key)
+            .unwrap_or_else(|| panic!("NotRated"));
+        let grace = Self::get_rating_edit_grace_ledgers(env.clone());
+        let now = env.ledger().sequence();
+        if grace == 0 || now > rating.rated_at_ledger.saturating_add(grace) {
+            panic!("RatingEditWindowClosed");
+        }
+        let edited_key = DataKey3::EngagementRatingEdited(engagement_id.clone());
+        if env.storage().persistent().has(&edited_key) {
+            panic!("RatingAlreadyEdited");
+        }
+
+        let old_stars = rating.stars;
+        let summary_key = DataKey2::RecruiterRating(engagement.recruiter.clone());
+        let mut summary: RatingSummary = env
+            .storage()
+            .persistent()
+            .get(&summary_key)
+            .unwrap_or_else(|| panic!("RatingSummaryMissing"));
+        summary.total_stars = summary
+            .total_stars
+            .saturating_sub(u64::from(old_stars))
+            .saturating_add(u64::from(stars));
+        env.storage().persistent().set(&summary_key, &summary);
+        env.storage()
+            .persistent()
+            .extend_ttl(&summary_key, 100_000, 6_300_000);
+
+        let weighted_key = DataKey3::RecruiterWeightedRating(engagement.recruiter.clone());
+        let mut weighted: WeightedRatingSummary = env
+            .storage()
+            .persistent()
+            .get(&weighted_key)
+            .unwrap_or_else(|| panic!("RatingSummaryMissing"));
+        Self::decay_weighted_rating(&env, &mut weighted);
+        let factor = Self::rating_age_factor(&env, rating.rated_at_ledger, now);
+        let old_weighted_stars = (u64::from(old_stars) * WEIGHTED_RATING_SCALE)
+            .saturating_mul(factor)
+            / WEIGHTED_RATING_SCALE;
+        let old_weighted_count =
+            WEIGHTED_RATING_SCALE.saturating_mul(factor) / WEIGHTED_RATING_SCALE;
+        weighted.weighted_stars = weighted
+            .weighted_stars
+            .saturating_sub(old_weighted_stars)
+            .saturating_add(u64::from(stars) * WEIGHTED_RATING_SCALE);
+        weighted.weighted_count = weighted
+            .weighted_count
+            .saturating_sub(old_weighted_count)
+            .saturating_add(WEIGHTED_RATING_SCALE);
+        env.storage().persistent().set(&weighted_key, &weighted);
+        env.storage()
+            .persistent()
+            .extend_ttl(&weighted_key, 100_000, 6_300_000);
+
+        let value_key = DataKey3::RecruiterValueWeightedRating(engagement.recruiter.clone());
+        let mut value_weighted: ValueWeightedRatingSummary = env
+            .storage()
+            .persistent()
+            .get(&value_key)
+            .unwrap_or_else(|| panic!("RatingSummaryMissing"));
+        Self::decay_value_weighted_rating(&env, &mut value_weighted);
+        let weight = u128::from(rating.value_weight);
+        let old_lifetime_stars = weight.saturating_mul(u128::from(old_stars));
+        let old_recent_stars = old_lifetime_stars.saturating_mul(u128::from(factor))
+            / u128::from(WEIGHTED_RATING_SCALE);
+        let old_recent_count =
+            weight.saturating_mul(u128::from(factor)) / u128::from(WEIGHTED_RATING_SCALE);
+        value_weighted.total_weighted_stars = value_weighted
+            .total_weighted_stars
+            .saturating_sub(old_lifetime_stars)
+            .saturating_add(weight.saturating_mul(u128::from(stars)));
+        value_weighted.recent_weighted_stars = value_weighted
+            .recent_weighted_stars
+            .saturating_sub(old_recent_stars)
+            .saturating_add(weight.saturating_mul(u128::from(stars)));
+        value_weighted.recent_weight = value_weighted
+            .recent_weight
+            .saturating_sub(old_recent_count)
+            .saturating_add(weight);
+        env.storage().persistent().set(&value_key, &value_weighted);
+        env.storage()
+            .persistent()
+            .extend_ttl(&value_key, 100_000, 6_300_000);
+
+        rating.stars = stars;
+        env.storage().persistent().set(&rating_key, &rating);
+        env.storage()
+            .persistent()
+            .extend_ttl(&rating_key, 100_000, 6_300_000);
+        env.storage().persistent().set(&edited_key, &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&edited_key, 100_000, 6_300_000);
+        env.storage()
+            .persistent()
+            .set(&DataKey3::EngagementStars(engagement_id.clone()), &stars);
+        env.storage().persistent().extend_ttl(
+            &DataKey3::EngagementStars(engagement_id.clone()),
+            100_000,
+            6_300_000,
+        );
+        let review_key = DataKey3::EngagementReview(engagement_id.clone());
+        env.storage()
+            .persistent()
+            .set(&review_key, &(stars, review_hash.clone()));
+        env.storage()
+            .persistent()
+            .extend_ttl(&review_key, 100_000, 6_300_000);
+
+        env.events().publish(
+            (Symbol::new(&env, "rating_edited"), engagement_id),
+            (old_stars, stars),
+        );
     }
 
     // ----------------------------------------------------------
@@ -425,10 +680,8 @@ impl HireSettleContract {
             &DataKey::Config(ConfigKey::WeightedRatingHalfLife),
             &half_life_ledgers,
         );
-        env.events().publish(
-            (Symbol::new(&env, "weighted_hl_set"),),
-            half_life_ledgers,
-        );
+        env.events()
+            .publish((Symbol::new(&env, "weighted_hl_set"),), half_life_ledgers);
     }
 
     /// Return the configured weighted-rating half-life in ledgers (0 if unset).
@@ -440,16 +693,30 @@ impl HireSettleContract {
     /// if they have never been rated. The stored weighted totals are decayed to
     /// the current ledger before the average is computed.
     pub fn get_recruiter_recent_rating(env: Env, recruiter: Address) -> Option<u32> {
+        if Self::weight_ratings_by_value_internal(&env) {
+            let mut weighted: ValueWeightedRatingSummary = env
+                .storage()
+                .persistent()
+                .get(&DataKey3::RecruiterValueWeightedRating(recruiter))?;
+            if weighted.recent_weight == 0 {
+                return None;
+            }
+            Self::decay_value_weighted_rating(&env, &mut weighted);
+            if weighted.recent_weight == 0 {
+                return None;
+            }
+            return Some(
+                (weighted.recent_weighted_stars.saturating_mul(100) / weighted.recent_weight)
+                    as u32,
+            );
+        }
         let key = DataKey3::RecruiterWeightedRating(recruiter);
         let mut weighted: WeightedRatingSummary = env.storage().persistent().get(&key)?;
         if weighted.weighted_count == 0 {
             return None;
         }
         Self::decay_weighted_rating(&env, &mut weighted);
-        let stars_x100 = weighted
-            .weighted_stars
-            .saturating_mul(100)
-            / weighted.weighted_count;
+        let stars_x100 = weighted.weighted_stars.saturating_mul(100) / weighted.weighted_count;
         Some(stars_x100 as u32)
     }
 
@@ -458,6 +725,46 @@ impl HireSettleContract {
             .instance()
             .get(&DataKey::Config(ConfigKey::WeightedRatingHalfLife))
             .unwrap_or(0)
+    }
+
+    pub(crate) fn weight_ratings_by_value_internal(env: &Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::WeightRatingsByValue))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn rating_value_weight(amount: i128, env: &Env) -> u64 {
+        let cap = Self::get_rating_value_weight_cap(env.clone());
+        let amount = u64::try_from(amount.max(1)).unwrap_or(u64::MAX);
+        if cap == 0 {
+            amount
+        } else {
+            amount.min(cap.max(1))
+        }
+    }
+
+    fn rating_age_factor(env: &Env, rated_at: u32, now: u32) -> u64 {
+        let half_life = Self::get_weighted_rating_half_life_internal(env);
+        Self::decay_factor(now.saturating_sub(rated_at) as u64, half_life as u64)
+    }
+
+    fn decay_value_weighted_rating(env: &Env, weighted: &mut ValueWeightedRatingSummary) {
+        let half_life = Self::get_weighted_rating_half_life_internal(env);
+        let now = env.ledger().sequence();
+        if half_life == 0 || now <= weighted.last_ledger {
+            weighted.last_ledger = now;
+            return;
+        }
+        let factor = u128::from(Self::decay_factor(
+            (now - weighted.last_ledger) as u64,
+            half_life as u64,
+        ));
+        let scale = u128::from(WEIGHTED_RATING_SCALE);
+        weighted.recent_weighted_stars =
+            weighted.recent_weighted_stars.saturating_mul(factor) / scale;
+        weighted.recent_weight = weighted.recent_weight.saturating_mul(factor) / scale;
+        weighted.last_ledger = now;
     }
 
     /// Apply exponential decay to `weighted` for the ledgers elapsed since its
@@ -472,8 +779,10 @@ impl HireSettleContract {
         }
         let elapsed = (now - weighted.last_ledger) as u64;
         let factor = Self::decay_factor(elapsed, half_life as u64);
-        weighted.weighted_stars = weighted.weighted_stars.saturating_mul(factor) / WEIGHTED_RATING_SCALE;
-        weighted.weighted_count = weighted.weighted_count.saturating_mul(factor) / WEIGHTED_RATING_SCALE;
+        weighted.weighted_stars =
+            weighted.weighted_stars.saturating_mul(factor) / WEIGHTED_RATING_SCALE;
+        weighted.weighted_count =
+            weighted.weighted_count.saturating_mul(factor) / WEIGHTED_RATING_SCALE;
         weighted.last_ledger = now;
     }
 
@@ -549,10 +858,8 @@ impl HireSettleContract {
             &DataKey::Config(ConfigKey::CooldownUsesRecentRating),
             &use_recent,
         );
-        env.events().publish(
-            (Symbol::new(&env, "cooldown_recent_set"),),
-            use_recent,
-        );
+        env.events()
+            .publish((Symbol::new(&env, "cooldown_recent_set"),), use_recent);
     }
 
     /// Return whether the cooldown discount uses the recency-weighted rating.
