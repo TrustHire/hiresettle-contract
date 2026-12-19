@@ -1665,8 +1665,7 @@ impl HireSettleContract {
             panic!("no pending dispute settlement");
         }
 
-        let milestone = engagement.milestones.get(milestone_index).unwrap();
-        let share = (engagement.total_amount * milestone.payment_percent as i128) / 100;
+        let share = Self::milestone_gross_amount(&env, &engagement, milestone_index);
         let released = (share * proposal.recruiter_bps as i128) / (FULL_SPLIT_BPS as i128);
         let refunded = share - released;
 
@@ -1943,9 +1942,8 @@ impl HireSettleContract {
         fee_arbiter: Option<&Address>,
         actor: &Address,
     ) {
-        let milestone = engagement.milestones.get(milestone_index).unwrap();
         let settled = Self::weighted_median_split(engagement, record);
-        let share = (engagement.total_amount * milestone.payment_percent as i128) / 100;
+        let share = Self::milestone_gross_amount(env, engagement, milestone_index);
         let released = (share * settled as i128) / 100;
         let withheld = share - released;
 
@@ -2463,7 +2461,7 @@ impl HireSettleContract {
             .remove(&DataKey2::ArbiterSplitVotes(engagement_id.clone(), milestone_index));
 
         if approve {
-            let payment = (engagement.total_amount * milestone.payment_percent as i128) / 100;
+            let payment = Self::milestone_gross_amount(&env, &engagement, milestone_index);
             engagement.released_amount += payment;
             // Issue #578: dispute payout releases escrow.
             Self::adjust_escrow(&env, &engagement_id, &engagement.token, -payment);
@@ -2714,7 +2712,7 @@ impl HireSettleContract {
             .persistent()
             .remove(&DataKey2::SuperArbiterVotes(engagement_id.clone(), milestone_index));
 
-        let payment = (engagement.total_amount * milestone.payment_percent as i128) / 100;
+        let payment = Self::milestone_gross_amount(&env, &engagement, milestone_index);
         engagement.released_amount += payment;
         // Issue #578: dispute payout releases escrow.
         Self::adjust_escrow(&env, &engagement_id, &engagement.token, -payment);
@@ -3123,7 +3121,7 @@ impl HireSettleContract {
         Self::assert_prerequisites_complete(&engagement, &milestone);
 
         // Release payment identically to confirm_milestone.
-        let payment = (engagement.total_amount * milestone.payment_percent as i128) / 100;
+        let payment = Self::milestone_gross_amount(&env, &engagement, milestone_index);
         let effective_bps = Self::payout_fee_bps(&env, &engagement_id, &engagement);
         let fee_amount =
                 Self::platform_fee_amount(&env, &engagement_id, payment, effective_bps);
@@ -3151,6 +3149,7 @@ impl HireSettleContract {
         milestone.status = MilestoneStatus::Confirmed;
         engagement.milestones.set(milestone_index, milestone);
         Self::bond_clear_rejection(&env, &engagement_id, milestone_index);
+        Self::record_placement_fill(&env, &engagement, milestone_index);
 
         let all_done = (0..engagement.milestones.len()).all(|i| {
             let s = engagement.milestones.get(i).unwrap().status;

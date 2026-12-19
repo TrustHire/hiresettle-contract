@@ -1223,6 +1223,7 @@ impl HireSettleContract {
             .milestones
             .set(milestone_index, milestone.clone());
         Self::bond_clear_rejection(env, engagement_id, milestone_index);
+        Self::record_placement_fill(env, &engagement, milestone_index);
 
         let all_done = (0..engagement.milestones.len()).all(|i| {
             let s = engagement.milestones.get(i).unwrap().status;
@@ -1528,6 +1529,7 @@ impl HireSettleContract {
         milestone.status = MilestoneStatus::Confirmed;
         engagement.milestones.set(milestone_index, milestone);
         Self::bond_clear_rejection(&env, &engagement_id, milestone_index);
+        Self::record_placement_fill(&env, &engagement, milestone_index);
 
         let all_done = (0..engagement.milestones.len()).all(|i| {
             let s = engagement.milestones.get(i).unwrap().status;
@@ -1631,8 +1633,36 @@ impl HireSettleContract {
         if !Self::is_authorized_company(&env, &company, &engagement.company) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
+        Self::propose_early_departure(
+            &env,
+            &engagement,
+            &engagement_id,
+            milestone_index,
+            company,
+            departure_ledgers,
+            false,
+        );
+    }
 
-        let milestone = Self::get_milestone_or_panic(&engagement, milestone_index);
+    /// Shared body of `report_early_departure` and `oracle_report_departure`
+    /// (issue #789): validates the retention milestone and stores the
+    /// proposal the recruiter must accept. The caller has already checked
+    /// pauses, the engagement status and `proposer`'s authority.
+    ///
+    /// With `absolute`, `departure` is the ledger the candidate left, which
+    /// must lie inside the retention window (after it started, no later than
+    /// its end) and not in the future. Otherwise `departure` is the number of
+    /// ledgers served, clamped to the window.
+    pub(crate) fn propose_early_departure(
+        env: &Env,
+        engagement: &Engagement,
+        engagement_id: &String,
+        milestone_index: u32,
+        proposer: Address,
+        departure: u32,
+        absolute: bool,
+    ) {
+        let milestone = Self::get_milestone_or_panic(engagement, milestone_index);
         if milestone.kind != MilestoneKind::Retention {
             panic!("only retention milestones can be reported early");
         }
@@ -1656,14 +1686,25 @@ impl HireSettleContract {
         if retention_window_ledgers == 0 {
             panic!("invalid retention window");
         }
+        let now = env.ledger().sequence();
+        let departure_ledgers = if absolute {
+            if departure <= retention_started_at
+                || departure > milestone.valid_after_ledger
+                || departure > now
+            {
+                panic!("DepartureOutsideRetentionWindow");
+            }
+            departure - retention_started_at
+        } else {
+            departure
+        };
         if departure_ledgers == 0 {
             panic!("departure_ledgers must be positive");
         }
 
-        let now = env.ledger().sequence();
         let proposal = EarlyDepartureProposal {
-            proposer: company,
-            payment: (engagement.total_amount * milestone.payment_percent as i128) / 100
+            proposer,
+            payment: Self::milestone_gross_amount(env, engagement, milestone_index)
                 - milestone.replacement_paid_out,
             retention_started_at,
             retention_window_ledgers,
@@ -1679,7 +1720,7 @@ impl HireSettleContract {
 
         env.events().publish(
             (
-                Symbol::new(&env, "early_departure_reported"),
+                Symbol::new(env, "early_departure_reported"),
                 engagement_id.clone(),
             ),
             (
@@ -1733,7 +1774,7 @@ impl HireSettleContract {
             || (milestone.status != MilestoneStatus::Locked
                 && milestone.status != MilestoneStatus::Pending)
             || milestone.valid_after_ledger != proposal.valid_after_ledger
-            || (engagement.total_amount * milestone.payment_percent as i128) / 100
+            || Self::milestone_gross_amount(&env, &engagement, milestone_index)
                 - milestone.replacement_paid_out
                 != proposal.payment
         {
@@ -2049,6 +2090,7 @@ impl HireSettleContract {
             m.status = MilestoneStatus::Confirmed;
             engagement.milestones.set(idx, m);
             Self::bond_clear_rejection(&env, &engagement_id, idx);
+            Self::record_placement_fill(&env, &engagement, idx);
 
             Self::emit_milestone_status_changed(
                 &env,

@@ -707,26 +707,6 @@ impl HireSettleContract {
         caps.get(token.clone())
     }
 
-    /// Return the admin-wide maximum engagement amount in stroops; `0`
-    /// disables the cap (issue #680).
-    pub(crate) fn get_max_amount_internal(env: &Env) -> i128 {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Config(ConfigKey::MaxEngagementAmount))
-            .unwrap_or(0)
-    }
-
-    /// Return the per-token maximum engagement amount override for `token`
-    /// (issue #680). `None` means the admin-wide value applies.
-    pub(crate) fn get_token_max_amount_internal(env: &Env, token: &Address) -> Option<i128> {
-        let overrides: Map<Address, i128> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Config(ConfigKey::TokenMaxAmounts))
-            .unwrap_or_else(|| Map::new(env));
-        overrides.get(token.clone())
-    }
-
     /// Return the admin-configured per-token maximum outflow limit in stroops
     /// (issue #690). `0` means unlimited / disabled.
     pub(crate) fn get_token_outflow_limit_internal(env: &Env, token: &Address) -> i128 {

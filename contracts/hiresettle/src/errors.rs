@@ -233,6 +233,7 @@
 //! | `NoPendingDisputeWindowProposal` | — | `disputes::accept_dispute_window_override`, `disputes::reject_dispute_window_override` | 2 |
 //! | `NoPendingVoters` | — | `disputes::enforce_vote_deadline` | 1 |
 //! | `NoProofToWithdraw` | — | `milestones::withdraw_proof` | 1 |
+//! | `NoRetainerChange` | — | `retainer::accept_retainer_change` | 1 |
 //! | `NoScheduledFee` | — | `admin::apply_scheduled_fee`, `admin::cancel_scheduled_fee` | 2 |
 //! | `NoShowDeadlineNotReached` | — | `milestones::trigger_no_show` | 1 |
 //! | `NoShowDisabled` | — | `milestones::trigger_no_show` | 1 |

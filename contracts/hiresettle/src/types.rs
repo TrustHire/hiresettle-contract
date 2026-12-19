@@ -1383,6 +1383,43 @@ pub struct CandidateOwner {
     pub registered_at_ledger: u32,
 }
 
+/// One entry of a token's insured-engagement index (issue #794). Terminal
+/// engagements stay listed; `status` reports where each one stands.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct InsuredEngagement {
+    pub engagement_id: String,
+    pub status: EngagementStatus,
+}
+
+/// Time-to-fill statistics for a company or recruiter (issue #792). A
+/// placement's time-to-fill runs from engagement creation, or from the
+/// replacement request that reopened it, to the ledger its `Placement`
+/// milestone was confirmed. Seconds are estimated from the configured
+/// ledgers-per-day rate.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimeToFill {
+    pub placements: u32,
+    pub total_ledgers: u64,
+    pub average_ledgers: u64,
+    pub average_seconds: u64,
+}
+
+/// Company-proposed change to a retainer instalment amount (issue #800),
+/// stored under `DataKey4::RetainerChange` until the recruiter accepts or it
+/// expires.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RetainerChangeProposal {
+    pub proposer: Address,
+    // Instalment amount when the change was proposed; acceptance fails if
+    // it has since changed.
+    pub current_amount: i128,
+    pub new_amount: i128,
+    pub expires_at_ledger: u32,
+}
+
 /// Fee quote / payout breakdown for a gross milestone amount (issue #670).
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]

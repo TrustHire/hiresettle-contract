@@ -827,6 +827,8 @@ impl HireSettleContract {
             env.storage()
                 .persistent()
                 .set(&DataKey4::EngagementInsured(engagement_id.clone()), &true);
+            // Issue #794: index it per token for pool risk monitoring.
+            Self::index_insured_engagement(&env, &token, &engagement_id);
         }
 
         // Issue #752: persist the candidate referrer; it is paid at Placement payouts.
@@ -1533,6 +1535,8 @@ impl HireSettleContract {
                             old_status,
                             MilestoneStatus::Pending,
                         );
+                        // Issue #792: restart this placement's time-to-fill clock.
+                        Self::restart_placement_clock(&env, &engagement_id, i);
                         // Clear cooldown so the replacement candidate can submit immediately.
                         env.storage()
                             .persistent()
@@ -2003,7 +2007,7 @@ impl HireSettleContract {
             if m.status != MilestoneStatus::ProofSubmitted {
                 continue;
             }
-            let full_share = (engagement.total_amount * m.payment_percent as i128) / 100;
+            let full_share = Self::milestone_gross_amount(&env, &engagement, i);
             let payment = full_share - m.replacement_paid_out;
             if payment > 0 {
                 let effective_bps = Self::payout_fee_bps(&env, &engagement_id, &engagement);
@@ -2024,6 +2028,7 @@ impl HireSettleContract {
             updated.status = MilestoneStatus::Confirmed;
             engagement.milestones.set(i, updated);
             Self::bond_clear_rejection(&env, &engagement_id, i);
+            Self::record_placement_fill(&env, &engagement, i);
             Self::emit_milestone_status_changed(
                 &env,
                 &engagement_id,
