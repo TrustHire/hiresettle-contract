@@ -1,7 +1,7 @@
 //! Contract enums (`#[contracttype]`), including the `DataKey`/`DataKey2`
 //! storage key space.
 
-use soroban_sdk::{contracttype, Address, BytesN, String};
+use soroban_sdk::{contracttype, Address, BytesN, String, Symbol};
 
 /// Lifecycle state of a single milestone.
 #[contracttype]
@@ -39,6 +39,8 @@ pub enum TimelineKind {
     Dispute,
     /// An engagement status transition (`get_status_history`).
     StatusChange,
+    /// An engagement note (`get_engagement_notes`, issue #778).
+    Note,
 }
 /// Who must act next on an engagement, as returned in a
 /// [`crate::NextAction`] by `get_next_action` (issue #556).
@@ -226,6 +228,9 @@ pub enum ConfigKey {
     /// engagement's recognised referrer instead of the treasury (issue #543).
     /// Absent or `0` ⇒ the whole fee goes to the treasury.
     ReferrerFeeShareBps,
+    /// Admin cap, in basis points, on the candidate referrer share an
+    /// engagement may grant (issue #752). Absent or `0` ⇒ no candidate referrers.
+    MaxCandidateReferralBps,
     /// Recency-weighted rating half-life in ledgers (issue #596). 0 ⇒ no decay.
     WeightedRatingHalfLife,
     /// When true, the proof cooldown discount uses the recency-weighted
@@ -261,6 +266,9 @@ pub enum ConfigKey {
     /// Role of a company team member, scoped to `(company, member)`
     /// (issue #575). Absent means the address is not a team member.
     CompanyMember(Address, Address),
+    /// Engagement IDs a scoped company team member may act on (issue #779).
+    /// Absent means the member has company-wide access.
+    CompanyMemberScope(Address, Address),
     /// Per-function pause flag for `fn_id` (issue #589). Present and `true`
     /// means the entry point is paused; absent means it runs normally.
     FunctionPaused(u32),
@@ -276,6 +284,10 @@ pub enum ConfigKey {
     /// Per-token maximum allowed outflow in stroops (issue #690); an absent
     /// entry means unlimited (no breaker).
     TokenOutflowLimits,
+    /// Ledgers after a dispute is raised within which the recruiter must
+    /// attach evidence, before the company may claim a default judgment
+    /// (issue #775). `0` (the default) disables `claim_default_judgment`.
+    DisputeResponseLedgers,
 }
 
 /// Role of a company team member (issue #575): which company-gated actions
@@ -473,6 +485,12 @@ pub enum ExtKey {
     SplitWithheld(String),
     /// Standing vote delegate for (engagement_id, arbiter) (issue #463).
     ArbiterVoteDelegate(String, Address),
+    /// Temporary proof-submission delegate for a recruiter: `(delegate, until_ledger)`.
+    RecruiterDelegate(Address),
+    /// Recruiters belonging to a registered agency account (issue #783).
+    AgencyMembers(Address),
+    /// The single agency a recruiter belongs to, if any (issue #783).
+    RecruiterAgency(Address),
     /// Address authorized to pause/unpause the contract (role-based admin).
     Pauser,
     /// Address authorized to manage platform fees and treasuries (role-based admin).
@@ -706,6 +724,9 @@ pub enum DataKey3 {
     /// Commitment submitted for an engagement's Placement milestone, keyed by
     /// `(engagement_id, milestone_index)` (issue #573).
     CandidateCommitment(String, u32),
+    /// Side the arbiter panel's majority backed when a dispute was escalated
+    /// (`true` = recruiter). Absent on a tie (issue #772).
+    EscalatedMajority(String, u32),
     /// Written-review hash anchored by `rate_recruiter_with_review`, keyed by
     /// engagement (issue #595). Value is `(stars, review_hash)`.
     EngagementReview(String),
@@ -721,10 +742,19 @@ pub enum DataKey3 {
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey4 {
-    /// Admin-managed placement oracle registry (issue #667).
+    /// Admin-managed placement oracle registry (issue #667). Value is the
+    /// oracle's registration generation (issue #787): re-registering assigns a
+    /// new one, so votes cast under a removed registration no longer count.
     PlacementOracle(Address),
-    /// Placement oracle an engagement opted into at creation (issue #667).
-    EngagementOracle(String),
+    /// Counter that issues `PlacementOracle` generations (issue #787).
+    PlacementOracleGen,
+    /// Placement oracles and quorum an engagement opted into at creation
+    /// (issue #667, #787). Value is `(oracles, quorum)`.
+    EngagementOracles(String),
+    /// A placement oracle's pending vote on a milestone (issue #787), keyed by
+    /// `(engagement_id, milestone_index, oracle)`. Value is
+    /// `(proof_submitted_at, registration_generation)` at the time it was cast.
+    OracleVote(String, u32, Address),
     /// Recruiter-supplied invoice reference for (engagement_id,
     /// milestone_index) (issue #669). Locked once the milestone is confirmed.
     MilestoneInvoiceRef(String, u32),
@@ -772,18 +802,18 @@ pub enum DataKey4 {
     CounterOffer(String),
     /// Allowlist of recruiters who may claim an open offer (issue #677).
     EligibleRecruiters(String),
-    /// Registered promo code keyed by `sha256(code)` (issue #759).
-    PromoCode(BytesN<32>),
-    /// Promo discount in bps redeemed by an engagement at creation (issue #759).
-    EngagementPromoDiscount(String),
-    /// Admin cap on the referral and promo discounts combined, in bps (issue #759).
-    MaxStackedDiscountBps,
-    /// The single scheduled time-boxed platform-fee promotion (issue #758).
-    FeePromotion,
-    /// Offer created with `EngagementConfig::fund_on_accept` and not yet
-    /// funded (issue #755). The value is `fund_from_pool`. Removed on funding
-    /// or when the offer leaves `Offered`.
-    FundOnAccept(String),
+    /// Admin flag (instance storage): when `true`, open offers are claimed by
+    /// `select_applicant` from recruiters' applications instead of the
+    /// first-come `accept_engagement` (issue #757). Absent means first-come.
+    OpenOfferApplicationMode,
+    /// Applications an open offer has received, in arrival order, bounded by
+    /// `MAX_OPEN_OFFER_APPLICATIONS` (issue #757).
+    OpenOfferApplications(String),
+    /// Candidate referrer `(address, bps)` attached to an engagement at
+    /// creation (issue #752).
+    EngagementCandidateReferrer(String),
+    /// Hidden salary-percentage fee terms and reveal state (issue #748).
+    SalaryTerms(String),
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

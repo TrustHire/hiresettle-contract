@@ -166,7 +166,7 @@ stellar contract invoke --id "$CONTRACT" --source company --network testnet \
     "bundle_id":null,"fund_from_pool":false,"snapshot_fee_tier":false,
     "co_recruiter_bond_amount":null,"pull_payouts":false,
     "require_recruiter_acceptance":false,"end_ledger":null,
-    "placement_oracle":null,"external_ref":null}'
+    "placement_oracles":[],"oracle_quorum":0,"external_ref":null}'
 ```
 
 This call transfers 100 XLM from the company to the contract. The contract sets each milestone's `valid_after_ledger` and `status` itself, so pass `0`, `""` and the starting status shown in the command. `recruiter_split_bps: 10000` sends the whole payout to the recruiter because there is no co-recruiter.
@@ -1016,7 +1016,8 @@ nested under `DataKey::Config(ConfigKey)`, and newer features use `DataKey2`.
 | `NoShowForfeited(engagement_id)`                        | Persistent             | Shares forfeited by `trigger_no_show` and not yet refunded (#465)                           |
 | `StreamedPayout(engagement_id, milestone_index)`        | Persistent             | Vesting record for a streamed milestone payout (#466)                                       |
 | `ArbiterPool`                                           | Persistent             | Admin-curated pool for random arbiter panels (#467)                                         |
-| `ArbiterStats(arbiter)`                                 | Persistent             | Arbiter dispute-response history (#468)                                                     |
+| `ArbiterStats(arbiter)`                                 | Persistent             | Arbiter dispute-response and vote-accuracy history (#468, #772)                             |
+| `EscalatedMajority(engagement_id, milestone_index)`     | Persistent             | Panel majority side at escalation, used to score escalated votes (#772)                     |
 | `Ext(ExtKey)`                                           | —                      | Reserved nested key space; `ExtKey` is declared but not currently used                      |
 
 #### `ConfigKey` (20 variants)
@@ -1508,7 +1509,7 @@ While an engagement is `Offered`, the recruiter can propose different terms inst
 
 | Function                                                                    | Caller                                                                | Description                                                                                                                                                                                                                                                                                                                                                                                                               | Panics                                                                                                                                                                                                         |
 | --------------------------------------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `counter_offer(recruiter, engagement_id, total_amount, milestone_percents)` | Recruiter or their cosigner (any eligible recruiter on an open offer) | Propose a new `total_amount` and a new `payment_percent` per milestone, by index. Only one counter-offer can be pending per engagement.                                                                                                                                                                                                                                                                                   | `EngagementNotOffered`, `unauthorized`, `RecruiterNotEligible`, `CounterOfferPending`, `AmountBelowMinimum`, `CounterOfferMilestoneMismatch`, `milestone percentages must sum to 100`, `CounterOfferUnchanged` |
+| `counter_offer(recruiter, engagement_id, total_amount, milestone_percents, retention_days)` | Recruiter or their cosigner (any eligible recruiter on an open offer) | Propose a new `total_amount` and a new `payment_percent` per milestone, by index. `retention_days` (optional, one per Retention milestone) proposes new retention windows; on acceptance they restart from the acceptance ledger. Only one counter-offer can be pending per engagement.                                                                                                                                                                                                                                                                                   | `EngagementNotOffered`, `unauthorized`, `RecruiterNotEligible`, `CounterOfferPending`, `AmountBelowMinimum`, `CounterOfferMilestoneMismatch`, `milestone percentages must sum to 100`, `CounterOfferUnchanged` |
 | `accept_counter_offer(company, engagement_id)`                              | Company or its cosigner                                               | Apply the counter and make the engagement `Active`, in one call. The escrow difference moves at the same time: an increase is pulled from the caller (from the company pool if the engagement is pool-funded), and a decrease is returned to the company (to its pool if pool-funded). If the pool can't cover an increase, nothing changes. With `snapshot_fee_tier`, the fee tier is re-resolved against the new total. | `EngagementNotOffered`, `unauthorized`, `NoCounterOffer`, `InsufficientCompanyBalance`                                                                                                                         |
 | `reject_counter_offer(company, engagement_id)`                              | Company or its cosigner                                               | Discard the counter. The offer stays `Offered` on its original terms.                                                                                                                                                                                                                                                                                                                                                     | `EngagementNotOffered`, `unauthorized`, `NoCounterOffer`                                                                                                                                                       |
 | `withdraw_counter_offer(recruiter, engagement_id)`                          | The countering recruiter or its cosigner                              | Discard your own counter so you can make a different one.                                                                                                                                                                                                                                                                                                                                                                 | `NoCounterOffer`, `unauthorized`                                                                                                                                                                               |
@@ -2794,13 +2795,20 @@ cannot propose or accept a cancellation, change amendments, or top up escrow.
 
 The company's own key must sign each of these. A cosigner cannot manage members.
 
-- `add_company_member(company, member, role)` registers the member, or overwrites
-  the member's existing role. It emits `company_member_added`.
+- `add_company_member(company, member, role, expires_at_ledger, engagement_ids)` registers
+  the member, or overwrites the member's existing role, expiry and scope. `expires_at_ledger`
+  is the first ledger at which the membership no longer applies; `0` means no expiry.
+  `engagement_ids` is `None` for company-wide access, or a list of 1 to 20 engagement IDs
+  the member may confirm or dispute on (an empty or longer list is rejected). It emits
+  `company_member_added`.
 - `remove_company_member(company, member)` takes effect immediately, so the
   member's next call fails. Removing an address that is not a member is allowed.
   It still emits `company_member_removed`.
+- `get_company_member_scope(company, member)` returns `Option<Vec<String>>`: the engagement
+  IDs the member is limited to, or `None` for company-wide access (or a non-member).
 - `get_company_member_role(company, member)` returns `Option<CompanyMemberRole>`,
-  or `None` if the address is not a member.
+  or `None` if the address is not a member or the membership has expired. Expired
+  members fail every company-member permission check.
 
 **Team members and cosigners**
 

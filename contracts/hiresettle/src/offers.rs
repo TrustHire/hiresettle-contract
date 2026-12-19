@@ -212,8 +212,9 @@ impl HireSettleContract {
         );
     }
 
-    /// Remove the pending counter-offer and the open-offer allowlist, if
-    /// any. Called whenever an engagement leaves `Offered`.
+    /// Remove the pending counter-offer, the open-offer allowlist and any
+    /// open-offer applications, if any. Called whenever an engagement leaves
+    /// `Offered`.
     pub(crate) fn clear_offer_state(env: &Env, engagement_id: &String) {
         env.storage()
             .persistent()
@@ -223,50 +224,193 @@ impl HireSettleContract {
             .remove(&DataKey4::EligibleRecruiters(engagement_id.clone()));
         env.storage()
             .persistent()
-            .remove(&DataKey4::FundOnAccept(engagement_id.clone()));
+            .remove(&DataKey4::OpenOfferApplications(engagement_id.clone()));
     }
 
-    /// Whether an offer created with `fund_on_accept` (issue #755) is still
-    /// waiting for its escrow. Such an offer holds no company funds, so a
-    /// refund on withdrawal or expiry is zero.
-    pub(crate) fn is_pending_funding(env: &Env, engagement_id: &String) -> bool {
+    // ----------------------------------------------------------
+    // ISSUE #757 — OPEN OFFER APPLICATIONS
+    // ----------------------------------------------------------
+
+    /// Admin: choose how open offers are claimed. `false` (the default) keeps
+    /// first-come `accept_engagement`; `true` switches to application mode,
+    /// where eligible recruiters call `apply_to_open_offer` and the company
+    /// picks one with `select_applicant`. Admin only.
+    pub fn set_open_offer_application_mode(env: Env, admin: Address, enabled: bool) {
+        Self::assert_admin(&env, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey4::OpenOfferApplicationMode, &enabled);
+        env.events().publish(
+            (Symbol::new(&env, "open_offer_application_mode_set"),),
+            enabled,
+        );
+    }
+
+    /// Whether open offers are claimed by application (issue #757).
+    pub fn get_open_offer_application_mode(env: Env) -> bool {
+        Self::is_open_offer_application_mode(&env)
+    }
+
+    pub(crate) fn is_open_offer_application_mode(env: &Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey4::OpenOfferApplicationMode)
+            .unwrap_or(false)
+    }
+
+    /// Apply to an open offer as an eligible recruiter (or the co-signer of
+    /// one). Only available in application mode, and only while the
+    /// engagement is `Offered` and still open. Recording an application does
+    /// not bind the recruiter; the company does that with `select_applicant`.
+    ///
+    /// # Panics
+    /// - `"ContractPaused"` / `"EngagementPaused"`
+    /// - `"OpenOfferApplicationModeDisabled"` — application mode is off.
+    /// - `"EngagementNotOffered"` — the engagement is not in `Offered` status.
+    /// - `"NotOpenOffer"` — the engagement is not an open offer.
+    /// - `"RecruiterNotEligible"` — caller is not on the allowlist (nor the
+    ///   co-signer of one who is).
+    /// - `"InvalidPitchHash"` / `"PitchHashTooLong"`
+    /// - `"AlreadyApplied"` — this recruiter has already applied.
+    /// - `"TooManyApplications"` — the application list is full.
+    ///
+    /// # Events
+    /// `("open_offer_applied", engagement_id)` with `(recruiter, pitch_hash)`.
+    pub fn apply_to_open_offer(
+        env: Env,
+        recruiter: Address,
+        engagement_id: String,
+        pitch_hash: String,
+    ) {
+        Self::assert_not_paused(&env);
+        Self::assert_engagement_not_paused(&env, &engagement_id);
+        recruiter.require_auth();
+
+        if !Self::is_open_offer_application_mode(&env) {
+            panic!("OpenOfferApplicationModeDisabled");
+        }
+        let engagement = Self::get_engagement_internal(&env, &engagement_id);
+        if engagement.status != EngagementStatus::Offered {
+            panic!("EngagementNotOffered");
+        }
+        let eligible = Self::eligible_recruiters_internal(&env, &engagement_id)
+            .unwrap_or_else(|| panic!("NotOpenOffer"));
+        let applicant = Self::resolve_eligible_recruiter(&env, &eligible, &recruiter);
+
+        if pitch_hash.is_empty() {
+            panic!("InvalidPitchHash");
+        }
+        if pitch_hash.len() > Self::get_max_proof_hash_length_internal(&env) {
+            panic!("PitchHashTooLong");
+        }
+
+        let key = DataKey4::OpenOfferApplications(engagement_id.clone());
+        let mut applications: Vec<OpenOfferApplication> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        for i in 0..applications.len() {
+            if applications.get(i).unwrap().applicant == applicant {
+                panic!("AlreadyApplied");
+            }
+        }
+        if applications.len() >= MAX_OPEN_OFFER_APPLICATIONS {
+            panic!("TooManyApplications");
+        }
+
+        applications.push_back(OpenOfferApplication {
+            applicant: applicant.clone(),
+            pitch_hash: pitch_hash.clone(),
+            applied_at_ledger: env.ledger().sequence(),
+        });
+        env.storage().persistent().set(&key, &applications);
         env.storage()
             .persistent()
-            .has(&DataKey4::FundOnAccept(engagement_id.clone()))
+            .extend_ttl(&key, 100_000, 6_300_000);
+
+        env.events().publish(
+            (Symbol::new(&env, "open_offer_applied"), engagement_id),
+            (applicant, pitch_hash),
+        );
     }
 
-    /// Issue #755: pull the escrow for an offer that was created with
-    /// `fund_on_accept`, at the moment the recruiter accepts it. Takes
-    /// `total_amount` from the company (or its pool when the offer was
-    /// created with `fund_from_pool`) and runs the max-amount and TVL-cap
-    /// checks. A panic reverts the acceptance, so the offer stays open. Does
-    /// nothing for an offer that is already funded.
-    pub(crate) fn fund_pending_offer(env: &Env, engagement: &Engagement, engagement_id: &String) {
-        let key = DataKey4::FundOnAccept(engagement_id.clone());
-        let from_pool: bool = match env.storage().persistent().get(&key) {
-            Some(from_pool) => from_pool,
-            None => return,
-        };
+    /// Company (or its co-signer) picks the applicant that claims an open
+    /// offer in application mode. The chosen recruiter is bound and the
+    /// engagement becomes `Active`, as `accept_engagement` does today; the
+    /// other applications and the allowlist are discarded.
+    ///
+    /// # Panics
+    /// - `"ContractPaused"` / `"EngagementPaused"`
+    /// - `"OpenOfferApplicationModeDisabled"` — application mode is off.
+    /// - `"EngagementNotOffered"` — the engagement is not in `Offered` status.
+    /// - `"NotOpenOffer"` — the engagement is not an open offer.
+    /// - `"unauthorized"` — caller is not the company or its co-signer.
+    /// - `"NoApplication"` — `recruiter` has not applied.
+    /// - `"RecruiterActiveLimitReached"` and the collision panics, as for
+    ///   `accept_engagement`.
+    ///
+    /// # Events
+    /// `("open_offer_claimed", engagement_id)` with the bound recruiter, then
+    /// `("engagement_accepted", engagement_id)` with the recruiter, plus the
+    /// `Offered → Active` status-change event.
+    pub fn select_applicant(env: Env, company: Address, engagement_id: String, recruiter: Address) {
+        Self::assert_not_paused(&env);
+        Self::assert_engagement_not_paused(&env, &engagement_id);
+        company.require_auth();
 
-        let amount = engagement.total_amount;
-        let max_amount = Self::get_effective_max_amount(env.clone(), engagement.token.clone());
-        if max_amount > 0 && amount > max_amount {
-            panic!("{}", ERR_AMOUNT_ABOVE_MAXIMUM);
+        if !Self::is_open_offer_application_mode(&env) {
+            panic!("OpenOfferApplicationModeDisabled");
+        }
+        let mut engagement = Self::get_engagement_internal(&env, &engagement_id);
+        if engagement.status != EngagementStatus::Offered {
+            panic!("EngagementNotOffered");
+        }
+        if !Self::is_authorized_company(&env, &company, &engagement.company) {
+            panic!("{}", ERR_UNAUTHORIZED);
+        }
+        if Self::eligible_recruiters_internal(&env, &engagement_id).is_none() {
+            panic!("NotOpenOffer");
+        }
+        let applications = Self::get_open_offer_applications(env.clone(), engagement_id.clone());
+        let mut applied = false;
+        for i in 0..applications.len() {
+            if applications.get(i).unwrap().applicant == recruiter {
+                applied = true;
+                break;
+            }
+        }
+        if !applied {
+            panic!("NoApplication");
         }
 
-        if from_pool {
-            Self::debit_company_pool(env, &engagement.company, &engagement.token, amount);
-            Self::mark_pool_funded(env, engagement_id);
-        } else {
-            token::Client::new(env, &engagement.token).transfer(
-                &engagement.company,
-                &env.current_contract_address(),
-                &amount,
-            );
-        }
-        // Enforces the per-token TVL cap at funding time (issue #679).
-        Self::adjust_escrow(env, engagement_id, &engagement.token, amount);
-        env.storage().persistent().remove(&key);
+        Self::bind_open_offer_recruiter(&env, &mut engagement, &engagement_id, &recruiter);
+        Self::activate_offered_engagement(&env, &mut engagement, &engagement_id, &company);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "open_offer_claimed"),
+                engagement_id.clone(),
+            ),
+            recruiter.clone(),
+        );
+        env.events().publish(
+            (Symbol::new(&env, "engagement_accepted"), engagement_id),
+            recruiter,
+        );
+    }
+
+    /// The applications an open offer has received, in arrival order. Empty
+    /// for an ordinary engagement, or once the offer has been claimed,
+    /// withdrawn or expired.
+    pub fn get_open_offer_applications(
+        env: Env,
+        engagement_id: String,
+    ) -> Vec<OpenOfferApplication> {
+        env.storage()
+            .persistent()
+            .get(&DataKey4::OpenOfferApplications(engagement_id))
+            .unwrap_or_else(|| Vec::new(&env))
     }
 
     // ----------------------------------------------------------
@@ -294,7 +438,13 @@ impl HireSettleContract {
     /// - `"CounterOfferMilestoneMismatch"` — `milestone_percents` does not
     ///   have one entry per milestone.
     /// - `"milestone percentages must sum to 100"`
+    /// - `"RetentionDaysZero"` / `"RetentionDaysTooLarge"` — a proposed
+    ///   retention window is zero or above the cap, as in `create_engagement`.
     /// - `"CounterOfferUnchanged"` — the terms equal the current ones.
+    ///
+    /// `retention_days` (issue #756), if given, proposes a window in days for
+    /// each `Retention` milestone, in order. A missing entry defaults to 30
+    /// days, as in `create_engagement`. Omit it to keep the current windows.
     ///
     /// # Events
     /// `("counter_offer_proposed", engagement_id)` with
@@ -305,6 +455,7 @@ impl HireSettleContract {
         engagement_id: String,
         total_amount: i128,
         milestone_percents: Vec<u32>,
+        retention_days: Option<Vec<u32>>,
     ) {
         Self::assert_not_paused(&env);
         Self::assert_engagement_not_paused(&env, &engagement_id);
@@ -350,6 +501,35 @@ impl HireSettleContract {
         if percent_sum != 100 {
             panic!("milestone percentages must sum to 100");
         }
+
+        if let Some(days) = &retention_days {
+            for i in 0..days.len() {
+                let d = days.get(i).unwrap();
+                if d == 0 {
+                    panic!("RetentionDaysZero");
+                }
+                if d > DEFAULT_MAX_RETENTION_DAYS {
+                    panic!("RetentionDaysTooLarge");
+                }
+            }
+            // Compare each window with the one the engagement was created with.
+            let lpd = Self::get_ledgers_per_day_internal(&env);
+            let mut retention_index: u32 = 0;
+            for i in 0..engagement.milestones.len() {
+                let m = engagement.milestones.get(i).unwrap();
+                if m.kind == MilestoneKind::Retention {
+                    let proposed = days.get(retention_index).unwrap_or(30);
+                    let current = m
+                        .valid_after_ledger
+                        .saturating_sub(engagement.created_at_ledger)
+                        / lpd;
+                    if proposed != current {
+                        unchanged = false;
+                    }
+                    retention_index += 1;
+                }
+            }
+        }
         if unchanged {
             panic!("CounterOfferUnchanged");
         }
@@ -359,6 +539,7 @@ impl HireSettleContract {
             recruiter: bound.clone(),
             total_amount,
             milestone_percents: milestone_percents.clone(),
+            retention_days,
             proposed_at_ledger: env.ledger().sequence(),
         };
         env.storage().persistent().set(&key, &counter);
@@ -377,7 +558,8 @@ impl HireSettleContract {
     /// increase is pulled from the caller (from the company pool for a
     /// pool-funded engagement), or the decrease is returned to the company
     /// (to its pool for a pool-funded engagement). The new milestone
-    /// percentages are applied, and the engagement becomes `Active` with the
+    /// percentages are applied, any countered retention windows restart from
+    /// this ledger, and the engagement becomes `Active` with the
     /// counter's recruiter bound, since the recruiter already agreed to
     /// these terms.
     ///
@@ -456,8 +638,26 @@ impl HireSettleContract {
             engagement.milestones.set(i, m);
         }
 
-        // Issue #755: an unfunded offer is escrowed at its new total.
-        Self::fund_pending_offer(&env, &engagement, &engagement_id);
+        // Issue #756: the retention windows start now, as the engagement does,
+        // so each unlock is measured from acceptance with the countered days.
+        if let Some(days) = &counter.retention_days {
+            let current_ledger = env.ledger().sequence();
+            let lpd = Self::get_ledgers_per_day_internal(&env);
+            let mut retention_index: u32 = 0;
+            for i in 0..engagement.milestones.len() {
+                let mut m = engagement.milestones.get(i).unwrap();
+                if m.kind == MilestoneKind::Retention {
+                    let window = days.get(retention_index).unwrap_or(30);
+                    retention_index += 1;
+                    m.valid_after_ledger = current_ledger + (window * lpd);
+                    env.storage().persistent().set(
+                        &DataKey3::RetentionStartedAt(engagement_id.clone(), i),
+                        &current_ledger,
+                    );
+                    engagement.milestones.set(i, m);
+                }
+            }
+        }
 
         let snapshot_key = DataKey2::FeeTierSnapshot(engagement_id.clone());
         if env.storage().persistent().has(&snapshot_key) {

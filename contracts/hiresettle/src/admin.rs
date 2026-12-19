@@ -644,6 +644,36 @@ impl HireSettleContract {
             .unwrap_or(0u32)
     }
 
+    /// Admin caps the candidate referrer share, in basis points, that an
+    /// engagement may grant at creation (issue #752). `0` (the default)
+    /// disables candidate referrers.
+    ///
+    /// # Panics
+    /// - `"InvalidCandidateReferralBps"` — `bps` exceeds 10 000.
+    ///
+    /// # Events
+    /// `("max_candidate_referral_set",)` with `bps`.
+    pub fn set_max_candidate_referral_bps(env: Env, admin: Address, bps: u32) {
+        Self::assert_not_paused(&env);
+        Self::assert_admin(&env, &admin);
+        if bps > FULL_SPLIT_BPS {
+            panic!("InvalidCandidateReferralBps");
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::Config(ConfigKey::MaxCandidateReferralBps), &bps);
+        env.events()
+            .publish((Symbol::new(&env, "max_candidate_referral_set"),), bps);
+    }
+
+    /// Return the maximum candidate referral share in basis points (default 0).
+    pub fn get_max_candidate_referral_bps(env: Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Config(ConfigKey::MaxCandidateReferralBps))
+            .unwrap_or(0u32)
+    }
+
     /// Return the discount, in basis points, currently applied for a given
     /// referrer (issue #312): the admin-configured discount if `referrer` is
     /// on the recognised referral list, or 0 if it is not (or the list is

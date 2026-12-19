@@ -30,6 +30,32 @@ pub struct PaymentPlanParams {
     pub config: EngagementConfig,
 }
 
+/// Issue #748: bundled arguments for `create_salary_engagement`, keeping the
+/// contract function within Soroban's 10-parameter limit.
+#[contracttype]
+#[derive(Clone)]
+pub struct SalaryEngagementParams {
+    pub token: Address,
+    pub fee_bps: u32,
+    pub salary_commitment: BytesN<32>,
+    pub escrow_estimate: i128,
+    pub job_title: String,
+    pub milestones: Vec<Milestone>,
+    pub retention_days: Vec<u32>,
+    pub config: EngagementConfig,
+}
+
+/// Issue #748: hidden fee terms of a salary-percentage engagement. The fee is
+/// `salary * fee_bps / 10_000`, where `salary` is revealed (with its salt) when
+/// the Placement milestone is confirmed and checked against `commitment`.
+#[contracttype]
+#[derive(Clone)]
+pub struct SalaryTerms {
+    pub fee_bps: u32,
+    pub commitment: BytesN<32>,
+    pub revealed: bool,
+}
+
 /// A payment and workflow checkpoint belonging to an [`Engagement`]'s `milestones`.
 #[contracttype]
 #[derive(Clone)]
@@ -149,6 +175,9 @@ pub struct Engagement {
     pub withholding_address: Option<Address>,
     /// Withholding rate in basis points (issue #670).
     pub withholding_bps: u32,
+    /// Optional department the escrow is charged against (issue #782). Its
+    /// live escrow is capped by `set_department_budget`. `None` = no department.
+    pub department: Option<String>,
 }
 /// A lightweight read-only view of an engagement, suitable for list/dashboard APIs.
 ///
@@ -463,12 +492,18 @@ pub struct EngagementConfig {
     /// retention milestone's earliest unlock when set. `None` keeps today's
     /// behaviour.
     pub end_ledger: Option<u32>,
-    /// Optional registered placement oracle (issue #667), e.g. an HRIS
-    /// integration, allowed to confirm this engagement's `Placement`
-    /// milestones via `oracle_confirm_milestone`. Must be in the admin
-    /// registry at creation. The company keeps its manual confirm and
-    /// dispute rights. `None` keeps manual-only confirmation.
-    pub placement_oracle: Option<Address>,
+    /// Registered placement oracles (issue #667, #787), e.g. HRIS
+    /// integrations, allowed to confirm this engagement's `Placement`
+    /// milestones via `oracle_confirm_milestone`. All must be in the admin
+    /// registry at creation, be distinct, and sit off the recruiter side.
+    /// The company keeps its manual confirm and dispute rights. Empty keeps
+    /// manual-only confirmation.
+    pub placement_oracles: Vec<Address>,
+    /// Distinct oracle votes needed to confirm a `Placement` milestone
+    /// (issue #787). Must be `0` when `placement_oracles` is empty, otherwise
+    /// between `1` and `placement_oracles.len()`. A quorum of `1` confirms on
+    /// the first vote.
+    pub oracle_quorum: u32,
     /// Optional ATS / job-board identifier (issue #572), at most 64
     /// characters and unique per company. Looked up with
     /// `get_engagement_by_external_ref`.
@@ -481,6 +516,11 @@ pub struct EngagementConfig {
     pub withholding_address: Option<Address>,
     /// Withholding rate in basis points (issue #670).
     pub withholding_bps: u32,
+    /// Optional candidate referrer `(address, bps)` (issue #752). `bps` is the
+    /// share of the recruiter's net payout, after platform fee and withholding,
+    /// paid to the referrer on each Placement payout. Capped by the admin's
+    /// `set_max_candidate_referral_bps`. `None` pays no referrer.
+    pub candidate_referrer: Option<(Address, u32)>,
 }
 /// Vesting record for a streamed milestone payout (issue #466), stored under
 /// `DataKey::StreamedPayout(engagement_id, milestone_index)`.
@@ -536,6 +576,33 @@ pub struct ArbiterStats {
     /// Disputes on which this address was recused by `enforce_vote_deadline`
     /// for not voting before the vote deadline (issue #560).
     pub missed_vote_deadlines: u32,
+    /// Binary votes on settled disputes that were scored for accuracy
+    /// (issue #772). Votes still pending a verdict are not counted.
+    pub votes_scored: u32,
+    /// Scored votes that matched the dispute's majority (issue #772).
+    pub votes_with_majority: u32,
+    /// Scored votes that backed the original majority of an escalated dispute
+    /// which the escalation then overturned (issue #772).
+    pub votes_overturned: u32,
+}
+
+/// An arbiter's vote-accuracy summary (issue #772). Basis points are out of
+/// 10 000 of `votes_scored`, and `0` while nothing has been scored.
+#[contracttype]
+#[derive(Clone)]
+pub struct ArbiterAccuracy {
+    /// Binary votes cast, including those on disputes not yet settled.
+    pub votes_cast: u32,
+    /// Binary votes on settled disputes that were scored.
+    pub votes_scored: u32,
+    /// Scored votes that matched the dispute's majority.
+    pub votes_with_majority: u32,
+    /// Scored votes overturned by escalation.
+    pub votes_overturned: u32,
+    /// `votes_with_majority` as basis points of `votes_scored`.
+    pub majority_bps: u32,
+    /// `votes_overturned` as basis points of `votes_scored`.
+    pub overturned_bps: u32,
 }
 /// A recruiter's public reply to a rating (issue #685).
 #[contracttype]
@@ -567,6 +634,17 @@ pub struct RatingSummary {
     /// Sum of every star rating (1–5) received.
     pub total_stars: u64,
     /// Number of ratings received; always ≥ 1 once a summary exists.
+    pub rating_count: u32,
+}
+/// Aggregate reputation of an agency's current members (issue #783).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgencyStats {
+    /// Number of recruiters currently in the agency.
+    pub member_count: u32,
+    /// Sum of `total_stars` over every member's rating summary.
+    pub total_stars: u64,
+    /// Sum of `rating_count` over every member's rating summary.
     pub rating_count: u32,
 }
 /// Recency-weighted rating totals (issue #596), in `WEIGHTED_RATING_SCALE`
@@ -780,8 +858,9 @@ pub struct TimelineEntry {
     /// Ledger at which the event happened.
     pub ledger: u32,
     /// Position of the event in its own history, for fetching full detail:
-    /// the index into `get_split_amendment_log`, `get_dispute_history` or
-    /// `get_status_history`, or the `replacement_index` for
+    /// the index into `get_split_amendment_log`, `get_dispute_history`,
+    /// `get_status_history` or `get_engagement_notes`, or the
+    /// `replacement_index` for
     /// `get_replacement_reason` / `get_replacement_record`.
     pub source_index: u32,
 }
@@ -858,11 +937,13 @@ pub struct ConflictDeclaration {
 
 /// Evidence hashes attached by the two parties while a dispute's evidence
 /// window is open (issue #657). `None` means that side has not attached one.
+/// `candidate_hash` is the engagement candidate's evidence (issue #774).
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisputeEvidence {
     pub company_hash: Option<String>,
     pub recruiter_hash: Option<String>,
+    pub candidate_hash: Option<String>,
 }
 
 /// Rolling-window outflow accumulator backing the per-token circuit breaker
@@ -1056,8 +1137,25 @@ pub struct CounterOffer {
     pub total_amount: i128,
     /// Proposed `payment_percent` per milestone, by index; sums to 100.
     pub milestone_percents: Vec<u32>,
+    /// Proposed retention window in days, one per `Retention` milestone, if
+    /// the counter changes them. `None` keeps the current windows.
+    pub retention_days: Option<Vec<u32>>,
     /// Ledger at which the counter was made.
     pub proposed_at_ledger: u32,
+}
+
+/// A recruiter's application to an open offer (issue #757), returned by
+/// `get_open_offer_applications`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenOfferApplication {
+    /// Eligible recruiter the application is for (the co-signer's recruiter
+    /// when the co-signer applied).
+    pub applicant: Address,
+    /// Hash of the recruiter's pitch, stored off-chain.
+    pub pitch_hash: String,
+    /// Ledger at which the application was made.
+    pub applied_at_ledger: u32,
 }
 
 /// Pending mutual settlement of a disputed milestone (issue #564), stored
@@ -1133,6 +1231,21 @@ pub struct MilestoneReceipt {
     /// Optional note hash (e.g. an IPFS CID) the company attached, recording
     /// why or with what caveats it confirmed (issue #665).
     pub note_hash: Option<String>,
+    /// Gross performance bonus paid with the confirmation, before the platform
+    /// fee and withholding; `0` when none was paid (issue #777).
+    pub bonus: i128,
+}
+
+/// One entry of `get_engagement_notes` (issue #778).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngagementNote {
+    /// Address that added the note.
+    pub author: Address,
+    /// Hash of the off-chain note (e.g. an IPFS CID).
+    pub note_hash: String,
+    /// Ledger at which the note was added.
+    pub ledger: u32,
 }
 
 /// One entry of `get_proof_history` (issue #666).
@@ -1234,6 +1347,9 @@ pub struct PayoutBreakdown {
     pub gross: i128,
     pub platform_fee: i128,
     pub withholding: i128,
+    /// Candidate referrer share carved out of the net (issue #752). Quoted as
+    /// a Placement payout; Retention and Retainer payouts never pay it.
+    pub candidate_referral: i128,
     pub net: i128,
     pub total_bps: u32,
 }
