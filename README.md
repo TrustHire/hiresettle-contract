@@ -1798,6 +1798,66 @@ In both cases the function signature is identical; only the authenticated caller
 changes. Integrators adding a cosigner do not need new entry points — they simply
 route the existing call through the cosigner's key.
 
+## Candidate Ownership and Duplicate Detection
+
+Two independent mechanisms stop one candidate from being introduced to the same company twice. They use different commitment types, so keep them apart:
+
+| Mechanism | Stored under | Commitment type | Window setter (admin) | Panic |
+|-----------|--------------|-----------------|-----------------------|-------|
+| Ownership (#675) | `DataKey4::CandidateOwner(company, commitment)` | `String` | `set_candidate_ownership_window` | `CandidateOwned` |
+| Duplicate detection (#573) | `DataKey3::CandidatePlacement(company, commitment)` | `BytesN<32>` | `set_candidate_duplicate_window` | `DuplicateCandidate` |
+
+Both windows default to `0`, which disables the check. The company hashes the candidate identity off-chain; no plaintext identifier is stored on-chain.
+
+### Ownership window
+
+The first recruiter to register a `(company, commitment)` pair owns that introduction for the configured window.
+
+```bash
+# Admin: ownership lasts 17280 ledgers (about one day at ~5 s per ledger)
+stellar contract invoke --id <CONTRACT_ID> --source admin --network testnet \
+  -- set_candidate_ownership_window --admin <ADMIN_ADDRESS> --ledgers 17280
+
+# Recruiter who runs the engagement registers the commitment
+stellar contract invoke --id <CONTRACT_ID> --source recruiter --network testnet \
+  -- register_candidate_commitment \
+  --recruiter <RECRUITER_ADDRESS> \
+  --engagement_id "ENG-TEST-001" \
+  --commitment "candidate-commitment-hash"
+```
+
+- `set_candidate_ownership_window(admin, ledgers: u32)` (`candidate_ownership.rs`) is admin-only. It emits `candidate_ownership_window_set`. `get_candidate_ownership_window() -> u32` returns the value, default `0`.
+- `register_candidate_commitment(recruiter, engagement_id: String, commitment: String)` (`candidate_ownership.rs`) requires the recruiter's auth and panics `"unauthorized"` unless `recruiter` is the recruiter of `engagement_id`. While the window is open and another recruiter owns the pair, it panics `"CandidateOwned"`. Once the window has elapsed, registering again transfers ownership to the new recruiter. The current owner re-registering refreshes `registered_at_ledger`. When the window is `0`, nothing is recorded and no panic is raised.
+- `get_candidate_owner(company: Address, commitment: String) -> Option<CandidateOwner>` returns `None` when the window is `0`, when the window has elapsed, when ownership was cleared, or when nothing was registered.
+- `CandidateOwner` (`types.rs`) has three fields: `recruiter: Address`, `engagement_id: String`, and `registered_at_ledger: u32`. Ownership expires at `registered_at_ledger + window`.
+
+**Cancellation clears ownership.** `clear_candidate_ownership` (`candidate_ownership.rs`) removes the owner record only when its `engagement_id` matches the engagement being ended. It runs from `cancel_engagement_internal` (reached by `cancel_engagement` and `cancel_engagement_with_reason`), `accept_cancellation`, `withdraw_offer`, `close_engagement_at_end` and `emergency_exit`. The engagement's commitment is looked up through `CandidateCommitmentIndex`, which is written only while the ownership window is above `0`.
+
+### Duplicate-candidate window
+
+`submit_proof_with_candidate(recruiter, engagement_id, milestone_index, proof_hash, candidate_commitment: BytesN<32>)` (`milestones.rs`) submits a Placement proof and records the candidate hash against the company.
+
+```bash
+stellar contract invoke --id <CONTRACT_ID> --source recruiter --network testnet \
+  -- submit_proof_with_candidate \
+  --recruiter <RECRUITER_ADDRESS> \
+  --engagement_id "ENG-TEST-001" \
+  --milestone_index 0 \
+  --proof_hash "ipfs://placement-proof" \
+  --candidate_commitment "<64_HEX_CHARS_SHA256>"
+```
+
+- The milestone at `milestone_index` must be of kind `Placement`, or the call panics `"CandidateCommitmentRequiresPlacement"`. An empty `proof_hash` panics `"InvalidProofHash"`. A `proof_hash` longer than the configured maximum panics `"ProofHashTooLong"`.
+- When the window is above `0` and the same company last placed this commitment at ledger `placed_at` with `current_ledger - placed_at <= window`, the call panics `"DuplicateCandidate"`. The check runs before the proof is stored.
+- On success the contract stores `CandidateCommitment(engagement_id, milestone_index)` and `CandidatePlacement(company, candidate_commitment) = (engagement_id, current_ledger)`. A later accepted placement overwrites the earlier record.
+- `set_candidate_duplicate_window(admin, window_ledgers: u32)` (`milestones.rs`) is admin-only and emits `candidate_duplicate_window_set`. `set_duplicate_candidate_window` is an alias with the same arguments. `0` disables the check while commitments are still recorded.
+- `get_candidate_duplicate_window() -> u32` and its alias `get_duplicate_candidate_window() -> u32` return the window, default `0`.
+- `get_candidate_placement(company: Address, commitment: BytesN<32>) -> Option<(String, u32)>` (`queries.rs`) returns the `(engagement_id, ledger)` pair stored by the last placement.
+
+`CandidatePlacement` is a `DataKey3` variant that holds a `(String, u32)` tuple. It is not a struct.
+
+---
+
 ## Public Function Reference
 
 ### Which write function do I call?
