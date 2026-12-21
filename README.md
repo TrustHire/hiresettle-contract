@@ -1858,6 +1858,82 @@ stellar contract invoke --id <CONTRACT_ID> --source recruiter --network testnet 
 
 ---
 
+## Escrow Safety Limits
+
+Five admin-controlled limits bound how much value can enter, sit in, or leave escrow. They are checked in the same places the funds move: engagement creation and top-up (amount caps), `adjust_escrow` in `helpers.rs` (TVL cap and outflow breaker), and the token allowlist (token lifecycle). All setters are admin-only and panic `"unauthorized"` for any other caller.
+
+| Limit | Setter | Getter | Enforced when |
+|-------|--------|--------|---------------|
+| Max engagement amount | `set_max_amount` / `set_token_max_amount` | `get_max_amount` / `get_token_max_amount` / `get_effective_max_amount` | `create_engagement`, `top_up_escrow` |
+| Per-token TVL cap | `set_token_tvl_cap` | `get_token_tvl_cap`, `get_token_tvl` | Any funding that raises a token's TVL |
+| Per-token outflow limit | `set_token_outflow_limit` | `get_token_outflow_limit`, `get_circuit_breaker_state` | Any transfer out of escrow |
+| Token lifecycle | `deprecate_token`, `add_allowed_token`, `remove_allowed_token` | `get_token_status` | Engagement creation and top-up |
+
+### Maximum engagement amount
+
+- `set_max_amount(admin, amount: i128)` (`admin.rs`) sets the admin-wide maximum in the token's smallest unit. `0` means unlimited. A positive value below the admin-wide minimum (`get_min_amount`) panics `"InvalidMaxAmount"`.
+- `set_token_max_amount(admin, token, amount: i128)` (`admin.rs`) sets a per-token override. A value `<= 0`, or one below the token's effective minimum (`get_effective_min_amount`), panics `"InvalidMaxAmount"`.
+- `remove_token_max_amount(admin, token)` removes the override so the token falls back to the admin-wide value.
+- `get_token_max_amount(token) -> Option<i128>` returns the override, or `None`.
+- `get_effective_max_amount(token) -> i128` (`queries.rs`) returns the override if one exists, otherwise `get_max_amount()`. This is the ceiling that is enforced. `0` means unlimited.
+
+Both `create_engagement` and `top_up_escrow(company, engagement_id, amount: i128)` (`engagement.rs`) panic `"AmountAboveMaximum"` when the amount exceeds a non-zero effective maximum.
+
+```bash
+# Admin: cap this token at 10,000 whole units (7 decimals) for this token only
+stellar contract invoke --id <CONTRACT_ID> --source admin --network testnet \
+  -- set_token_max_amount --admin <ADMIN_ADDRESS> \
+  --token <TOKEN_ADDRESS> --amount 100000000000
+```
+
+### TVL cap
+
+`set_token_tvl_cap(admin, token, cap: i128)` (`admin.rs`) sets the most escrow the contract may hold for `token`. A `cap <= 0` panics `"InvalidTvlCap"`.
+
+- `adjust_escrow` (`helpers.rs`) checks every positive delta. If `get_token_tvl(token) + delta` would be greater than the cap, the call panics `"TokenTvlCapExceeded"`. Payouts and refunds, which are negative deltas, are never blocked by the cap.
+- `get_token_tvl_cap(token) -> Option<i128>` returns the cap, and `get_token_tvl(token) -> i128` returns the running total.
+- No function removes a cap. A cap is replaced by calling `set_token_tvl_cap` again with a new value.
+
+### Outflow circuit breaker
+
+`set_token_outflow_limit(admin, token, limit: i128)` (`admin.rs`) sets the rolling outflow limit in stroops for `token`. A `limit <= 0` panics `"InvalidOutflowLimit"`. If the setter is cosigner-gated, the call is deferred to the proposal and accept flow and returns without writing.
+
+How the breaker works (`enforce_outflow_limit` in `helpers.rs`):
+
+1. Every negative `adjust_escrow` delta, meaning every transfer out of escrow, is measured. A limit of `0` disables the breaker.
+2. The window is `DEFAULT_CIRCUIT_BREAKER_WINDOW_LEDGERS` = 17,280 ledgers. It is a fixed constant and cannot be configured.
+3. When a new outflow arrives at or after `window_start_ledger + 17280`, the window opens at the current ledger and `window_outflow` resets to `0`.
+4. If `window_outflow + amount` would exceed the limit, the breaker trips. It sets `tripped = true`, emits `circuit_breaker_tripped` with `(limit, projected)`, and panics `"CircuitBreaker"`.
+5. After the breaker has tripped, every later outflow for that token panics `"CircuitBreaker"`.
+
+**Reset behaviour.** The rolling window resets its counter on a new outflow after the 17,280-ledger window has passed. The `tripped` flag does not reset. No function in the contract clears it, so a token that has tripped stays blocked for outflows until the contract's storage is changed by other means. The breaker does not pause the token or the contract. It only blocks outflows for that token.
+
+`get_circuit_breaker_state(token) -> CircuitBreakerState` (`queries.rs`) returns the stored state. If none has been written, it returns `window_start_ledger` set to the current ledger, `window_outflow: 0` and `tripped: false`. `CircuitBreakerState` (`types.rs`) has three fields: `window_start_ledger: u32`, `window_outflow: i128` and `tripped: bool`.
+
+### Token lifecycle and top-up grace period
+
+`TokenStatus` (`enums.rs`) has three variants. `get_token_status(token)` returns the stored value, and a token with no stored status reads as `Allowed`.
+
+| Variant | Meaning |
+|---------|---------|
+| `Allowed` | Accepts new engagements and top-ups |
+| `Deprecated(sunset_ledger: u32)` | New engagements are blocked immediately. Top-ups are blocked once the ledger is after `sunset_ledger`. |
+| `Removed` | Set by `remove_allowed_token`. New engagements and top-ups panic `"TokenNotAllowed"`. |
+
+- `deprecate_token(admin, token, sunset_ledger: u32)` (`admin.rs`) sets `Deprecated(sunset_ledger)` and emits `token_deprecated`. Any engagement creation with that token panics `"TokenDeprecated"`.
+- Top-ups are still accepted while the ledger is at or before `sunset_ledger`. After that they panic `"TokenDeprecated"`.
+- The status is checked only by engagement creation and top-up. Existing engagements keep settling normally.
+- `add_allowed_token(admin, token)` sets the status back to `Allowed`. `remove_allowed_token(admin, token)` sets it to `Removed`.
+
+```bash
+# Admin: stop new engagements in this token now; top-ups stop after ledger 60000000
+stellar contract invoke --id <CONTRACT_ID> --source admin --network testnet \
+  -- deprecate_token --admin <ADMIN_ADDRESS> \
+  --token <TOKEN_ADDRESS> --sunset_ledger 60000000
+```
+
+---
+
 ## Public Function Reference
 
 ### Which write function do I call?
