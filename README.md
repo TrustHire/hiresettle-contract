@@ -1934,6 +1934,98 @@ stellar contract invoke --id <CONTRACT_ID> --source admin --network testnet \
 
 ---
 
+## Commit-Reveal Voting and the Dispute Evidence Window
+
+A dispute runs through a fixed sequence of phases, measured in ledgers from the ledger where `raise_dispute` stored `DisputeRaisedAt`. Let `E` be `get_evidence_window()` and `C` be `get_commit_phase_ledgers()`:
+
+```mermaid
+flowchart LR
+    R["raise_dispute<br/>ledger = raised_at"] --> EV["Evidence window<br/>attach_dispute_evidence<br/>while ledger < raised_at + E"]
+    EV --> CM["Commit phase<br/>commit_vote<br/>ledger in [raised_at + E, raised_at + C]"]
+    CM --> RV["Reveal phase<br/>reveal_vote<br/>ledger > raised_at + C and >= raised_at + E"]
+    RV --> RS["Resolution<br/>a reveal brings one side to quorum"]
+```
+
+Commit and reveal both panic `"EvidenceWindowOpen"` until the evidence window has closed. If `E > C`, the commit phase is empty, and `commit_vote` can never succeed. Keep `E <= C`. The default for `E` is `0`, which means arbiters can vote immediately. The default for `C` is 60 ledgers.
+
+If a mediator was set with a mediation period, commit and reveal also panic `"MediationInProgress"` until that period ends (see `get_engagement_mediation`).
+
+### Enabling commit-reveal voting
+
+Commit-reveal is a global switch. It is off by default, and `is_commit_reveal_voting_enabled() -> bool` reads it.
+
+- `set_commit_reveal_voting(admin, enabled: bool)` (`disputes.rs`) sets the switch and emits `commit_reveal_voting_set`.
+- While it is on, `cast_arbiter_vote` panics `"CommitRevealRequired"` and `cast_arbiter_split_vote` panics `"CommitRevealSplitUnsupported"`. Binary votes must go through `commit_vote` and `reveal_vote`.
+- `set_commit_phase_ledgers(admin, ledgers: u32)` (`disputes.rs`) sets the length of the commit phase. A value of `0` panics `"InvalidCommitPhaseLedgers"`, because an instant commit phase cannot hide votes. `get_commit_phase_ledgers() -> u32` returns the value, default `60`.
+
+```bash
+stellar contract invoke --id <CONTRACT_ID> --source admin --network testnet \
+  -- set_commit_reveal_voting --admin <ADMIN_ADDRESS> --enabled true
+
+stellar contract invoke --id <CONTRACT_ID> --source admin --network testnet \
+  -- set_commit_phase_ledgers --admin <ADMIN_ADDRESS> --ledgers 120
+```
+
+### Commit and reveal
+
+`hash_vote_commitment(vote: bool, salt: BytesN<32>) -> BytesN<32>` (`disputes.rs`) computes `sha256(vote_byte || salt)`, where `vote_byte` is `0x01` for `true` and `0x00` for `false`. The arbiter keeps `salt` secret until the reveal.
+
+```bash
+stellar contract invoke --id <CONTRACT_ID> --network testnet \
+  -- hash_vote_commitment --vote true --salt "<32_BYTE_HEX_SALT>"
+```
+
+**`commit_vote(arbiter, engagement_id, milestone_index: u32, commitment: BytesN<32>)`** (`disputes.rs`) stores the hash and reveals nothing. It requires the arbiter's auth and panics as follows:
+
+- `"CommitRevealDisabled"`: the switch is off.
+- `"unauthorized"`: the caller is neither an arbiter nor an arbiter's delegate.
+- `"engagement is not active"`, or `"milestone is not in disputed status"`.
+- `"EvidenceWindowOpen"`: the evidence window has not closed.
+- `"ArbiterRecused"`, or `"MixedVoteModes"` when a split vote already exists for this dispute.
+- `"no dispute in progress"`: no `DisputeRaisedAt` is recorded.
+- `"CommitPhaseClosed"`: the ledger is after `raised_at + C`.
+- `"AlreadyCommitted"`: this arbiter has already committed for this milestone.
+
+**`reveal_vote(arbiter, engagement_id, milestone_index: u32, vote: bool, salt: BytesN<32>, rationale_hash: Option<String>)`** (`disputes.rs`) opens the commitment and counts the vote. Reveals are accepted only after the commit phase has closed. It panics as follows:
+
+- `"CommitRevealDisabled"`, `"engagement is not active"`, `"milestone is not in disputed status"`, `"EvidenceWindowOpen"`, `"ArbiterRecused"` and `"no dispute in progress"`, as in `commit_vote`.
+- `"RevealPhaseNotOpen"`: the ledger is at or before `raised_at + C`.
+- `"NoVoteCommitted"`: the arbiter never committed.
+- `"AlreadyRevealed"`: this commitment has already been revealed.
+- `"InvalidVoteReveal"`: the recomputed `sha256(vote || salt)` does not match the stored commitment.
+- `"duplicate vote"`: the arbiter already has a counted vote for this milestone.
+
+A successful reveal adds the vote to the tally. `rationale_hash` is stored with the vote. If it is `None`, an empty string is stored. When the approve weight reaches quorum, the recruiter is paid and the dispute resolves. When the reject weight passes `total_weight - quorum`, the dispute resolves in the company's favour. Commitments that are never revealed count as no vote.
+
+```bash
+# Commit phase
+stellar contract invoke --id <CONTRACT_ID> --source arbiter --network testnet \
+  -- commit_vote --arbiter <ARBITER_ADDRESS> --engagement_id "ENG-TEST-001" \
+  --milestone_index 0 --commitment "<32_BYTE_HEX_COMMITMENT>"
+
+# Reveal phase, after the commit phase has closed
+stellar contract invoke --id <CONTRACT_ID> --source arbiter --network testnet \
+  -- reveal_vote --arbiter <ARBITER_ADDRESS> --engagement_id "ENG-TEST-001" \
+  --milestone_index 0 --vote true --salt "<32_BYTE_HEX_SALT>"
+```
+
+### Dispute evidence window
+
+Before the arbiters vote, both sides can attach evidence hashes such as an IPFS CID.
+
+- `set_evidence_window(admin, ledgers: u32)` (`disputes.rs`) sets `E`. It emits `evidence_window_set`. `get_evidence_window() -> u32` returns the value, default `0`.
+- `attach_dispute_evidence(party, engagement_id, milestone_index: u32, evidence_hash: String)` (`disputes.rs`) is allowed while the ledger is below `raised_at + E`. The party must be the company, a registered disputer, or the recruiter. The company side (including a registered disputer) writes `company_hash`. The recruiter side writes `recruiter_hash`. Each side keeps one hash per dispute, and a later call replaces the earlier one. Other callers panic `"unauthorized"`. An empty hash panics `"InvalidEvidenceHash"`. A hash longer than the maximum proof-hash length panics `"EvidenceHashTooLong"`. Attaching after the window panics `"EvidenceWindowClosed"`. Attaching to a milestone that is not disputed panics `"milestone is not in disputed status"`.
+- `attach_candidate_evidence(candidate, engagement_id, milestone_index: u32, evidence_hash: String)` (`disputes.rs`) is the candidate's slot. Only the candidate configured on the engagement can call it. Otherwise it panics `"NoCandidateConfigured"` (no candidate set) or `"unauthorized"` (wrong caller). It follows the same window and hash rules.
+- `get_dispute_evidence(engagement_id, milestone_index: u32) -> Option<DisputeEvidence>` (`disputes.rs`) returns the stored hashes. `DisputeEvidence` (`types.rs`) has three fields: `company_hash: Option<String>`, `recruiter_hash: Option<String>` and `candidate_hash: Option<String>`.
+
+```bash
+stellar contract invoke --id <CONTRACT_ID> --source company --network testnet \
+  -- attach_dispute_evidence --party <COMPANY_ADDRESS> --engagement_id "ENG-TEST-001" \
+  --milestone_index 0 --evidence_hash "ipfs://<CID>"
+```
+
+---
+
 ## Public Function Reference
 
 ### Which write function do I call?
