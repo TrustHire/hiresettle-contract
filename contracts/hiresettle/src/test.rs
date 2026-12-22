@@ -18081,3 +18081,203 @@ fn test_salary_engagement_cannot_pay_before_reveal() {
     client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://QmPlaced"));
     client.confirm_milestone(&company, &eng_id, &0);
 }
+
+// ============================================================
+// ISSUE #837 — ENGAGEMENT INSURANCE
+// ============================================================
+
+/// Engagement on `company` with insurance opted in at creation.
+fn create_insured_engagement(
+    env: &Env,
+    client: &HireSettleContractClient,
+    token_id: &Address,
+    company: &Address,
+    recruiter: &Address,
+    arbiter: &Address,
+    id: &str,
+) -> String {
+    let mut config = default_config(env);
+    config.insured = true;
+    let engagement_id = String::from_str(env, id);
+    client.create_engagement(
+        &engagement_id,
+        company,
+        recruiter,
+        &ArbiterSetup {
+            arbiters: vec![env, arbiter.clone()],
+            quorum: 1,
+            weights: None,
+        },
+        token_id,
+        &1_000_000_000,
+        &String::from_str(env, "Senior Engineer"),
+        &build_milestones(env),
+        &vec![env, 30u32, 90u32],
+        &config,
+    );
+    engagement_id
+}
+
+#[test]
+fn test_insurance_premium_collected_only_on_insured_payouts() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    let treasury = Address::generate(&env);
+    client.set_platform_fee(&company, &500, &treasury); // 5% of the gross payout
+    client.set_insurance_config(&company, &1_000, &10_000); // 10% premium, 1x claim cap
+
+    let plain_id = String::from_str(&env, "INS-PLAIN");
+    create_standard_engagement(
+        &env,
+        &client,
+        &token_id,
+        &company,
+        &recruiter,
+        &arbiter,
+        "INS-PLAIN",
+    );
+    let insured_id = create_insured_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "INS-ON",
+    );
+
+    // Premium quotes: zero for the uninsured engagement, 10% of gross when insured.
+    assert_eq!(
+        client.get_insurance_premium_quote(&plain_id, &300_000_000),
+        0
+    );
+    assert_eq!(
+        client.get_insurance_premium_quote(&insured_id, &300_000_000),
+        30_000_000
+    );
+
+    // Uninsured payout of 300_000_000: fee 15_000_000, no premium.
+    client.submit_proof(
+        &recruiter,
+        &plain_id,
+        &0,
+        &String::from_str(&env, "ipfs://plain"),
+    );
+    client.confirm_milestone(&company, &plain_id, &0);
+    assert_eq!(client.get_insurance_pool_balance(&token_id), 0);
+    assert_eq!(client.get_engagement_insurance_premium(&plain_id), 0);
+    assert_eq!(token_client.balance(&treasury), 15_000_000);
+    assert_eq!(token_client.balance(&recruiter), 285_000_000);
+
+    // Insured payout of the same gross: the fee is still 5% of gross (15_000_000),
+    // so the premium sits outside the fee base. Premium 30_000_000 goes to the pool.
+    client.submit_proof(
+        &recruiter,
+        &insured_id,
+        &0,
+        &String::from_str(&env, "ipfs://insured"),
+    );
+    client.batch_confirm_milestones(&company, &insured_id, &vec![&env, 0u32]);
+    assert!(has_event(&env, "insurance_premium_collected"));
+    assert_eq!(client.get_insurance_pool_balance(&token_id), 30_000_000);
+    assert_eq!(
+        client.get_engagement_insurance_premium(&insured_id),
+        30_000_000
+    );
+    assert_eq!(token_client.balance(&treasury), 30_000_000);
+    assert_eq!(token_client.balance(&recruiter), 285_000_000 + 255_000_000);
+}
+
+#[test]
+fn test_insurance_pool_grows_per_token_and_is_debited_by_claims() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    client.set_insurance_config(&company, &1_000, &10_000);
+
+    let second_token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    token::StellarAssetClient::new(&env, &second_token).mint(&company, &500_000_000_000);
+
+    let first = create_insured_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "POOL-A",
+    );
+    let second = create_insured_engagement(
+        &env,
+        &client,
+        &second_token,
+        &company,
+        &recruiter,
+        &arbiter,
+        "POOL-B",
+    );
+
+    client.submit_proof(&recruiter, &first, &0, &String::from_str(&env, "ipfs://a"));
+    client.batch_confirm_milestones(&company, &first, &vec![&env, 0u32]);
+    assert_eq!(client.get_insurance_pool_balance(&token_id), 30_000_000);
+    assert_eq!(client.get_insurance_pool_balance(&second_token), 0);
+
+    client.submit_proof(&recruiter, &second, &0, &String::from_str(&env, "ipfs://b"));
+    client.batch_confirm_milestones(&company, &second, &vec![&env, 0u32]);
+    assert_eq!(client.get_insurance_pool_balance(&token_id), 30_000_000);
+    assert_eq!(client.get_insurance_pool_balance(&second_token), 30_000_000);
+
+    // A claim of 10_000_000 on the first engagement debits only that token's pool.
+    let claimant = Address::generate(&env);
+    client.pay_insurance_claim(&company, &first, &10_000_000, &claimant);
+    assert_eq!(client.get_insurance_pool_balance(&token_id), 20_000_000);
+    assert_eq!(client.get_insurance_pool_balance(&second_token), 30_000_000);
+    assert_eq!(token_client.balance(&claimant), 10_000_000);
+    assert_eq!(
+        client.get_company_insurance_usage(&company, &token_id),
+        10_000_000
+    );
+}
+
+#[test]
+fn test_insurance_claim_at_cap_is_paid() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+    client.set_insurance_config(&company, &1_000, &10_000);
+    let id = create_insured_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "CAP-OK",
+    );
+    client.submit_proof(&recruiter, &id, &0, &String::from_str(&env, "ipfs://capok"));
+    client.batch_confirm_milestones(&company, &id, &vec![&env, 0u32]);
+
+    // The pool holds exactly the premiums paid, which is also the 1x cap.
+    let claimant = Address::generate(&env);
+    client.pay_insurance_claim(&company, &id, &30_000_000, &claimant);
+    assert_eq!(token_client.balance(&claimant), 30_000_000);
+    assert_eq!(client.get_insurance_pool_balance(&token_id), 0);
+}
+
+#[test]
+#[should_panic(expected = "InsuranceClaimCapExceeded")]
+fn test_insurance_claim_above_multiplier_cap_panics() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_insurance_config(&company, &1_000, &10_000);
+    let id = create_insured_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "CAP-1",
+    );
+    client.submit_proof(&recruiter, &id, &0, &String::from_str(&env, "ipfs://cap"));
+    client.batch_confirm_milestones(&company, &id, &vec![&env, 0u32]);
+
+    // Premiums paid are 30_000_000 and the cap is 1x that. Top up the pool so the
+    // claim fails on the cap rather than on pool balance.
+    client.underwrite(&company, &token_id, &100_000_000);
+    client.pay_insurance_claim(&company, &id, &30_000_001, &Address::generate(&env));
+}
+
+#[test]
+#[should_panic(expected = "unauthorized")]
+fn test_insurance_claim_by_non_admin_panics() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    client.set_insurance_config(&company, &1_000, &10_000);
+    let id = create_insured_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "NADM-1",
+    );
+    client.submit_proof(&recruiter, &id, &0, &String::from_str(&env, "ipfs://nadm"));
+    client.batch_confirm_milestones(&company, &id, &vec![&env, 0u32]);
+
+    client.pay_insurance_claim(&recruiter, &id, &1_000_000, &Address::generate(&env));
+}
