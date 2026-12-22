@@ -18409,3 +18409,126 @@ fn test_removed_attester_cannot_attest() {
     assert_eq!(client.get_attester_scope(&attester), None);
     client.attest_recruiter(&attester, &Address::generate(&env), &true);
 }
+
+// ============================================================
+// ISSUE #839 — PLACEMENT ORACLE CONFIRMATION
+// ============================================================
+
+/// Engagement on `company` that opts into `oracle` with quorum 1.
+fn create_oracle_engagement(
+    env: &Env,
+    client: &HireSettleContractClient,
+    token_id: &Address,
+    company: &Address,
+    recruiter: &Address,
+    arbiter: &Address,
+    id: &str,
+    oracle: &Address,
+) -> String {
+    let mut config = default_config(env);
+    config.placement_oracles = vec![env, oracle.clone()];
+    config.oracle_quorum = 1;
+    let engagement_id = String::from_str(env, id);
+    client.create_engagement(
+        &engagement_id,
+        company,
+        recruiter,
+        &ArbiterSetup {
+            arbiters: vec![env, arbiter.clone()],
+            quorum: 1,
+            weights: None,
+        },
+        token_id,
+        &1_000_000_000,
+        &String::from_str(env, "Senior Engineer"),
+        &build_milestones(env),
+        &vec![env, 30u32, 90u32],
+        &config,
+    );
+    engagement_id
+}
+
+#[test]
+fn test_oracle_confirmation_records_receipt_and_event() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let oracle = Address::generate(&env);
+    client.add_placement_oracle(&company, &oracle);
+    let id = create_oracle_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ORC-1", &oracle,
+    );
+    client.submit_proof(&recruiter, &id, &0, &String::from_str(&env, "ipfs://offer"));
+
+    client.oracle_confirm_milestone(&oracle, &id, &0);
+    assert!(has_event(&env, "milestone_confirmed_by_oracle"));
+
+    let receipt = client.get_milestone_receipt(&id, &0).unwrap();
+    assert_eq!(receipt.confirmed_by, Some(oracle.clone()));
+    assert_eq!(receipt.milestone_index, 0);
+    assert_eq!(receipt.payment, 300_000_000);
+}
+
+#[test]
+#[should_panic(expected = "unauthorized")]
+fn test_oracle_not_on_engagement_cannot_confirm() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let engagement_oracle = Address::generate(&env);
+    let other_oracle = Address::generate(&env);
+    client.add_placement_oracle(&company, &engagement_oracle);
+    client.add_placement_oracle(&company, &other_oracle);
+    let id = create_oracle_engagement(
+        &env,
+        &client,
+        &token_id,
+        &company,
+        &recruiter,
+        &arbiter,
+        "ORC-2",
+        &engagement_oracle,
+    );
+    client.submit_proof(&recruiter, &id, &0, &String::from_str(&env, "ipfs://offer"));
+
+    client.oracle_confirm_milestone(&other_oracle, &id, &0);
+}
+
+#[test]
+#[should_panic(expected = "OracleNotPlacementMilestone")]
+fn test_oracle_cannot_confirm_retention_milestone() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let oracle = Address::generate(&env);
+    client.add_placement_oracle(&company, &oracle);
+    let id = create_oracle_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ORC-3", &oracle,
+    );
+
+    client.oracle_confirm_milestone(&oracle, &id, &1);
+}
+
+#[test]
+#[should_panic(expected = "OracleNotRegistered")]
+fn test_removed_oracle_cannot_confirm() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let oracle = Address::generate(&env);
+    client.add_placement_oracle(&company, &oracle);
+    let id = create_oracle_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ORC-4", &oracle,
+    );
+    client.submit_proof(&recruiter, &id, &0, &String::from_str(&env, "ipfs://offer"));
+    client.remove_placement_oracle(&company, &oracle);
+
+    client.oracle_confirm_milestone(&oracle, &id, &0);
+}
+
+#[test]
+#[should_panic(expected = "OracleNotRegistered")]
+fn test_create_with_unregistered_oracle_panics() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let oracle = Address::generate(&env);
+    create_oracle_engagement(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ORC-5", &oracle,
+    );
+}
