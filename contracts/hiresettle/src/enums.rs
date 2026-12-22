@@ -109,6 +109,33 @@ pub enum MilestoneKind {
     /// Starts `Pending`, is proven with `submit_proof_root`, and is confirmed
     /// and disputed like a Placement milestone.
     Shortlist(u32),
+    /// Retainer with a fixed instalment count agreed up front (issue #802).
+    /// Behaves like [`MilestoneKind::Retainer`], except the milestone's share
+    /// is split evenly across `max_instalments` instalments (rounding dust is
+    /// paid with the last one) and the milestone becomes `Confirmed` on its
+    /// own after the final instalment is claimed. Appended after `Retainer`
+    /// so existing stored milestones keep their encoding.
+    FixedRetainer(crate::RetainerSchedule),
+}
+
+impl MilestoneKind {
+    /// `(interval_ledgers, max_instalments)` for either retainer kind, or
+    /// `None` for a non-retainer milestone. `max_instalments` is `None` for an
+    /// unbounded [`MilestoneKind::Retainer`].
+    pub(crate) fn retainer_terms(&self) -> Option<(u32, Option<u32>)> {
+        match self {
+            MilestoneKind::Retainer(interval) => Some((*interval, None)),
+            MilestoneKind::FixedRetainer(schedule) => {
+                Some((schedule.interval_ledgers, Some(schedule.max_instalments)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this is a retainer milestone of either kind (issues #674, #802).
+    pub(crate) fn is_retainer(&self) -> bool {
+        self.retainer_terms().is_some()
+    }
 }
 /// Top-level lifecycle state of an engagement.
 #[contracttype]
@@ -294,6 +321,29 @@ pub enum ConfigKey {
     /// attach evidence, before the company may claim a default judgment
     /// (issue #775). `0` (the default) disables `claim_default_judgment`.
     DisputeResponseLedgers,
+    /// Fraction of the remaining escrow a recruiter bond must keep covering,
+    /// in basis points (issue #763). Bond above this is releasable via
+    /// `release_excess_bond`. Default 10_000 (100 %).
+    BondRatioBps,
+    /// Ledgers after an engagement completes during which its company may
+    /// rate the recruiter (issue #768). `0` (the default) ⇒ unlimited.
+    RatingWindowLedgers,
+    /// Penalty, in basis points of the milestone gross, that the company pays
+    /// the recruiter when a `ProofSubmitted` milestone is confirmed after the
+    /// confirm window (issue #747). `0` (the default) disables it.
+    LateConfirmPenaltyBps,
+    /// When true, value-weighted recruiter ratings use engagement value.
+    WeightRatingsByValue,
+    /// Maximum rating value weight in token units; 0 means no cap.
+    RatingValueWeightCap,
+    /// Grace period for the company's one-time rating edit.
+    RatingEditGraceLedgers,
+    /// When true, arbiter fees go only to voters matching the resolution.
+    ArbiterFeeMajorityOnly,
+    /// Maximum split-vote distance from the resolved split that earns a fee.
+    ArbiterSplitFeeTolerance,
+    /// Mediator fee in basis points deducted from accepted settlements.
+    MediatorFeeBps,
 }
 
 /// Role of a company team member (issue #575): which company-gated actions
@@ -749,6 +799,12 @@ pub enum DataKey3 {
     /// rating window (issue #768). Absent for engagements completed before
     /// the window was introduced.
     EngagementCompletedAt(String),
+    /// Value-weighted recruiter rating totals and recent average (issue #767).
+    RecruiterValueWeightedRating(Address),
+    /// Original rating value, weight and ledger for one-time edit accounting.
+    EngagementRating(String),
+    /// Set once an engagement's rating has been edited.
+    EngagementRatingEdited(String),
 }
 
 /// Third overflow storage key space: [`DataKey3`] would otherwise exceed the
@@ -833,6 +889,159 @@ pub enum DataKey4 {
     EngagementCandidateReferrer(String),
     /// Hidden salary-percentage fee terms and reveal state (issue #748).
     SalaryTerms(String),
+    /// Placement oracle an engagement opted into at creation (issue #667).
+    EngagementOracle(String),
+    /// Set when the configured candidate declined the offer on a Placement
+    /// milestone, keyed by `(engagement_id, milestone_index)` (issue #786).
+    PlacementDeclined(String, u32),
+    /// Job-category specialization tags a recruiter has set (issue #784).
+    RecruiterSpecializations(Address),
+    /// Recruiters currently tagged with a specialization, in first-tagged
+    /// order (issue #784).
+    SpecializationIndex(Symbol),
+    /// Escrow cap for (company, department, token) set by
+    /// `set_department_budget` (issue #782). Absent ⇒ uncapped.
+    DepartmentBudget(Address, String, Address),
+    /// Live escrow currently held for (company, department, token) (issue #782),
+    /// maintained by `adjust_escrow` so releases and refunds free budget.
+    DepartmentUsage(Address, String, Address),
+    /// The (company, department) an engagement was charged against (issue #782).
+    /// Absent ⇒ the engagement has no department.
+    EngagementDepartment(String),
+    /// Per-member cap, in stroops, on the gross a team member may confirm in
+    /// one milestone (issue #780). Absent ⇒ uncapped. The company and its
+    /// co-signer are never capped.
+    MemberConfirmCap(Address, Address),
+    /// Pool arbiter who has stepped away from new panel draws (issue #770).
+    /// Presence means unavailable; absent means available.
+    ArbiterUnavailable(Address),
+    /// FIFO-capped, append-only notes log for an engagement (issue #778).
+    EngagementNotes(String),
+    /// Registered promo code keyed by `sha256(code)` (issue #759).
+    PromoCode(BytesN<32>),
+    /// Promo discount in bps redeemed by an engagement at creation (issue #759).
+    EngagementPromoDiscount(String),
+    /// Admin cap on the referral and promo discounts combined, in bps (issue #759).
+    MaxStackedDiscountBps,
+    /// The single scheduled time-boxed platform-fee promotion (issue #758).
+    FeePromotion,
+    /// Offer created with `EngagementConfig::fund_on_accept` and not yet
+    /// funded (issue #755). The value is `fund_from_pool`. Removed on funding
+    /// or when the offer leaves `Offered`.
+    FundOnAccept(String),
+    /// Exclusive search mandate on (company, job_title) (issue #750).
+    ExclusiveMandate(Address, String),
+    /// Issue #761: active underwriter shares by (provider, token).
+    UnderwriterShares(Address, Address),
+    /// Issue #761: shares queued for withdrawal by (provider, token).
+    UnderwriterUnbonding(Address, Address),
+    /// Issue #761: total outstanding underwriter shares per token, including
+    /// shares that are unbonding.
+    UnderwriterTotalShares(Address),
+    /// Issue #760: the insurance claim filed against an engagement, if any.
+    EngagementInsuranceClaim(String),
+    /// Latest reputation snapshot stored for a recruiter (issue #766).
+    ReputationSnapshot(Address),
+    /// Sponsors backing a recruiter's stake, in first-sponsored order
+    /// (issue #765).
+    StakeSponsors(Address),
+    /// A sponsor's stake behind a recruiter, keyed by (recruiter, sponsor)
+    /// (issue #765).
+    SponsorStake(Address, Address),
+    /// Company's pre-approved arbiter list for random panel draws (issue #751).
+    PreferredArbiters(Address),
+    /// Ed25519 public key a company registered for relayed, off-chain signed
+    /// milestone confirmations (issue #798).
+    CompanyConfirmKey(Address),
+    /// Next nonce a company's signed confirmation must carry (issue #798).
+    /// Absent ⇒ `0`.
+    CompanyConfirmNonce(Address),
+    /// Weighted payout routes `Vec<(Address, bps)>` for a recruiter
+    /// (issue #799). Mutually exclusive with
+    /// `DataKey2::RecruiterPayoutAddress`.
+    RecruiterPayoutRoutes(Address),
+    /// Instalments claimed and gross released so far on a retainer
+    /// milestone, keyed by `(engagement_id, milestone_index)` (issue #802).
+    RetainerProgress(String, u32),
+    /// Cumulative withholding attributed to `(recruiter, token)` (issue #803).
+    WithholdingTotal(Address, Address),
+    /// Withholding attributed to `(recruiter, token)` in one UTC calendar
+    /// year (issue #803).
+    WithholdingPeriodTotal(Address, Address, u32),
+    /// Cumulative withholding transferred out of one engagement (issue #803).
+    EngagementWithheld(String),
+    /// Withholding a withholding address received on behalf of
+    /// `(withholder, recruiter, token, year)` (issue #803).
+    WithheldBy(Address, Address, Address, u32),
+    /// Certificate a withholding address attached for
+    /// `(withholder, recruiter, token, year)` (issue #803).
+    WithholdingCertificate(Address, Address, Address, u32),
+    // The keys below are documented with plain comments: `///` docs on a
+    // `contracttype` are embedded in the contract spec and count against
+    // the wasm size budget.
+    //
+    // Issue #801: retainer share carved out of an auto-funded engagement's
+    // escrow at creation (held in `released_amount`). Present = auto-funded.
+    RetainerAutoFund(String),
+    // Issue #801: cumulative amount pulled from the company pool for an
+    // engagement's auto-funded retainer instalments.
+    RetainerAutoFunded(String),
+    // Issue #795: number of unclaimed open offers in the discovery index.
+    OpenOfferCount,
+    // Issue #795: open offer at a dense index position.
+    OpenOfferAt(u32),
+    // Issue #795: index position of an unclaimed open offer.
+    OpenOfferPos(String),
+    // Issue #797: permanently frozen config-parameter setter ids.
+    FrozenParameters,
+    // Number of insured engagements ever created in a token (issue #794).
+    InsuredCount(Address),
+    // Insured engagement at position `n` of a token's index (issue #794).
+    InsuredAt(Address, u32),
+    // Ledger at which a placement milestone was last confirmed (issue #792).
+    PlacedAt(String, u32),
+    // Ledger a placement milestone's time-to-fill clock starts from, when a
+    // replacement restarted it; otherwise the engagement's creation ledger
+    // (issue #792).
+    PlacementClock(String, u32),
+    // Running `(placements, summed_ledgers)` time-to-fill totals per company
+    // (issue #792).
+    CompanyTimeToFill(Address),
+    // Running `(placements, summed_ledgers)` time-to-fill totals per
+    // recruiter (issue #792).
+    RecruiterTimeToFill(Address),
+    // Pending company-proposed retainer instalment change (issue #800).
+    RetainerChange(String, u32),
+    /// Optional mediator and mediation duration configured for an engagement.
+    EngagementMediation(String),
+    /// Company/recruiter acceptance state for a mediator settlement proposal.
+    MediatorSettlementAcceptances(String, u32),
+    /// (company, invoice_ref) → (engagement_id, milestone_index) (issue #790).
+    InvoiceRefIndex(Address, String),
+    /// Pending external reference change for an engagement (issue #791).
+    ExternalRefChange(String),
+    /// Engagement IDs that named an oracle at creation (issue #793).
+    OracleEngagements(Address),
+    /// Oracle stake token, minimum and unbonding delay (issue #788).
+    OracleStakeConfig,
+    /// An oracle's stake (issue #788).
+    OracleStake(Address),
+    /// Running total of oracle stake held in a token (issue #788).
+    TokenOracleStaked(Address),
+    /// Fraud case on an oracle-confirmed milestone (issue #788).
+    OracleFraudCase(String, u32),
+    /// Unslashed, undismissed fraud cases against an oracle (issue #788).
+    OracleOpenFraudCases(Address),
+}
+
+/// Lifecycle of an [`crate::OracleFraudCase`] (issue #788).
+#[contracttype]
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum OracleFraudStatus {
+    Reported,
+    Fraudulent,
+    Dismissed,
+    Slashed,
 }
 
 /// What a [`crate::ProofHistoryEntry`] records (issue #666).

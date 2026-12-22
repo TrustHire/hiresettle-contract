@@ -73,7 +73,8 @@ impl HireSettleContract {
                     && engagement.milestones.iter().all(|m| match m.kind {
                         MilestoneKind::Placement
                         | MilestoneKind::Shortlist(_)
-                        | MilestoneKind::Retainer(_) => {
+                        | MilestoneKind::Retainer(_)
+                        | MilestoneKind::FixedRetainer(_) => {
                             m.status == MilestoneStatus::Pending
                         }
                         MilestoneKind::Retention => m.status == MilestoneStatus::Locked,

@@ -747,8 +747,15 @@ mod tests {
             withholding_address: None,
             withholding_bps: 0,
             candidate_referrer: None,
+            candidate_referrer_bps: 0,
+            candidate_bonus: None,
+            department: None,
+            exclusive_until_ledger: None,
+            mediator: None,
+            mediation_ledgers: 0,
+            retainer_auto_fund: false,
         }
-    }
+}
 
     // ============================================================
     // TEST 3: Co-recruiter bond with pro-rata forfeit calculation
@@ -915,7 +922,7 @@ mod tests {
         engagement_id: &str,
     ) -> String {
         let id = String::from_str(env, engagement_id);
-        let mut config = default_config();
+        let mut config = default_config(&env);
         config.recruiter_bond_amount = Some(10_000_000);
         client.create_engagement(
             &id,
