@@ -1236,13 +1236,13 @@ Events: `("engagement_offered", engagement_id)` with `(company, recruiter, total
 
 While an engagement is `Offered`, the recruiter can propose different terms instead of accepting or ignoring the offer.
 
-| Function | Caller | Description | Panics |
-| --- | --- | --- | --- |
-| `counter_offer(recruiter, engagement_id, total_amount, milestone_percents)` | Recruiter or their cosigner (any eligible recruiter on an open offer) | Propose a new `total_amount` and a new `payment_percent` per milestone, by index. Only one counter-offer can be pending per engagement. | `EngagementNotOffered`, `unauthorized`, `RecruiterNotEligible`, `CounterOfferPending`, `AmountBelowMinimum`, `CounterOfferMilestoneMismatch`, `milestone percentages must sum to 100`, `CounterOfferUnchanged` |
-| `accept_counter_offer(company, engagement_id)` | Company or its cosigner | Apply the counter and make the engagement `Active`, in one call. The escrow difference moves at the same time: an increase is pulled from the caller (from the company pool if the engagement is pool-funded), and a decrease is returned to the company (to its pool if pool-funded). If the pool can't cover an increase, nothing changes. With `snapshot_fee_tier`, the fee tier is re-resolved against the new total. | `EngagementNotOffered`, `unauthorized`, `NoCounterOffer`, `InsufficientCompanyBalance` |
-| `reject_counter_offer(company, engagement_id)` | Company or its cosigner | Discard the counter. The offer stays `Offered` on its original terms. | `EngagementNotOffered`, `unauthorized`, `NoCounterOffer` |
-| `withdraw_counter_offer(recruiter, engagement_id)` | The countering recruiter or its cosigner | Discard your own counter so you can make a different one. | `NoCounterOffer`, `unauthorized` |
-| `get_counter_offer(engagement_id)` → `Option<CounterOffer>` | Anyone | The pending counter, if any. | — |
+| Function                                                                    | Caller                                                                | Description                                                                                                                                                                                                                                                                                                                                                                                                               | Panics                                                                                                                                                                                                         |
+| --------------------------------------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `counter_offer(recruiter, engagement_id, total_amount, milestone_percents)` | Recruiter or their cosigner (any eligible recruiter on an open offer) | Propose a new `total_amount` and a new `payment_percent` per milestone, by index. Only one counter-offer can be pending per engagement.                                                                                                                                                                                                                                                                                   | `EngagementNotOffered`, `unauthorized`, `RecruiterNotEligible`, `CounterOfferPending`, `AmountBelowMinimum`, `CounterOfferMilestoneMismatch`, `milestone percentages must sum to 100`, `CounterOfferUnchanged` |
+| `accept_counter_offer(company, engagement_id)`                              | Company or its cosigner                                               | Apply the counter and make the engagement `Active`, in one call. The escrow difference moves at the same time: an increase is pulled from the caller (from the company pool if the engagement is pool-funded), and a decrease is returned to the company (to its pool if pool-funded). If the pool can't cover an increase, nothing changes. With `snapshot_fee_tier`, the fee tier is re-resolved against the new total. | `EngagementNotOffered`, `unauthorized`, `NoCounterOffer`, `InsufficientCompanyBalance`                                                                                                                         |
+| `reject_counter_offer(company, engagement_id)`                              | Company or its cosigner                                               | Discard the counter. The offer stays `Offered` on its original terms.                                                                                                                                                                                                                                                                                                                                                     | `EngagementNotOffered`, `unauthorized`, `NoCounterOffer`                                                                                                                                                       |
+| `withdraw_counter_offer(recruiter, engagement_id)`                          | The countering recruiter or its cosigner                              | Discard your own counter so you can make a different one.                                                                                                                                                                                                                                                                                                                                                                 | `NoCounterOffer`, `unauthorized`                                                                                                                                                                               |
+| `get_counter_offer(engagement_id)` → `Option<CounterOffer>`                 | Anyone                                                                | The pending counter, if any.                                                                                                                                                                                                                                                                                                                                                                                              | —                                                                                                                                                                                                              |
 
 `accept_engagement`, `withdraw_offer` and `expire_engagement` all discard a pending counter. Accepting a counter makes the engagement active because the recruiter has already agreed to those terms by proposing them.
 
@@ -1263,16 +1263,94 @@ Panics: `NoEligibleRecruiters`, `TooManyEligibleRecruiters`, `DuplicateEligibleR
 
 Events: `open_offer_created` with `(company, eligible_recruiters, total_amount)`; `open_offer_claimed` with the bound recruiter, emitted before `engagement_accepted`.
 
+## Engagement Insurance (#662)
+
+The contract can collect optional insurance premiums on every payout and use them to pay claims when things go wrong. Each token has its own insurance pool held by the contract. Premiums are an additive line item above the platform fee — they never enter the platform-fee base calculation — and claims are admin-controlled, capped by the premiums an engagement actually paid.
+
+### Opting an engagement into insurance
+
+Set `EngagementConfig::insured = true` at creation. The flag is stored under `DataKey3::EngagementInsured(engagement_id)` and cannot be changed afterwards. When `insured = false` (the default), no premiums are collected.
+
+### Configuration
+
+| Function                                                         | Caller | Description                                                                                                                                                                                                                                                                   | Panics                                                                |
+| ---------------------------------------------------------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `set_insurance_config(admin, premium_bps, claim_multiplier_bps)` | Admin  | Set the premium rate (basis points of each payout's gross amount) and the claim cap (as a multiple of premiums paid, in basis points; 10 000 = 1×). `premium_bps` is capped at 10 000 (100%); `claim_multiplier_bps` is capped at 1 000 000 (100×). Both are global defaults. | `ContractPaused`, `NoAdmin`, `unauthorized`, `InvalidInsuranceConfig` |
+| `get_insurance_config()` → `(u32, u32)`                          | Anyone | Returns `(premium_bps, claim_multiplier_bps)`. Defaults to `(0, 10_000)`.                                                                                                                                                                                                     | —                                                                     |
+
+Events: `("insurance_config_set",)` with `(premium_bps, claim_multiplier_bps)`.
+
+### How premiums are collected
+
+On every payout path that releases money to the recruiter — `confirm_milestone`, `batch_confirm_milestones`, `force_confirm_milestone`, dispute resolutions (`cast_arbiter_vote`, `cast_arbiter_split_vote`, `super_arbiter_resolve`) — the contract computes:
+
+```text
+gross_share     = milestone payment before any fees
+premium         = gross_share × premium_bps ÷ 10_000
+platform_fee    = gross_share × platform_fee_bps ÷ 10_000  (referral discounts / waivers / tier still apply)
+arbiter_fee     = (gross_share − platform_fee) × arbiter_fee_bps ÷ 10_000  (dispute paths only)
+net_to_recruiter = gross_share − premium − platform_fee − arbiter_fee
+```
+
+The premium is deducted from the gross share, excluded from the platform-fee and arbiter-fee bases, and held in the contract's per-token insurance pool. It is **not** transferred to any external treasury. It stays in the contract address so it can pay claims. The company pays the premium — it comes out of the engagement's escrow — not the recruiter.
+
+The premium is an additive line item above the platform fee, so a 50 bps platform fee and a 25 bps premium together deduct `50 + 25 = 75` bps.
+
+### Queries
+
+| Function                                                            | Caller | Description                                                                                                                                 |
+| ------------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `get_insurance_pool_balance(token)` → `i128`                        | Anyone | Total insurance premiums collected in `token` across all insured engagements, minus claims paid. In the token's smallest unit.              |
+| `get_engagement_insurance_premium(engagement_id)` → `i128`          | Anyone | Cumulative premiums paid by this engagement. Used to enforce the claim cap.                                                                 |
+| `get_insurance_premium_quote(engagement_id, gross_amount)` → `i128` | Anyone | Premium that would be charged on `gross_amount` if this engagement is insured, `0` otherwise. Additive to fee quotes, not included in them. |
+
+### Paying claims
+
+| Function                                                       | Caller | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Panics                                                                                                                                         |
+| -------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pay_insurance_claim(admin, engagement_id, amount, recipient)` | Admin  | Transfer `amount` from the engagement's token insurance pool to `recipient`. The claim is capped by `(premiums_paid_by_engagement × claim_multiplier_bps) ÷ 10_000`. For example, if the engagement paid 100 units in premiums and `claim_multiplier_bps` is `10_000` (1×), the max claim is 100. If `claim_multiplier_bps` is `30_000` (3×), the max is 300. The pool balance must also cover the claim, or the transaction reverts with `InsurancePoolInsufficient`. | `ContractPaused`, `NoAdmin`, `unauthorized`, `InvalidAmount`, `engagement not found`, `InsurancePoolInsufficient`, `InsuranceClaimCapExceeded` |
+
+The admin decides when and to whom to pay a claim. The contract enforces only the claim cap and pool sufficiency. No engagement-status checks are enforced: an `Active`, `Completed` or `Cancelled` engagement can all receive a claim payout if it paid premiums.
+
+Events: `("insurance_claim_paid", engagement_id)` with `(admin, amount, recipient)`.
+
+### Example
+
+A 1 000 000-unit engagement (10 XLM if `token` is native XLM) is created with `insured = true`. The admin has set `premium_bps = 50` (0.5%) and `claim_multiplier_bps = 20_000` (2×). The recruiter completes a 50% milestone:
+
+```text
+gross_share = 1_000_000 × 50 / 100 = 500_000
+premium     = 500_000 × 50 / 10_000 = 2_500
+```
+
+The 2 500-unit premium is added to `InsurancePool(token)` and tracked under `EngagementInsurancePremiums(engagement_id, token)`. Later, the hire falls through and the company requests a claim. The admin calls:
+
+```rust
+contract.pay_insurance_claim(&admin, &engagement_id, &4_000, &company);
+```
+
+The claim of 4 000 is under the cap of `2_500 × 2 = 5_000` and the pool has at least 2 500 from this engagement (plus premiums from other insured engagements), so the transfer succeeds. If the engagement completes both milestones, it will have paid `2_500 × 2 = 5_000` in total premiums, and its max claim rises to `5_000 × 2 = 10_000`.
+
+### Notes
+
+- Premiums are never refunded when an engagement is cancelled or expires before completion. They stay in the pool.
+- The insurance pool is per **token**, not per engagement. A large engagement's premiums can pay claims for a small engagement in the same token.
+- An engagement that is **not** insured never pays premiums and cannot receive claims (`get_insurance_premium_quote` returns `0`, and `pay_insurance_claim` sees `premiums_paid = 0` so every claim is capped at `0`).
+- The insurance pool is part of the contract's tracked balances. It is included in the `check_token_invariants` query and cannot be withdrawn via `recover_stray_tokens`.
+- Pull payouts (`EngagementConfig::pull_payouts = true`) have no effect on premiums. Premiums are always held by the contract, never credited to a claimable balance.
+
+---
+
 ## Book-keeping Invariants and Stray Tokens (#671, #672)
 
 Every token the contract holds is in one of six tracked buckets, and each bucket keeps a running total per token: engagement escrow (`get_token_tvl`), pooled company balances, pull-payout credits, unsettled bonds, redeemable fee rebates, and unclaimed streamed payouts. Each engagement also tracks its own escrow balance and a cumulative `refunded` amount. `refunded` covers money returned to the company on cancellation, expiry, a withdrawn offer, or a no-show forfeit, none of which is added to `released_amount`. `get_escrow_balance` now returns `total_amount - released_amount - refunded`, so a cancelled engagement reports `0`.
 
-| Function | Caller | Description |
-| --- | --- | --- |
-| `check_escrow_invariants(engagement_id)` → `InvariantReport` | Anyone; read-only, works while paused | Compares the engagement's tracked escrow with `total_amount - released - refunded`. Also checks that the amounts are in range, the percentages sum to 100, the milestone states match the engagement status, and that a terminal engagement has no escrow left (a `Completed` engagement may keep at most one unit of rounding dust per milestone). `ok` is true only if every check passes. |
-| `check_token_invariants(token)` → `TokenInvariantReport` | Anyone; read-only, works while paused | Sums the per-engagement escrow, bonds and streams over the token's engagements and compares each sum with its running total. Then compares the total of all tracked buckets with the token balance the contract actually holds. `surplus > 0` means stray tokens and does not fail the check. `surplus < 0` is a shortfall and does. The query walks every engagement in the token, so run it in simulation. |
-| `get_stray_token_balance(token)` → `i128` | Anyone | Amount `recover_stray_tokens` would transfer right now. |
-| `recover_stray_tokens(admin, token, to)` → `i128` | Admin | Transfers `contract balance − tracked total` to `to`. Tracked funds can't be withdrawn this way. When a config cosigner is set and fn id `7` (`FN_RECOVER_STRAY_TOKENS`) is in `set_sensitive_functions`, the call only opens a pending config change and returns `0`. The transfer then happens on `accept_config_change`, using the stray amount at that moment. Panics: `ContractPaused`, `unauthorized`, `InvalidRecipient`, `NoStrayTokens`. Emits `("stray_tokens_recovered", token)` with `(to, amount)`. |
+| Function                                                     | Caller                                | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------------------------------------------------------------ | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `check_escrow_invariants(engagement_id)` → `InvariantReport` | Anyone; read-only, works while paused | Compares the engagement's tracked escrow with `total_amount - released - refunded`. Also checks that the amounts are in range, the percentages sum to 100, the milestone states match the engagement status, and that a terminal engagement has no escrow left (a `Completed` engagement may keep at most one unit of rounding dust per milestone). `ok` is true only if every check passes.                                                                                                                     |
+| `check_token_invariants(token)` → `TokenInvariantReport`     | Anyone; read-only, works while paused | Sums the per-engagement escrow, bonds and streams over the token's engagements and compares each sum with its running total. Then compares the total of all tracked buckets with the token balance the contract actually holds. `surplus > 0` means stray tokens and does not fail the check. `surplus < 0` is a shortfall and does. The query walks every engagement in the token, so run it in simulation.                                                                                                     |
+| `get_stray_token_balance(token)` → `i128`                    | Anyone                                | Amount `recover_stray_tokens` would transfer right now.                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `recover_stray_tokens(admin, token, to)` → `i128`            | Admin                                 | Transfers `contract balance − tracked total` to `to`. Tracked funds can't be withdrawn this way. When a config cosigner is set and fn id `7` (`FN_RECOVER_STRAY_TOKENS`) is in `set_sensitive_functions`, the call only opens a pending config change and returns `0`. The transfer then happens on `accept_config_change`, using the stray amount at that moment. Panics: `ContractPaused`, `unauthorized`, `InvalidRecipient`, `NoStrayTokens`. Emits `("stray_tokens_recovered", token)` with `(to, amount)`. |
 
 The running totals only count balances created after they were introduced. On a contract upgraded from an earlier version, don't call `recover_stray_tokens` until `check_token_invariants` reports `totals_consistent`.
 
@@ -2365,28 +2443,28 @@ The contract emits Soroban events for all state transitions. Events are grouped 
 
 ### Engagement Lifecycle
 
-| Event                   | Topics          | Payload                                    | Trigger                                                 |
-| ----------------------- | --------------- | ------------------------------------------ | ------------------------------------------------------- |
-| `engagement_created`    | `engagement_id` | `engagement_id`                            | `create_engagement`                                     |
-| `engagement_offered`    | `engagement_id` | `(company, recruiter, total_amount)`       | `create_engagement` with `require_recruiter_acceptance` |
-| `engagement_accepted`   | `engagement_id` | `recruiter`                                | `accept_engagement`                                     |
-| `offer_withdrawn`       | `engagement_id` | `refund`                                   | `withdraw_offer`                                        |
-| `open_offer_created`    | `engagement_id` | `(company, eligible_recruiters, total_amount)` | `create_open_engagement`                            |
-| `open_offer_claimed`    | `engagement_id` | `recruiter`                                | `accept_engagement` on an open offer                    |
-| `counter_offer_proposed` | `engagement_id` | `(recruiter, total_amount, milestone_percents)` | `counter_offer`                                    |
-| `counter_offer_accepted` | `engagement_id` | `(company, old_total, new_total)`         | `accept_counter_offer`                                  |
-| `counter_offer_rejected` | `engagement_id` | `(company, recruiter)`                    | `reject_counter_offer`                                  |
-| `counter_offer_withdrawn` | `engagement_id` | `recruiter`                              | `withdraw_counter_offer`                                |
-| `stray_tokens_recovered` | `token`        | `(to, amount)`                             | `recover_stray_tokens` / its accepted config change     |
-| `payout_credited`       | `recipient`     | `(engagement_id, token, amount)`           | Any payout on a `pull_payouts` engagement               |
-| `payouts_claimed`       | `recruiter`     | `(token, amount)`                          | `claim_payouts`                                         |
-| `engagement_cancelled`  | `engagement_id` | `refund`                                   | `cancel_engagement` (company + recruiter)               |
-| `engagement_expired`    | `engagement_id` | `refund`                                   | `expire_engagement` (permissionless keeper)             |
-| `engagement_completed`  | `engagement_id` | `(engagement_id, released_amount, ledger)` | Final milestone confirmed                               |
-| `escrow_topped_up`      | `engagement_id` | `(amount, total_amount)`                   | `top_up_escrow`                                         |
-| `company_transferred`   | `engagement_id` | `(old_company, new_company)`               | `transfer_company_role`                                 |
-| `recruiter_transferred` | `engagement_id` | `(old_recruiter, new_recruiter)`           | `accept_recruiter_transfer`                             |
-| `status_changed`        | `engagement_id` | `(old_status, new_status)`                 | Any engagement status transition                        |
+| Event                     | Topics          | Payload                                         | Trigger                                                 |
+| ------------------------- | --------------- | ----------------------------------------------- | ------------------------------------------------------- |
+| `engagement_created`      | `engagement_id` | `engagement_id`                                 | `create_engagement`                                     |
+| `engagement_offered`      | `engagement_id` | `(company, recruiter, total_amount)`            | `create_engagement` with `require_recruiter_acceptance` |
+| `engagement_accepted`     | `engagement_id` | `recruiter`                                     | `accept_engagement`                                     |
+| `offer_withdrawn`         | `engagement_id` | `refund`                                        | `withdraw_offer`                                        |
+| `open_offer_created`      | `engagement_id` | `(company, eligible_recruiters, total_amount)`  | `create_open_engagement`                                |
+| `open_offer_claimed`      | `engagement_id` | `recruiter`                                     | `accept_engagement` on an open offer                    |
+| `counter_offer_proposed`  | `engagement_id` | `(recruiter, total_amount, milestone_percents)` | `counter_offer`                                         |
+| `counter_offer_accepted`  | `engagement_id` | `(company, old_total, new_total)`               | `accept_counter_offer`                                  |
+| `counter_offer_rejected`  | `engagement_id` | `(company, recruiter)`                          | `reject_counter_offer`                                  |
+| `counter_offer_withdrawn` | `engagement_id` | `recruiter`                                     | `withdraw_counter_offer`                                |
+| `stray_tokens_recovered`  | `token`         | `(to, amount)`                                  | `recover_stray_tokens` / its accepted config change     |
+| `payout_credited`         | `recipient`     | `(engagement_id, token, amount)`                | Any payout on a `pull_payouts` engagement               |
+| `payouts_claimed`         | `recruiter`     | `(token, amount)`                               | `claim_payouts`                                         |
+| `engagement_cancelled`    | `engagement_id` | `refund`                                        | `cancel_engagement` (company + recruiter)               |
+| `engagement_expired`      | `engagement_id` | `refund`                                        | `expire_engagement` (permissionless keeper)             |
+| `engagement_completed`    | `engagement_id` | `(engagement_id, released_amount, ledger)`      | Final milestone confirmed                               |
+| `escrow_topped_up`        | `engagement_id` | `(amount, total_amount)`                        | `top_up_escrow`                                         |
+| `company_transferred`     | `engagement_id` | `(old_company, new_company)`                    | `transfer_company_role`                                 |
+| `recruiter_transferred`   | `engagement_id` | `(old_recruiter, new_recruiter)`                | `accept_recruiter_transfer`                             |
+| `status_changed`          | `engagement_id` | `(old_status, new_status)`                      | Any engagement status transition                        |
 
 ### Milestone
 
@@ -2624,14 +2702,14 @@ The arbiter fee is taken from the amount **after** the platform fee, not from `g
 
 Every `÷` above is Rust integer division on non-negative `i128`, which **rounds down**. Wherever the contract computes a remainder by subtraction (`gross − fee`, `net − primary`, `fee − credit`), the party on the subtracted side receives the rounding dust. So:
 
-| Division                            | Rounded down       | Receives the dust                                                  |
-| ----------------------------------- | ------------------ | ------------------------------------------------------------------ |
-| Platform / arbiter fee              | Treasury / arbiter | Recruiter(s)                                                       |
-| Co-recruiter split                  | Primary recruiter  | Co-recruiter                                                       |
-| Fee rebate credit                   | Company rebate     | Treasury                                                           |
-| Streamed vesting                    | Early claims       | Final claim (`vested == total` exactly once `elapsed >= duration`) |
-| Milestone share `total × pct ÷ 100` | Every milestone    | **Nobody** — see below                                             |
-| Early retention departure `payment × served_ledgers ÷ retention_ledgers` | Recruiter | Company refund (`payment − earned`) |
+| Division                                                                 | Rounded down       | Receives the dust                                                  |
+| ------------------------------------------------------------------------ | ------------------ | ------------------------------------------------------------------ |
+| Platform / arbiter fee                                                   | Treasury / arbiter | Recruiter(s)                                                       |
+| Co-recruiter split                                                       | Primary recruiter  | Co-recruiter                                                       |
+| Fee rebate credit                                                        | Company rebate     | Treasury                                                           |
+| Streamed vesting                                                         | Early claims       | Final claim (`vested == total` exactly once `elapsed >= duration`) |
+| Milestone share `total × pct ÷ 100`                                      | Every milestone    | **Nobody** — see below                                             |
+| Early retention departure `payment × served_ledgers ÷ retention_ledgers` | Recruiter          | Company refund (`payment − earned`)                                |
 
 For an early departure (issue #655) the recruiter's pro-rata share is rounded
 down and the company receives `payment − earned`, so all residual dust stays
