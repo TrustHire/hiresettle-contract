@@ -77,6 +77,15 @@ mod bonds;
 mod features;
 mod timeline;
 mod staking;
+mod candidate_ownership;
+mod dust;
+mod insurance;
+mod integrations;
+mod invariants;
+mod offers;
+mod retainer;
+mod withholding;
+mod agency;
 
 pub(crate) use constants::*;
 pub(crate) use errors::*;

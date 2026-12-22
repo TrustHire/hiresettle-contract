@@ -50,7 +50,7 @@ impl HireSettleContract {
         }
         let window = Self::get_candidate_ownership_window(env.clone());
         let now = env.ledger().sequence();
-        let key = DataKey3::CandidateOwner(engagement.company.clone(), commitment.clone());
+        let key = DataKey4::CandidateOwner(engagement.company.clone(), commitment.clone());
         if window > 0 {
             if let Some(owner) = env.storage().persistent().get::<_, CandidateOwner>(&key) {
                 let expires = owner
@@ -70,7 +70,7 @@ impl HireSettleContract {
                 .persistent()
                 .extend_ttl(&key, 100_000, 6_300_000);
             let index_key =
-                DataKey3::CandidateCommitmentIndex(engagement_id.clone());
+                DataKey4::CandidateCommitmentIndex(engagement_id.clone());
             env.storage().persistent().set(&index_key, &commitment);
             env.storage()
                 .persistent()
@@ -88,7 +88,7 @@ impl HireSettleContract {
     /// Return the current owner of `(company, commitment)`, or `None` if the
     /// window has elapsed, ownership was cancelled, or no one registered it.
     pub fn get_candidate_owner(env: Env, company: Address, commitment: String) -> Option<CandidateOwner> {
-        let key = DataKey3::CandidateOwner(company, commitment);
+        let key = DataKey4::CandidateOwner(company, commitment);
         let owner: Option<CandidateOwner> = env.storage().persistent().get(&key);
         match owner {
             Some(owner) => {
@@ -110,12 +110,12 @@ impl HireSettleContract {
         if let Some(owner) = env
             .storage()
             .persistent()
-            .get::<_, CandidateOwner>(&DataKey3::CandidateOwner(
+            .get::<_, CandidateOwner>(&DataKey4::CandidateOwner(
                 engagement.company.clone(),
                 Self::commitment_for_engagement(env, &engagement.id),
             )) {
             if owner.engagement_id == engagement.id {
-                env.storage().persistent().remove(&DataKey3::CandidateOwner(
+                env.storage().persistent().remove(&DataKey4::CandidateOwner(
                     engagement.company.clone(),
                     Self::commitment_for_engagement(env, &engagement.id),
                 ));
@@ -129,7 +129,7 @@ impl HireSettleContract {
     pub(crate) fn commitment_for_engagement(env: &Env, engagement_id: &String) -> String {
         env.storage()
             .persistent()
-            .get(&DataKey3::CandidateCommitmentIndex(engagement_id.clone()))
+            .get(&DataKey4::CandidateCommitmentIndex(engagement_id.clone()))
             .unwrap_or_else(|| String::from_str(env, ""))
     }
 }

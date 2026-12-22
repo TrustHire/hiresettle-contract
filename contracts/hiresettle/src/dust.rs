@@ -38,7 +38,7 @@ impl HireSettleContract {
     pub fn get_escrow_dust_refund(env: Env, engagement_id: String) -> Option<i128> {
         env.storage()
             .persistent()
-            .get(&DataKey3::EscrowDustRefund(engagement_id))
+            .get(&DataKey4::EscrowDustRefund(engagement_id))
     }
 
     pub(crate) fn sweep_dust_on_completion(env: &Env, engagement: &mut Engagement) {
@@ -56,13 +56,14 @@ impl HireSettleContract {
             return;
         }
         engagement.released_amount += remaining;
-        Self::add_token_locked(env, &engagement.token, -remaining);
+        let engagement_id = engagement.id.clone();
+        Self::adjust_escrow(env, &engagement_id, &engagement.token, -remaining);
         token::Client::new(env, &engagement.token).transfer(
             &env.current_contract_address(),
             &engagement.company,
             &remaining,
         );
-        let key = DataKey3::EscrowDustRefund(engagement.id.clone());
+        let key = DataKey4::EscrowDustRefund(engagement.id.clone());
         env.storage().persistent().set(&key, &remaining);
         env.storage()
             .persistent()

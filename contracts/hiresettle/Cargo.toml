@@ -15,3 +15,6 @@ soroban-sdk = { workspace = true }
 
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
+# Signs relayed milestone confirmations in tests (issue #798). Same version
+# soroban-sdk's testutils already pulls in.
+ed25519-dalek = "2.2.0"

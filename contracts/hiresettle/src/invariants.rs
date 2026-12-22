@@ -44,7 +44,12 @@ impl HireSettleContract {
             .persistent()
             .get(&DataKey3::EscrowBalance(engagement_id.clone()));
 
-        let balance_matches = escrow_balance == Some(expected_escrow);
+        // Issue #755: an offer still awaiting its `fund_on_accept` escrow holds none.
+        let balance_matches = if Self::is_pending_funding(&env, &engagement_id) {
+            escrow_balance.unwrap_or(0) == 0
+        } else {
+            escrow_balance == Some(expected_escrow)
+        };
         let amounts_in_range = released >= 0
             && refunded >= 0
             && released
@@ -62,9 +67,15 @@ impl HireSettleContract {
                 m.status == MilestoneStatus::Confirmed || m.status == MilestoneStatus::Resolved
             }),
             EngagementStatus::Offered => {
-                released == 0
+                // Issue #801: an auto-funded retainer share is carved out
+                // into `released_amount` at creation.
+                released == Self::retainer_carve_out_internal(&env, &engagement_id)
                     && engagement.milestones.iter().all(|m| match m.kind {
-                        MilestoneKind::Placement => m.status == MilestoneStatus::Pending,
+                        MilestoneKind::Placement
+                        | MilestoneKind::Shortlist(_)
+                        | MilestoneKind::Retainer(_) => {
+                            m.status == MilestoneStatus::Pending
+                        }
                         MilestoneKind::Retention => m.status == MilestoneStatus::Locked,
                     })
             }
@@ -146,6 +157,17 @@ impl HireSettleContract {
                     }
                 }
             }
+            // Issue #753: an unsettled candidate sign-on bonus is held in the
+            // same bucket as the other bonds.
+            if let Some(bonus) = env
+                .storage()
+                .persistent()
+                .get::<DataKey2, CandidateBonus>(&DataKey2::CandidateBonus(id.clone()))
+            {
+                if !bonus.settled {
+                    summed_bonds += bonus.amount;
+                }
+            }
             let engagement = Self::get_engagement_internal(&env, &id);
             for i in 0..engagement.milestones.len() {
                 if let Some(stream) = env
@@ -209,8 +231,8 @@ impl HireSettleContract {
 
     /// Admin transfers to `to` the tokens held by the contract beyond every
     /// tracked balance (see the module docs), and returns the amount sent.
-    /// Escrow, pooled balances, pull-payout credits, bonds, rebates and
-    /// streamed payouts are all excluded, so tracked funds can never be
+    /// Escrow, pooled balances, pull-payout credits, bonds, rebates,
+    /// streamed payouts and oracle stakes are all excluded, so tracked funds can never be
     /// withdrawn this way.
     ///
     /// When a config cosigner is set and `FN_RECOVER_STRAY_TOKENS` (7) is in
@@ -282,7 +304,9 @@ impl HireSettleContract {
         ]
         .into_iter()
         .map(|key| Self::token_aggregate(env, key))
-        .sum()
+        .sum::<i128>()
+            // Issue #788: placement oracle stakes.
+            + Self::oracle_staked_total(env, token)
     }
 
     fn token_aggregate(env: &Env, key: DataKey3) -> i128 {
