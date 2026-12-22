@@ -18281,3 +18281,131 @@ fn test_insurance_claim_by_non_admin_panics() {
 
     client.pay_insurance_claim(&recruiter, &id, &1_000_000, &Address::generate(&env));
 }
+
+// ============================================================
+// ISSUE #838 — ATTESTER REGISTRY
+// ============================================================
+
+#[test]
+fn test_recruiter_scoped_attester_attests_only_recruiters() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let attester = Address::generate(&env);
+    let recruiter = Address::generate(&env);
+    client.add_attester(&company, &attester, &AttesterScope::Recruiter);
+    assert_eq!(
+        client.get_attester_scope(&attester),
+        Some(AttesterScope::Recruiter)
+    );
+
+    client.attest_recruiter(&attester, &recruiter, &true);
+    assert!(client.is_recruiter_verified(&recruiter));
+    assert_eq!(
+        client
+            .get_recruiter_verification(&recruiter)
+            .unwrap()
+            .issuer,
+        attester
+    );
+}
+
+#[test]
+#[should_panic(expected = "AttesterNotAuthorized")]
+fn test_recruiter_scoped_attester_cannot_attest_company() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let attester = Address::generate(&env);
+    client.add_attester(&company, &attester, &AttesterScope::Recruiter);
+    client.attest_company(&attester, &Address::generate(&env), &true);
+}
+
+#[test]
+#[should_panic(expected = "AttesterNotAuthorized")]
+fn test_company_scoped_attester_cannot_attest_recruiter() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let attester = Address::generate(&env);
+    client.add_attester(&company, &attester, &AttesterScope::Company);
+    client.attest_recruiter(&attester, &Address::generate(&env), &true);
+}
+
+#[test]
+fn test_revoke_attester_badges_clears_only_its_own() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    let r1 = Address::generate(&env);
+    let c1 = Address::generate(&env);
+    let r2 = Address::generate(&env);
+    let c2 = Address::generate(&env);
+    client.add_attester(&company, &a, &AttesterScope::Both);
+    client.add_attester(&company, &b, &AttesterScope::Both);
+    client.attest_recruiter(&a, &r1, &true);
+    client.attest_company(&a, &c1, &true);
+    client.attest_recruiter(&b, &r2, &true);
+    client.attest_company(&b, &c2, &true);
+
+    assert_eq!(client.revoke_attester_badges(&company, &a), 2);
+    assert!(!client.is_recruiter_verified(&r1));
+    assert!(!client.is_company_verified(&c1));
+    assert!(client.is_recruiter_verified(&r2));
+    assert!(client.is_company_verified(&c2));
+    assert_eq!(client.get_recruiter_verification(&r2).unwrap().issuer, b);
+}
+
+#[test]
+fn test_revoke_leaves_badge_reissued_by_another_attester() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    let r = Address::generate(&env);
+    client.add_attester(&company, &a, &AttesterScope::Both);
+    client.add_attester(&company, &b, &AttesterScope::Both);
+    client.attest_recruiter(&a, &r, &true);
+    client.attest_recruiter(&b, &r, &true);
+
+    assert_eq!(client.revoke_attester_badges(&company, &a), 0);
+    assert!(client.is_recruiter_verified(&r));
+    assert_eq!(client.get_recruiter_verification(&r).unwrap().issuer, b);
+}
+
+#[test]
+fn test_company_verified_honours_admin_expiry() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let target = Address::generate(&env);
+    let expiry = env.ledger().sequence() + 100;
+    client.set_company_verified(&company, &target, &true, &expiry);
+    assert!(client.is_company_verified(&target));
+
+    advance_ledger(&env, 100);
+    assert!(!client.is_company_verified(&target));
+}
+
+#[test]
+fn test_company_verified_by_attester_does_not_expire() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let attester = Address::generate(&env);
+    let target = Address::generate(&env);
+    client.add_attester(&company, &attester, &AttesterScope::Company);
+    client.attest_company(&attester, &target, &true);
+    assert!(client.is_company_verified(&target));
+
+    advance_ledger(&env, 1_000_000);
+    assert!(client.is_company_verified(&target));
+}
+
+#[test]
+#[should_panic(expected = "AttesterNotAuthorized")]
+fn test_removed_attester_cannot_attest() {
+    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    let attester = Address::generate(&env);
+    client.add_attester(&company, &attester, &AttesterScope::Both);
+    client.remove_attester(&company, &attester);
+    assert_eq!(client.get_attester_scope(&attester), None);
+    client.attest_recruiter(&attester, &Address::generate(&env), &true);
+}
