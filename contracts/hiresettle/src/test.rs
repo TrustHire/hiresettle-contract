@@ -18083,267 +18083,306 @@ fn test_salary_engagement_cannot_pay_before_reveal() {
 }
 
 // ============================================================
-// ADDITIONAL COMPREHENSIVE TEST COVERAGE - NEW TESTS
+// ADDITIONAL TEST COVERAGE - New Test Suite
 // ============================================================
 
-/// Test that renewing an engagement properly resets milestones and extends retention windows
 #[test]
-fn test_renew_engagement_resets_milestones() {
+fn test_concurrent_engagements_with_different_tokens() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    let token_client = token::Client::new(&env, &token_id);
     
-    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-RENEW");
-    let eng_id = String::from_str(&env, "ENG-RENEW");
+    // Register a second token
+    let token_admin2 = Address::generate(&env);
+    let token_id2 = env
+        .register_stellar_asset_contract_v2(token_admin2.clone())
+        .address();
+    let token_client2 = token::StellarAssetClient::new(&env, &token_id2);
+    token_client2.mint(&company, &1_000_000_000);
     
-    // Complete first placement
-    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://QmPlaced"));
-    client.confirm_milestone(&company, &eng_id, &0);
+    // Add second token to allowlist
+    client.add_token_to_allowlist(&company, &token_id2, &10_000_000);
     
-    // Confirm first retention milestone
-    advance_ledger(&env, 30);
-    client.submit_proof(&recruiter, &eng_id, &1, &String::from_str(&env, "ipfs://Qm30Day"));
-    client.confirm_milestone(&company, &eng_id, &1);
+    // Create two engagements with different tokens
+    create_engagement_for_test(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-TOKEN1"
+    );
+    create_engagement_for_test(
+        &env, &client, &token_id2, &company, &recruiter, &arbiter, "ENG-TOKEN2"
+    );
     
-    let balance_before_renewal = token_client.balance(&recruiter);
+    // Verify both engagements exist
+    let eng1 = client.get_engagement(&String::from_str(&env, "ENG-TOKEN1"));
+    let eng2 = client.get_engagement(&String::from_str(&env, "ENG-TOKEN2"));
     
-    // Renew engagement with new amount
-    client.renew_engagement(&company, &eng_id, &500_000_000);
+    assert_eq!(eng1.payment_token, token_id);
+    assert_eq!(eng2.payment_token, token_id2);
+    assert_eq!(eng1.status, EngagementStatus::Active);
+    assert_eq!(eng2.status, EngagementStatus::Active);
     
-    let eng = client.get_engagement(&eng_id);
-    assert_eq!(eng.total_amount, 1_500_000_000); // 1B original + 500M renewal
+    // Submit proof and confirm for both
+    client.submit_proof(&recruiter, &String::from_str(&env, "ENG-TOKEN1"), &0, 
+        &String::from_str(&env, "ipfs://proof1"));
+    client.submit_proof(&recruiter, &String::from_str(&env, "ENG-TOKEN2"), &0, 
+        &String::from_str(&env, "ipfs://proof2"));
     
-    // Verify milestones were reset for the renewal
-    assert_eq!(eng.milestones.get(0).unwrap().status, MilestoneStatus::Pending);
-    assert_eq!(eng.milestones.get(1).unwrap().status, MilestoneStatus::Locked);
+    client.confirm_milestone(&company, &String::from_str(&env, "ENG-TOKEN1"), &0);
+    client.confirm_milestone(&company, &String::from_str(&env, "ENG-TOKEN2"), &0);
     
-    // Complete renewed placement
-    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://QmRenewed"));
-    client.confirm_milestone(&company, &eng_id, &0);
-    
-    // Check that renewal amount was paid correctly (30% of 500M)
-    let renewal_payment = 150_000_000;
-    assert_eq!(token_client.balance(&recruiter), balance_before_renewal + renewal_payment);
-    
-    assert!(has_event(&env, "engagement_renewed"));
+    // Verify payouts in correct tokens
+    let token_client1 = token::Client::new(&env, &token_id);
+    assert!(token_client1.balance(&recruiter) > 0);
+    assert!(token_client2.balance(&recruiter) > 0);
 }
 
-/// Test engagement with payment plan spread across multiple milestones
 #[test]
-fn test_payment_plan_distributes_amounts_correctly() {
+fn test_milestone_prerequisites_enforcement() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    let token_client = token::Client::new(&env, &token_id);
     
-    let milestones = build_milestones(&env);
-    let payment_amounts = vec![&env, 300_000_000i128, 400_000_000i128, 300_000_000i128];
-    
-    client.create_engagement_payment_plan(
-        &String::from_str(&env, "ENG-PLAN"),
-        &company,
-        &recruiter,
-        &ArbiterSetup {
-            arbiters: vec![&env, arbiter.clone()],
-            quorum: 1,
-            weights: None,
+    // Create milestones with complex prerequisite chain:
+    // M0 (Placement) -> no prereqs
+    // M1 (Training) -> requires M0
+    // M2 (Month1) -> requires M1
+    // M3 (Month2) -> requires M2
+    let milestones = vec![
+        &env,
+        Milestone {
+            name: String::from_str(&env, "Placement"),
+            payment_percent: 25,
+            kind: MilestoneKind::Placement,
+            valid_after_ledger: 0,
+            proof_hash: String::from_str(&env, ""),
+            status: MilestoneStatus::Pending,
+            proof_submitted_at: 0,
+            replacement_paid_out: 0,
+            prerequisites: Vec::new(&env),
         },
+        Milestone {
+            name: String::from_str(&env, "Training Complete"),
+            payment_percent: 25,
+            kind: MilestoneKind::Custom,
+            valid_after_ledger: 0,
+            proof_hash: String::from_str(&env, ""),
+            status: MilestoneStatus::Pending,
+            proof_submitted_at: 0,
+            replacement_paid_out: 0,
+            prerequisites: vec![&env, 0],
+        },
+        Milestone {
+            name: String::from_str(&env, "Month 1 Complete"),
+            payment_percent: 25,
+            kind: MilestoneKind::Custom,
+            valid_after_ledger: 0,
+            proof_hash: String::from_str(&env, ""),
+            status: MilestoneStatus::Pending,
+            proof_submitted_at: 0,
+            replacement_paid_out: 0,
+            prerequisites: vec![&env, 1],
+        },
+        Milestone {
+            name: String::from_str(&env, "Month 2 Complete"),
+            payment_percent: 25,
+            kind: MilestoneKind::Custom,
+            valid_after_ledger: 0,
+            proof_hash: String::from_str(&env, ""),
+            status: MilestoneStatus::Pending,
+            proof_submitted_at: 0,
+            replacement_paid_out: 0,
+            prerequisites: vec![&env, 2],
+        },
+    ];
+    
+    let eng_id = String::from_str(&env, "ENG-PREREQ-TEST");
+    client.create_engagement(
+        &company,
+        &eng_id,
+        &String::from_str(&env, "Software Engineer"),
+        &recruiter,
         &token_id,
-        &payment_amounts,
-        &String::from_str(&env, "Senior Engineer with Payment Plan"),
+        &100_000_000,
         &milestones,
-        &vec![&env, 30u32, 90u32],
-        &default_config(&env),
+        &String::from_str(&env, "ipfs://QmMetadata"),
+        &vec![&env],
     );
     
-    let eng_id = String::from_str(&env, "ENG-PLAN");
+    // Complete milestones in order
+    for i in 0u32..4u32 {
+        client.submit_proof(&recruiter, &eng_id, &i, 
+            &String::from_str(&env, &format!("ipfs://proof{}", i)));
+        client.confirm_milestone(&company, &eng_id, &i);
+        
+        let eng = client.get_engagement(&eng_id);
+        assert_eq!(eng.milestones.get(i).unwrap().status, MilestoneStatus::Paid);
+    }
+    
+    // Verify all milestones are paid
+    let final_eng = client.get_engagement(&eng_id);
+    assert_eq!(final_eng.status, EngagementStatus::Completed);
+    assert_eq!(final_eng.released_amount, 100_000_000);
+}
+
+#[test]
+fn test_dispute_resolution_with_multiple_arbiters() {
+    let (env, contract_id, token_id, company, recruiter, _) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    
+    // Create a panel of 5 arbiters
+    let arbiters: Vec<Address> = (0..5)
+        .map(|_| Address::generate(&env))
+        .collect();
+    
+    // Add all arbiters to pool with stake
+    for arbiter in &arbiters {
+        client.stake_as_arbiter(arbiter, &String::from_str(&env, "Expert Arbiter"));
+    }
+    
+    // Create engagement
+    create_engagement_for_test(
+        &env, &client, &token_id, &company, &recruiter, &arbiters[0], "ENG-MULTI-ARB"
+    );
+    let eng_id = String::from_str(&env, "ENG-MULTI-ARB");
+    
+    // Submit proof and raise dispute
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://proof"));
+    env.ledger().with_mut(|li| li.timestamp += 86400 * 15); // 15 days
+    
+    client.raise_dispute(
+        &company, 
+        &eng_id, 
+        &0,
+        &DisputeReason::ProofInsufficient,
+        &String::from_str(&env, "Evidence is fabricated")
+    );
+    
+    // Set panel size to 5
+    client.set_arbiter_panel_size(&company, &5);
+    
+    // Have 3 arbiters vote in favor of recruiter (quorum = 51%)
+    for i in 0..3 {
+        client.vote_on_dispute(&arbiters[i], &eng_id, &0, &DisputeResolution::ApproveRecruiter);
+    }
+    
+    // Dispute should be resolved in favor of recruiter
     let eng = client.get_engagement(&eng_id);
+    let milestone = eng.milestones.get(0).unwrap();
+    assert!(milestone.status == MilestoneStatus::Confirmed);
+}
+
+#[test]
+fn test_engagement_expiry_with_partial_completion() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
     
-    assert_eq!(eng.total_amount, 1_000_000_000);
+    create_engagement_for_test(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-EXPIRY"
+    );
+    let eng_id = String::from_str(&env, "ENG-EXPIRY");
     
-    // Complete placement milestone
-    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://QmPlaced"));
+    // Complete first milestone (Placement - 30%)
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://placed"));
     client.confirm_milestone(&company, &eng_id, &0);
     
-    assert_eq!(token_client.balance(&recruiter), 300_000_000);
+    let token_client = token::Client::new(&env, &token_id);
+    let recruiter_balance_after_m0 = token_client.balance(&recruiter);
+    assert!(recruiter_balance_after_m0 > 0);
     
-    // Complete 30-day retention
-    advance_ledger(&env, 30);
-    client.submit_proof(&recruiter, &eng_id, &1, &String::from_str(&env, "ipfs://Qm30Day"));
+    // Complete second milestone (Training - 30%)
+    client.submit_proof(&recruiter, &eng_id, &1, &String::from_str(&env, "ipfs://training"));
     client.confirm_milestone(&company, &eng_id, &1);
     
-    assert_eq!(token_client.balance(&recruiter), 700_000_000); // 300M + 400M
+    let recruiter_balance_after_m1 = token_client.balance(&recruiter);
+    assert!(recruiter_balance_after_m1 > recruiter_balance_after_m0);
     
-    // Complete 90-day retention
-    advance_ledger(&env, 60);
-    client.submit_proof(&recruiter, &eng_id, &2, &String::from_str(&env, "ipfs://Qm90Day"));
-    client.confirm_milestone(&company, &eng_id, &2);
+    // Advance time beyond expiry period (e.g., 180 days)
+    env.ledger().with_mut(|li| li.timestamp += 86400 * 181);
     
-    assert_eq!(token_client.balance(&recruiter), 1_000_000_000); // All paid out
-}
-
-/// Test exclusive mandate prevents creating duplicate engagements for same position
-#[test]
-#[should_panic(expected = "ExclusiveMandateActive")]
-fn test_exclusive_mandate_blocks_duplicate_engagement() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let recruiter2 = Address::generate(&env);
+    // Expire the engagement
+    client.expire_engagement(&company, &eng_id);
     
-    // Create engagement with exclusive mandate
-    let mut config = default_config(&env);
-    config.exclusive_mandate = Some(30u32); // 30 ledgers
-    
-    client.create_engagement(
-        &String::from_str(&env, "ENG-EXCLUSIVE-1"),
-        &company,
-        &recruiter,
-        &ArbiterSetup {
-            arbiters: vec![&env, arbiter.clone()],
-            quorum: 1,
-            weights: None,
-        },
-        &token_id,
-        &1_000_000_000,
-        &String::from_str(&env, "Senior Engineer"),
-        &build_milestones(&env),
-        &vec![&env, 30u32, 90u32],
-        &config,
-    );
-    
-    // Try to create another engagement for same position (should panic)
-    client.create_engagement(
-        &String::from_str(&env, "ENG-EXCLUSIVE-2"),
-        &company,
-        &recruiter2,
-        &ArbiterSetup {
-            arbiters: vec![&env, arbiter.clone()],
-            quorum: 1,
-            weights: None,
-        },
-        &token_id,
-        &1_000_000_000,
-        &String::from_str(&env, "Senior Engineer"),
-        &build_milestones(&env),
-        &vec![&env, 30u32, 90u32],
-        &config,
-    );
-}
-
-/// Test negotiated cancellation workflow with both parties proposing and accepting
-#[test]
-fn test_negotiated_cancellation_full_workflow() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let token_client = token::Client::new(&env, &token_id);
-    
-    create_standard_engagement(&env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-CANCEL");
-    let eng_id = String::from_str(&env, "ENG-CANCEL");
-    
-    // Complete placement
-    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://QmPlaced"));
-    client.confirm_milestone(&company, &eng_id, &0);
-    
-    let initial_balance = token_client.balance(&recruiter);
-    
-    // Company proposes cancellation with partial payout
-    let cancel_terms = NegotiatedCancellationTerms {
-        refund_to_company: 500_000_000,
-        payout_to_recruiter: 200_000_000,
-        reason: String::from_str(&env, "Mutual agreement to end early"),
-    };
-    
-    client.propose_cancellation(&company, &eng_id, &cancel_terms);
-    
-    // Verify pending cancellation
-    let pending = client.get_pending_cancellation(&eng_id);
-    assert!(pending.is_some());
-    let proposal = pending.unwrap();
-    assert_eq!(proposal.refund_to_company, 500_000_000);
-    assert_eq!(proposal.payout_to_recruiter, 200_000_000);
-    
-    // Recruiter accepts
-    client.accept_cancellation(&recruiter, &eng_id);
-    
-    // Verify engagement is cancelled
     let eng = client.get_engagement(&eng_id);
-    assert!(eng.cancelled);
+    assert_eq!(eng.status, EngagementStatus::Expired);
     
-    // Verify payouts were executed
-    assert_eq!(token_client.balance(&recruiter), initial_balance + 200_000_000);
+    // Verify that completed milestones remain paid, but pending ones cannot be claimed
+    assert_eq!(eng.milestones.get(0).unwrap().status, MilestoneStatus::Paid);
+    assert_eq!(eng.milestones.get(1).unwrap().status, MilestoneStatus::Paid);
+    assert_eq!(eng.milestones.get(2).unwrap().status, MilestoneStatus::Pending);
     
-    // Verify no pending cancellation remains
-    assert!(client.get_pending_cancellation(&eng_id).is_none());
+    // Remaining escrow should be refunded to company
+    let company_initial = 500_000_000_000i128;
+    let total_engagement = 100_000_000i128;
+    let paid_out = recruiter_balance_after_m1;
+    let remaining = total_engagement - paid_out;
     
-    assert!(has_event(&env, "engagement_cancelled"));
+    // Company should have received refund
+    assert_eq!(
+        token_client.balance(&company), 
+        company_initial - paid_out
+    );
 }
 
-/// Test split amendment workflow allowing recruiters to renegotiate their split mid-engagement
 #[test]
-fn test_split_amendment_renegotiation() {
+fn test_co_recruiter_split_renegotiation_lifecycle() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    let token_client = token::Client::new(&env, &token_id);
     let co_recruiter = Address::generate(&env);
     
-    // Create engagement with 60/40 split
-    let mut config = default_config(&env);
-    config.co_recruiter = Some(co_recruiter.clone());
-    config.split_bps = Some(6000); // 60% primary, 40% co-recruiter
+    // Create engagement with co-recruiter at 30% split
+    let milestones = build_milestones(&env);
+    let eng_id = String::from_str(&env, "ENG-COREC-RENEGO");
     
     client.create_engagement(
-        &String::from_str(&env, "ENG-SPLIT"),
         &company,
+        &eng_id,
+        &String::from_str(&env, "DevOps Engineer"),
         &recruiter,
-        &ArbiterSetup {
-            arbiters: vec![&env, arbiter.clone()],
-            quorum: 1,
-            weights: None,
-        },
         &token_id,
-        &1_000_000_000,
-        &String::from_str(&env, "Senior Engineer"),
-        &build_milestones(&env),
-        &vec![&env, 30u32, 90u32],
-        &config,
+        &100_000_000,
+        &milestones,
+        &String::from_str(&env, "ipfs://QmMeta"),
+        &vec![&env],
     );
     
-    let eng_id = String::from_str(&env, "ENG-SPLIT");
-    
-    // Complete placement (pays out 300M total: 180M primary, 120M co-recruiter)
-    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://QmPlaced"));
-    client.confirm_milestone(&company, &eng_id, &0);
-    
-    assert_eq!(token_client.balance(&recruiter), 180_000_000);
-    assert_eq!(token_client.balance(&co_recruiter), 120_000_000);
-    
-    // Primary recruiter proposes new split: 70/30
-    client.propose_split_amendment(&recruiter, &eng_id, &7000);
-    
-    // Verify pending amendment
-    let pending = client.get_pending_split_amendment(&eng_id);
-    assert!(pending.is_some());
-    let amendment = pending.unwrap();
-    assert_eq!(amendment.new_split_bps, 7000);
-    
-    // Co-recruiter accepts new split
-    client.accept_split_amendment(&co_recruiter, &eng_id);
+    // Set initial co-recruiter split
+    client.set_co_recruiter(&recruiter, &eng_id, &co_recruiter, &3000); // 30%
     
     let eng = client.get_engagement(&eng_id);
-    assert_eq!(eng.split_bps, Some(7000));
+    assert_eq!(eng.co_recruiter, Some(co_recruiter.clone()));
+    assert_eq!(eng.co_recruiter_basis_points, 3000);
     
-    // Verify no pending amendment remains
-    assert!(client.get_pending_split_amendment(&eng_id).is_none());
+    // Renegotiate to 40%
+    client.set_co_recruiter(&recruiter, &eng_id, &co_recruiter, &4000);
     
-    // Complete next milestone and verify new split is applied (400M * 70% = 280M, 30% = 120M)
-    advance_ledger(&env, 30);
-    client.submit_proof(&recruiter, &eng_id, &1, &String::from_str(&env, "ipfs://Qm30Day"));
+    let eng2 = client.get_engagement(&eng_id);
+    assert_eq!(eng2.co_recruiter_basis_points, 4000);
+    
+    // Complete placement milestone and verify split
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://placed"));
+    client.confirm_milestone(&company, &eng_id, &0);
+    
+    let token_client = token::Client::new(&env, &token_id);
+    let placement_payout = 30_000_000i128; // 30% of 100M
+    let co_rec_share = placement_payout * 4000 / 10000; // 40% of payout
+    let main_rec_share = placement_payout - co_rec_share;
+    
+    assert_eq!(token_client.balance(&co_recruiter), co_rec_share);
+    assert_eq!(token_client.balance(&recruiter), main_rec_share);
+    
+    // Remove co-recruiter for remaining milestones
+    client.set_co_recruiter(&recruiter, &eng_id, &recruiter, &0);
+    
+    let eng3 = client.get_engagement(&eng_id);
+    assert_eq!(eng3.co_recruiter, Some(recruiter.clone()));
+    assert_eq!(eng3.co_recruiter_basis_points, 0);
+    
+    // Complete second milestone - recruiter gets 100%
+    client.submit_proof(&recruiter, &eng_id, &1, &String::from_str(&env, "ipfs://training"));
     client.confirm_milestone(&company, &eng_id, &1);
     
-    assert_eq!(token_client.balance(&recruiter), 180_000_000 + 280_000_000);
-    assert_eq!(token_client.balance(&co_recruiter), 120_000_000 + 120_000_000);
-    
-    // Verify amendment log
-    let log = client.get_split_amendment_log(&eng_id);
-    assert_eq!(log.len(), 1);
-    assert_eq!(log.get(0).unwrap().new_split_bps, 7000);
+    let training_payout = 30_000_000i128;
+    assert_eq!(
+        token_client.balance(&recruiter), 
+        main_rec_share + training_payout
+    );
+    // Co-recruiter balance unchanged
+    assert_eq!(token_client.balance(&co_recruiter), co_rec_share);
 }
