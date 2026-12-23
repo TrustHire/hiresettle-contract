@@ -1798,6 +1798,234 @@ In both cases the function signature is identical; only the authenticated caller
 changes. Integrators adding a cosigner do not need new entry points — they simply
 route the existing call through the cosigner's key.
 
+## Candidate Ownership and Duplicate Detection
+
+Two independent mechanisms stop one candidate from being introduced to the same company twice. They use different commitment types, so keep them apart:
+
+| Mechanism | Stored under | Commitment type | Window setter (admin) | Panic |
+|-----------|--------------|-----------------|-----------------------|-------|
+| Ownership (#675) | `DataKey4::CandidateOwner(company, commitment)` | `String` | `set_candidate_ownership_window` | `CandidateOwned` |
+| Duplicate detection (#573) | `DataKey3::CandidatePlacement(company, commitment)` | `BytesN<32>` | `set_candidate_duplicate_window` | `DuplicateCandidate` |
+
+Both windows default to `0`, which disables the check. The company hashes the candidate identity off-chain; no plaintext identifier is stored on-chain.
+
+### Ownership window
+
+The first recruiter to register a `(company, commitment)` pair owns that introduction for the configured window.
+
+```bash
+# Admin: ownership lasts 17280 ledgers (about one day at ~5 s per ledger)
+stellar contract invoke --id <CONTRACT_ID> --source admin --network testnet \
+  -- set_candidate_ownership_window --admin <ADMIN_ADDRESS> --ledgers 17280
+
+# Recruiter who runs the engagement registers the commitment
+stellar contract invoke --id <CONTRACT_ID> --source recruiter --network testnet \
+  -- register_candidate_commitment \
+  --recruiter <RECRUITER_ADDRESS> \
+  --engagement_id "ENG-TEST-001" \
+  --commitment "candidate-commitment-hash"
+```
+
+- `set_candidate_ownership_window(admin, ledgers: u32)` (`candidate_ownership.rs`) is admin-only. It emits `candidate_ownership_window_set`. `get_candidate_ownership_window() -> u32` returns the value, default `0`.
+- `register_candidate_commitment(recruiter, engagement_id: String, commitment: String)` (`candidate_ownership.rs`) requires the recruiter's auth and panics `"unauthorized"` unless `recruiter` is the recruiter of `engagement_id`. While the window is open and another recruiter owns the pair, it panics `"CandidateOwned"`. Once the window has elapsed, registering again transfers ownership to the new recruiter. The current owner re-registering refreshes `registered_at_ledger`. When the window is `0`, nothing is recorded and no panic is raised.
+- `get_candidate_owner(company: Address, commitment: String) -> Option<CandidateOwner>` returns `None` when the window is `0`, when the window has elapsed, when ownership was cleared, or when nothing was registered.
+- `CandidateOwner` (`types.rs`) has three fields: `recruiter: Address`, `engagement_id: String`, and `registered_at_ledger: u32`. Ownership expires at `registered_at_ledger + window`.
+
+**Cancellation clears ownership.** `clear_candidate_ownership` (`candidate_ownership.rs`) removes the owner record only when its `engagement_id` matches the engagement being ended. It runs from `cancel_engagement_internal` (reached by `cancel_engagement` and `cancel_engagement_with_reason`), `accept_cancellation`, `withdraw_offer`, `close_engagement_at_end` and `emergency_exit`. The engagement's commitment is looked up through `CandidateCommitmentIndex`, which is written only while the ownership window is above `0`.
+
+### Duplicate-candidate window
+
+`submit_proof_with_candidate(recruiter, engagement_id, milestone_index, proof_hash, candidate_commitment: BytesN<32>)` (`milestones.rs`) submits a Placement proof and records the candidate hash against the company.
+
+```bash
+stellar contract invoke --id <CONTRACT_ID> --source recruiter --network testnet \
+  -- submit_proof_with_candidate \
+  --recruiter <RECRUITER_ADDRESS> \
+  --engagement_id "ENG-TEST-001" \
+  --milestone_index 0 \
+  --proof_hash "ipfs://placement-proof" \
+  --candidate_commitment "<64_HEX_CHARS_SHA256>"
+```
+
+- The milestone at `milestone_index` must be of kind `Placement`, or the call panics `"CandidateCommitmentRequiresPlacement"`. An empty `proof_hash` panics `"InvalidProofHash"`. A `proof_hash` longer than the configured maximum panics `"ProofHashTooLong"`.
+- When the window is above `0` and the same company last placed this commitment at ledger `placed_at` with `current_ledger - placed_at <= window`, the call panics `"DuplicateCandidate"`. The check runs before the proof is stored.
+- On success the contract stores `CandidateCommitment(engagement_id, milestone_index)` and `CandidatePlacement(company, candidate_commitment) = (engagement_id, current_ledger)`. A later accepted placement overwrites the earlier record.
+- `set_candidate_duplicate_window(admin, window_ledgers: u32)` (`milestones.rs`) is admin-only and emits `candidate_duplicate_window_set`. `set_duplicate_candidate_window` is an alias with the same arguments. `0` disables the check while commitments are still recorded.
+- `get_candidate_duplicate_window() -> u32` and its alias `get_duplicate_candidate_window() -> u32` return the window, default `0`.
+- `get_candidate_placement(company: Address, commitment: BytesN<32>) -> Option<(String, u32)>` (`queries.rs`) returns the `(engagement_id, ledger)` pair stored by the last placement.
+
+`CandidatePlacement` is a `DataKey3` variant that holds a `(String, u32)` tuple. It is not a struct.
+
+---
+
+## Escrow Safety Limits
+
+Five admin-controlled limits bound how much value can enter, sit in, or leave escrow. They are checked in the same places the funds move: engagement creation and top-up (amount caps), `adjust_escrow` in `helpers.rs` (TVL cap and outflow breaker), and the token allowlist (token lifecycle). All setters are admin-only and panic `"unauthorized"` for any other caller.
+
+| Limit | Setter | Getter | Enforced when |
+|-------|--------|--------|---------------|
+| Max engagement amount | `set_max_amount` / `set_token_max_amount` | `get_max_amount` / `get_token_max_amount` / `get_effective_max_amount` | `create_engagement`, `top_up_escrow` |
+| Per-token TVL cap | `set_token_tvl_cap` | `get_token_tvl_cap`, `get_token_tvl` | Any funding that raises a token's TVL |
+| Per-token outflow limit | `set_token_outflow_limit` | `get_token_outflow_limit`, `get_circuit_breaker_state` | Any transfer out of escrow |
+| Token lifecycle | `deprecate_token`, `add_allowed_token`, `remove_allowed_token` | `get_token_status` | Engagement creation and top-up |
+
+### Maximum engagement amount
+
+- `set_max_amount(admin, amount: i128)` (`admin.rs`) sets the admin-wide maximum in the token's smallest unit. `0` means unlimited. A positive value below the admin-wide minimum (`get_min_amount`) panics `"InvalidMaxAmount"`.
+- `set_token_max_amount(admin, token, amount: i128)` (`admin.rs`) sets a per-token override. A value `<= 0`, or one below the token's effective minimum (`get_effective_min_amount`), panics `"InvalidMaxAmount"`.
+- `remove_token_max_amount(admin, token)` removes the override so the token falls back to the admin-wide value.
+- `get_token_max_amount(token) -> Option<i128>` returns the override, or `None`.
+- `get_effective_max_amount(token) -> i128` (`queries.rs`) returns the override if one exists, otherwise `get_max_amount()`. This is the ceiling that is enforced. `0` means unlimited.
+
+Both `create_engagement` and `top_up_escrow(company, engagement_id, amount: i128)` (`engagement.rs`) panic `"AmountAboveMaximum"` when the amount exceeds a non-zero effective maximum.
+
+```bash
+# Admin: cap this token at 10,000 whole units (7 decimals) for this token only
+stellar contract invoke --id <CONTRACT_ID> --source admin --network testnet \
+  -- set_token_max_amount --admin <ADMIN_ADDRESS> \
+  --token <TOKEN_ADDRESS> --amount 100000000000
+```
+
+### TVL cap
+
+`set_token_tvl_cap(admin, token, cap: i128)` (`admin.rs`) sets the most escrow the contract may hold for `token`. A `cap <= 0` panics `"InvalidTvlCap"`.
+
+- `adjust_escrow` (`helpers.rs`) checks every positive delta. If `get_token_tvl(token) + delta` would be greater than the cap, the call panics `"TokenTvlCapExceeded"`. Payouts and refunds, which are negative deltas, are never blocked by the cap.
+- `get_token_tvl_cap(token) -> Option<i128>` returns the cap, and `get_token_tvl(token) -> i128` returns the running total.
+- No function removes a cap. A cap is replaced by calling `set_token_tvl_cap` again with a new value.
+
+### Outflow circuit breaker
+
+`set_token_outflow_limit(admin, token, limit: i128)` (`admin.rs`) sets the rolling outflow limit in stroops for `token`. A `limit <= 0` panics `"InvalidOutflowLimit"`. If the setter is cosigner-gated, the call is deferred to the proposal and accept flow and returns without writing.
+
+How the breaker works (`enforce_outflow_limit` in `helpers.rs`):
+
+1. Every negative `adjust_escrow` delta, meaning every transfer out of escrow, is measured. A limit of `0` disables the breaker.
+2. The window is `DEFAULT_CIRCUIT_BREAKER_WINDOW_LEDGERS` = 17,280 ledgers. It is a fixed constant and cannot be configured.
+3. When a new outflow arrives at or after `window_start_ledger + 17280`, the window opens at the current ledger and `window_outflow` resets to `0`.
+4. If `window_outflow + amount` would exceed the limit, the breaker trips. It sets `tripped = true`, emits `circuit_breaker_tripped` with `(limit, projected)`, and panics `"CircuitBreaker"`.
+5. After the breaker has tripped, every later outflow for that token panics `"CircuitBreaker"`.
+
+**Reset behaviour.** The rolling window resets its counter on a new outflow after the 17,280-ledger window has passed. The `tripped` flag does not reset. No function in the contract clears it, so a token that has tripped stays blocked for outflows until the contract's storage is changed by other means. The breaker does not pause the token or the contract. It only blocks outflows for that token.
+
+`get_circuit_breaker_state(token) -> CircuitBreakerState` (`queries.rs`) returns the stored state. If none has been written, it returns `window_start_ledger` set to the current ledger, `window_outflow: 0` and `tripped: false`. `CircuitBreakerState` (`types.rs`) has three fields: `window_start_ledger: u32`, `window_outflow: i128` and `tripped: bool`.
+
+### Token lifecycle and top-up grace period
+
+`TokenStatus` (`enums.rs`) has three variants. `get_token_status(token)` returns the stored value, and a token with no stored status reads as `Allowed`.
+
+| Variant | Meaning |
+|---------|---------|
+| `Allowed` | Accepts new engagements and top-ups |
+| `Deprecated(sunset_ledger: u32)` | New engagements are blocked immediately. Top-ups are blocked once the ledger is after `sunset_ledger`. |
+| `Removed` | Set by `remove_allowed_token`. New engagements and top-ups panic `"TokenNotAllowed"`. |
+
+- `deprecate_token(admin, token, sunset_ledger: u32)` (`admin.rs`) sets `Deprecated(sunset_ledger)` and emits `token_deprecated`. Any engagement creation with that token panics `"TokenDeprecated"`.
+- Top-ups are still accepted while the ledger is at or before `sunset_ledger`. After that they panic `"TokenDeprecated"`.
+- The status is checked only by engagement creation and top-up. Existing engagements keep settling normally.
+- `add_allowed_token(admin, token)` sets the status back to `Allowed`. `remove_allowed_token(admin, token)` sets it to `Removed`.
+
+```bash
+# Admin: stop new engagements in this token now; top-ups stop after ledger 60000000
+stellar contract invoke --id <CONTRACT_ID> --source admin --network testnet \
+  -- deprecate_token --admin <ADMIN_ADDRESS> \
+  --token <TOKEN_ADDRESS> --sunset_ledger 60000000
+```
+
+---
+
+## Commit-Reveal Voting and the Dispute Evidence Window
+
+A dispute runs through a fixed sequence of phases, measured in ledgers from the ledger where `raise_dispute` stored `DisputeRaisedAt`. Let `E` be `get_evidence_window()` and `C` be `get_commit_phase_ledgers()`:
+
+```mermaid
+flowchart LR
+    R["raise_dispute<br/>ledger = raised_at"] --> EV["Evidence window<br/>attach_dispute_evidence<br/>while ledger < raised_at + E"]
+    EV --> CM["Commit phase<br/>commit_vote<br/>ledger in [raised_at + E, raised_at + C]"]
+    CM --> RV["Reveal phase<br/>reveal_vote<br/>ledger > raised_at + C and >= raised_at + E"]
+    RV --> RS["Resolution<br/>a reveal brings one side to quorum"]
+```
+
+Commit and reveal both panic `"EvidenceWindowOpen"` until the evidence window has closed. If `E > C`, the commit phase is empty, and `commit_vote` can never succeed. Keep `E <= C`. The default for `E` is `0`, which means arbiters can vote immediately. The default for `C` is 60 ledgers.
+
+If a mediator was set with a mediation period, commit and reveal also panic `"MediationInProgress"` until that period ends (see `get_engagement_mediation`).
+
+### Enabling commit-reveal voting
+
+Commit-reveal is a global switch. It is off by default, and `is_commit_reveal_voting_enabled() -> bool` reads it.
+
+- `set_commit_reveal_voting(admin, enabled: bool)` (`disputes.rs`) sets the switch and emits `commit_reveal_voting_set`.
+- While it is on, `cast_arbiter_vote` panics `"CommitRevealRequired"` and `cast_arbiter_split_vote` panics `"CommitRevealSplitUnsupported"`. Binary votes must go through `commit_vote` and `reveal_vote`.
+- `set_commit_phase_ledgers(admin, ledgers: u32)` (`disputes.rs`) sets the length of the commit phase. A value of `0` panics `"InvalidCommitPhaseLedgers"`, because an instant commit phase cannot hide votes. `get_commit_phase_ledgers() -> u32` returns the value, default `60`.
+
+```bash
+stellar contract invoke --id <CONTRACT_ID> --source admin --network testnet \
+  -- set_commit_reveal_voting --admin <ADMIN_ADDRESS> --enabled true
+
+stellar contract invoke --id <CONTRACT_ID> --source admin --network testnet \
+  -- set_commit_phase_ledgers --admin <ADMIN_ADDRESS> --ledgers 120
+```
+
+### Commit and reveal
+
+`hash_vote_commitment(vote: bool, salt: BytesN<32>) -> BytesN<32>` (`disputes.rs`) computes `sha256(vote_byte || salt)`, where `vote_byte` is `0x01` for `true` and `0x00` for `false`. The arbiter keeps `salt` secret until the reveal.
+
+```bash
+stellar contract invoke --id <CONTRACT_ID> --network testnet \
+  -- hash_vote_commitment --vote true --salt "<32_BYTE_HEX_SALT>"
+```
+
+**`commit_vote(arbiter, engagement_id, milestone_index: u32, commitment: BytesN<32>)`** (`disputes.rs`) stores the hash and reveals nothing. It requires the arbiter's auth and panics as follows:
+
+- `"CommitRevealDisabled"`: the switch is off.
+- `"unauthorized"`: the caller is neither an arbiter nor an arbiter's delegate.
+- `"engagement is not active"`, or `"milestone is not in disputed status"`.
+- `"EvidenceWindowOpen"`: the evidence window has not closed.
+- `"ArbiterRecused"`, or `"MixedVoteModes"` when a split vote already exists for this dispute.
+- `"no dispute in progress"`: no `DisputeRaisedAt` is recorded.
+- `"CommitPhaseClosed"`: the ledger is after `raised_at + C`.
+- `"AlreadyCommitted"`: this arbiter has already committed for this milestone.
+
+**`reveal_vote(arbiter, engagement_id, milestone_index: u32, vote: bool, salt: BytesN<32>, rationale_hash: Option<String>)`** (`disputes.rs`) opens the commitment and counts the vote. Reveals are accepted only after the commit phase has closed. It panics as follows:
+
+- `"CommitRevealDisabled"`, `"engagement is not active"`, `"milestone is not in disputed status"`, `"EvidenceWindowOpen"`, `"ArbiterRecused"` and `"no dispute in progress"`, as in `commit_vote`.
+- `"RevealPhaseNotOpen"`: the ledger is at or before `raised_at + C`.
+- `"NoVoteCommitted"`: the arbiter never committed.
+- `"AlreadyRevealed"`: this commitment has already been revealed.
+- `"InvalidVoteReveal"`: the recomputed `sha256(vote || salt)` does not match the stored commitment.
+- `"duplicate vote"`: the arbiter already has a counted vote for this milestone.
+
+A successful reveal adds the vote to the tally. `rationale_hash` is stored with the vote. If it is `None`, an empty string is stored. When the approve weight reaches quorum, the recruiter is paid and the dispute resolves. When the reject weight passes `total_weight - quorum`, the dispute resolves in the company's favour. Commitments that are never revealed count as no vote.
+
+```bash
+# Commit phase
+stellar contract invoke --id <CONTRACT_ID> --source arbiter --network testnet \
+  -- commit_vote --arbiter <ARBITER_ADDRESS> --engagement_id "ENG-TEST-001" \
+  --milestone_index 0 --commitment "<32_BYTE_HEX_COMMITMENT>"
+
+# Reveal phase, after the commit phase has closed
+stellar contract invoke --id <CONTRACT_ID> --source arbiter --network testnet \
+  -- reveal_vote --arbiter <ARBITER_ADDRESS> --engagement_id "ENG-TEST-001" \
+  --milestone_index 0 --vote true --salt "<32_BYTE_HEX_SALT>"
+```
+
+### Dispute evidence window
+
+Before the arbiters vote, both sides can attach evidence hashes such as an IPFS CID.
+
+- `set_evidence_window(admin, ledgers: u32)` (`disputes.rs`) sets `E`. It emits `evidence_window_set`. `get_evidence_window() -> u32` returns the value, default `0`.
+- `attach_dispute_evidence(party, engagement_id, milestone_index: u32, evidence_hash: String)` (`disputes.rs`) is allowed while the ledger is below `raised_at + E`. The party must be the company, a registered disputer, or the recruiter. The company side (including a registered disputer) writes `company_hash`. The recruiter side writes `recruiter_hash`. Each side keeps one hash per dispute, and a later call replaces the earlier one. Other callers panic `"unauthorized"`. An empty hash panics `"InvalidEvidenceHash"`. A hash longer than the maximum proof-hash length panics `"EvidenceHashTooLong"`. Attaching after the window panics `"EvidenceWindowClosed"`. Attaching to a milestone that is not disputed panics `"milestone is not in disputed status"`.
+- `attach_candidate_evidence(candidate, engagement_id, milestone_index: u32, evidence_hash: String)` (`disputes.rs`) is the candidate's slot. Only the candidate configured on the engagement can call it. Otherwise it panics `"NoCandidateConfigured"` (no candidate set) or `"unauthorized"` (wrong caller). It follows the same window and hash rules.
+- `get_dispute_evidence(engagement_id, milestone_index: u32) -> Option<DisputeEvidence>` (`disputes.rs`) returns the stored hashes. `DisputeEvidence` (`types.rs`) has three fields: `company_hash: Option<String>`, `recruiter_hash: Option<String>` and `candidate_hash: Option<String>`.
+
+```bash
+stellar contract invoke --id <CONTRACT_ID> --source company --network testnet \
+  -- attach_dispute_evidence --party <COMPANY_ADDRESS> --engagement_id "ENG-TEST-001" \
+  --milestone_index 0 --evidence_hash "ipfs://<CID>"
+```
+
+---
+
 ## Public Function Reference
 
 ### Which write function do I call?
