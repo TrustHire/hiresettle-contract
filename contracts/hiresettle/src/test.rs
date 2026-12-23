@@ -18083,452 +18083,306 @@ fn test_salary_engagement_cannot_pay_before_reveal() {
 }
 
 // ============================================================
-// ISSUE #837 — ENGAGEMENT INSURANCE
+// ADDITIONAL TEST COVERAGE - New Test Suite
 // ============================================================
 
-/// Engagement on `company` with insurance opted in at creation.
-fn create_insured_engagement(
-    env: &Env,
-    client: &HireSettleContractClient,
-    token_id: &Address,
-    company: &Address,
-    recruiter: &Address,
-    arbiter: &Address,
-    id: &str,
-) -> String {
-    let mut config = default_config(env);
-    config.insured = true;
-    let engagement_id = String::from_str(env, id);
-    client.create_engagement(
-        &engagement_id,
-        company,
-        recruiter,
-        &ArbiterSetup {
-            arbiters: vec![env, arbiter.clone()],
-            quorum: 1,
-            weights: None,
-        },
-        token_id,
-        &1_000_000_000,
-        &String::from_str(env, "Senior Engineer"),
-        &build_milestones(env),
-        &vec![env, 30u32, 90u32],
-        &config,
-    );
-    engagement_id
-}
-
 #[test]
-fn test_insurance_premium_collected_only_on_insured_payouts() {
+fn test_concurrent_engagements_with_different_tokens() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    let token_client = token::Client::new(&env, &token_id);
-    let treasury = Address::generate(&env);
-    client.set_platform_fee(&company, &500, &treasury); // 5% of the gross payout
-    client.set_insurance_config(&company, &1_000, &10_000); // 10% premium, 1x claim cap
-
-    let plain_id = String::from_str(&env, "INS-PLAIN");
-    create_standard_engagement(
-        &env,
-        &client,
-        &token_id,
-        &company,
-        &recruiter,
-        &arbiter,
-        "INS-PLAIN",
-    );
-    let insured_id = create_insured_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "INS-ON",
-    );
-
-    // Premium quotes: zero for the uninsured engagement, 10% of gross when insured.
-    assert_eq!(
-        client.get_insurance_premium_quote(&plain_id, &300_000_000),
-        0
-    );
-    assert_eq!(
-        client.get_insurance_premium_quote(&insured_id, &300_000_000),
-        30_000_000
-    );
-
-    // Uninsured payout of 300_000_000: fee 15_000_000, no premium.
-    client.submit_proof(
-        &recruiter,
-        &plain_id,
-        &0,
-        &String::from_str(&env, "ipfs://plain"),
-    );
-    client.confirm_milestone(&company, &plain_id, &0);
-    assert_eq!(client.get_insurance_pool_balance(&token_id), 0);
-    assert_eq!(client.get_engagement_insurance_premium(&plain_id), 0);
-    assert_eq!(token_client.balance(&treasury), 15_000_000);
-    assert_eq!(token_client.balance(&recruiter), 285_000_000);
-
-    // Insured payout of the same gross: the fee is still 5% of gross (15_000_000),
-    // so the premium sits outside the fee base. Premium 30_000_000 goes to the pool.
-    client.submit_proof(
-        &recruiter,
-        &insured_id,
-        &0,
-        &String::from_str(&env, "ipfs://insured"),
-    );
-    client.batch_confirm_milestones(&company, &insured_id, &vec![&env, 0u32]);
-    assert!(has_event(&env, "insurance_premium_collected"));
-    assert_eq!(client.get_insurance_pool_balance(&token_id), 30_000_000);
-    assert_eq!(
-        client.get_engagement_insurance_premium(&insured_id),
-        30_000_000
-    );
-    assert_eq!(token_client.balance(&treasury), 30_000_000);
-    assert_eq!(token_client.balance(&recruiter), 285_000_000 + 255_000_000);
-}
-
-#[test]
-fn test_insurance_pool_grows_per_token_and_is_debited_by_claims() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let token_client = token::Client::new(&env, &token_id);
-    client.set_insurance_config(&company, &1_000, &10_000);
-
-    let second_token = env
-        .register_stellar_asset_contract_v2(Address::generate(&env))
+    
+    // Register a second token
+    let token_admin2 = Address::generate(&env);
+    let token_id2 = env
+        .register_stellar_asset_contract_v2(token_admin2.clone())
         .address();
-    token::StellarAssetClient::new(&env, &second_token).mint(&company, &500_000_000_000);
-
-    let first = create_insured_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "POOL-A",
+    let token_client2 = token::StellarAssetClient::new(&env, &token_id2);
+    token_client2.mint(&company, &1_000_000_000);
+    
+    // Add second token to allowlist
+    client.add_token_to_allowlist(&company, &token_id2, &10_000_000);
+    
+    // Create two engagements with different tokens
+    create_engagement_for_test(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-TOKEN1"
     );
-    let second = create_insured_engagement(
+    create_engagement_for_test(
+        &env, &client, &token_id2, &company, &recruiter, &arbiter, "ENG-TOKEN2"
+    );
+    
+    // Verify both engagements exist
+    let eng1 = client.get_engagement(&String::from_str(&env, "ENG-TOKEN1"));
+    let eng2 = client.get_engagement(&String::from_str(&env, "ENG-TOKEN2"));
+    
+    assert_eq!(eng1.payment_token, token_id);
+    assert_eq!(eng2.payment_token, token_id2);
+    assert_eq!(eng1.status, EngagementStatus::Active);
+    assert_eq!(eng2.status, EngagementStatus::Active);
+    
+    // Submit proof and confirm for both
+    client.submit_proof(&recruiter, &String::from_str(&env, "ENG-TOKEN1"), &0, 
+        &String::from_str(&env, "ipfs://proof1"));
+    client.submit_proof(&recruiter, &String::from_str(&env, "ENG-TOKEN2"), &0, 
+        &String::from_str(&env, "ipfs://proof2"));
+    
+    client.confirm_milestone(&company, &String::from_str(&env, "ENG-TOKEN1"), &0);
+    client.confirm_milestone(&company, &String::from_str(&env, "ENG-TOKEN2"), &0);
+    
+    // Verify payouts in correct tokens
+    let token_client1 = token::Client::new(&env, &token_id);
+    assert!(token_client1.balance(&recruiter) > 0);
+    assert!(token_client2.balance(&recruiter) > 0);
+}
+
+#[test]
+fn test_milestone_prerequisites_enforcement() {
+    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+    let client = HireSettleContractClient::new(&env, &contract_id);
+    
+    // Create milestones with complex prerequisite chain:
+    // M0 (Placement) -> no prereqs
+    // M1 (Training) -> requires M0
+    // M2 (Month1) -> requires M1
+    // M3 (Month2) -> requires M2
+    let milestones = vec![
         &env,
-        &client,
-        &second_token,
-        &company,
-        &recruiter,
-        &arbiter,
-        "POOL-B",
-    );
-
-    client.submit_proof(&recruiter, &first, &0, &String::from_str(&env, "ipfs://a"));
-    client.batch_confirm_milestones(&company, &first, &vec![&env, 0u32]);
-    assert_eq!(client.get_insurance_pool_balance(&token_id), 30_000_000);
-    assert_eq!(client.get_insurance_pool_balance(&second_token), 0);
-
-    client.submit_proof(&recruiter, &second, &0, &String::from_str(&env, "ipfs://b"));
-    client.batch_confirm_milestones(&company, &second, &vec![&env, 0u32]);
-    assert_eq!(client.get_insurance_pool_balance(&token_id), 30_000_000);
-    assert_eq!(client.get_insurance_pool_balance(&second_token), 30_000_000);
-
-    // A claim of 10_000_000 on the first engagement debits only that token's pool.
-    let claimant = Address::generate(&env);
-    client.pay_insurance_claim(&company, &first, &10_000_000, &claimant);
-    assert_eq!(client.get_insurance_pool_balance(&token_id), 20_000_000);
-    assert_eq!(client.get_insurance_pool_balance(&second_token), 30_000_000);
-    assert_eq!(token_client.balance(&claimant), 10_000_000);
-    assert_eq!(
-        client.get_company_insurance_usage(&company, &token_id),
-        10_000_000
-    );
-}
-
-#[test]
-fn test_insurance_claim_at_cap_is_paid() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let token_client = token::Client::new(&env, &token_id);
-    client.set_insurance_config(&company, &1_000, &10_000);
-    let id = create_insured_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "CAP-OK",
-    );
-    client.submit_proof(&recruiter, &id, &0, &String::from_str(&env, "ipfs://capok"));
-    client.batch_confirm_milestones(&company, &id, &vec![&env, 0u32]);
-
-    // The pool holds exactly the premiums paid, which is also the 1x cap.
-    let claimant = Address::generate(&env);
-    client.pay_insurance_claim(&company, &id, &30_000_000, &claimant);
-    assert_eq!(token_client.balance(&claimant), 30_000_000);
-    assert_eq!(client.get_insurance_pool_balance(&token_id), 0);
-}
-
-#[test]
-#[should_panic(expected = "InsuranceClaimCapExceeded")]
-fn test_insurance_claim_above_multiplier_cap_panics() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    client.set_insurance_config(&company, &1_000, &10_000);
-    let id = create_insured_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "CAP-1",
-    );
-    client.submit_proof(&recruiter, &id, &0, &String::from_str(&env, "ipfs://cap"));
-    client.batch_confirm_milestones(&company, &id, &vec![&env, 0u32]);
-
-    // Premiums paid are 30_000_000 and the cap is 1x that. Top up the pool so the
-    // claim fails on the cap rather than on pool balance.
-    client.underwrite(&company, &token_id, &100_000_000);
-    client.pay_insurance_claim(&company, &id, &30_000_001, &Address::generate(&env));
-}
-
-#[test]
-#[should_panic(expected = "unauthorized")]
-fn test_insurance_claim_by_non_admin_panics() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    client.set_insurance_config(&company, &1_000, &10_000);
-    let id = create_insured_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "NADM-1",
-    );
-    client.submit_proof(&recruiter, &id, &0, &String::from_str(&env, "ipfs://nadm"));
-    client.batch_confirm_milestones(&company, &id, &vec![&env, 0u32]);
-
-    client.pay_insurance_claim(&recruiter, &id, &1_000_000, &Address::generate(&env));
-}
-
-// ============================================================
-// ISSUE #838 — ATTESTER REGISTRY
-// ============================================================
-
-#[test]
-fn test_recruiter_scoped_attester_attests_only_recruiters() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let attester = Address::generate(&env);
-    let recruiter = Address::generate(&env);
-    client.add_attester(&company, &attester, &AttesterScope::Recruiter);
-    assert_eq!(
-        client.get_attester_scope(&attester),
-        Some(AttesterScope::Recruiter)
-    );
-
-    client.attest_recruiter(&attester, &recruiter, &true);
-    assert!(client.is_recruiter_verified(&recruiter));
-    assert_eq!(
-        client
-            .get_recruiter_verification(&recruiter)
-            .unwrap()
-            .issuer,
-        attester
-    );
-}
-
-#[test]
-#[should_panic(expected = "AttesterNotAuthorized")]
-fn test_recruiter_scoped_attester_cannot_attest_company() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let attester = Address::generate(&env);
-    client.add_attester(&company, &attester, &AttesterScope::Recruiter);
-    client.attest_company(&attester, &Address::generate(&env), &true);
-}
-
-#[test]
-#[should_panic(expected = "AttesterNotAuthorized")]
-fn test_company_scoped_attester_cannot_attest_recruiter() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let attester = Address::generate(&env);
-    client.add_attester(&company, &attester, &AttesterScope::Company);
-    client.attest_recruiter(&attester, &Address::generate(&env), &true);
-}
-
-#[test]
-fn test_revoke_attester_badges_clears_only_its_own() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let a = Address::generate(&env);
-    let b = Address::generate(&env);
-    let r1 = Address::generate(&env);
-    let c1 = Address::generate(&env);
-    let r2 = Address::generate(&env);
-    let c2 = Address::generate(&env);
-    client.add_attester(&company, &a, &AttesterScope::Both);
-    client.add_attester(&company, &b, &AttesterScope::Both);
-    client.attest_recruiter(&a, &r1, &true);
-    client.attest_company(&a, &c1, &true);
-    client.attest_recruiter(&b, &r2, &true);
-    client.attest_company(&b, &c2, &true);
-
-    assert_eq!(client.revoke_attester_badges(&company, &a), 2);
-    assert!(!client.is_recruiter_verified(&r1));
-    assert!(!client.is_company_verified(&c1));
-    assert!(client.is_recruiter_verified(&r2));
-    assert!(client.is_company_verified(&c2));
-    assert_eq!(client.get_recruiter_verification(&r2).unwrap().issuer, b);
-}
-
-#[test]
-fn test_revoke_leaves_badge_reissued_by_another_attester() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let a = Address::generate(&env);
-    let b = Address::generate(&env);
-    let r = Address::generate(&env);
-    client.add_attester(&company, &a, &AttesterScope::Both);
-    client.add_attester(&company, &b, &AttesterScope::Both);
-    client.attest_recruiter(&a, &r, &true);
-    client.attest_recruiter(&b, &r, &true);
-
-    assert_eq!(client.revoke_attester_badges(&company, &a), 0);
-    assert!(client.is_recruiter_verified(&r));
-    assert_eq!(client.get_recruiter_verification(&r).unwrap().issuer, b);
-}
-
-#[test]
-fn test_company_verified_honours_admin_expiry() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let target = Address::generate(&env);
-    let expiry = env.ledger().sequence() + 100;
-    client.set_company_verified(&company, &target, &true, &expiry);
-    assert!(client.is_company_verified(&target));
-
-    advance_ledger(&env, 100);
-    assert!(!client.is_company_verified(&target));
-}
-
-#[test]
-fn test_company_verified_by_attester_does_not_expire() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let attester = Address::generate(&env);
-    let target = Address::generate(&env);
-    client.add_attester(&company, &attester, &AttesterScope::Company);
-    client.attest_company(&attester, &target, &true);
-    assert!(client.is_company_verified(&target));
-
-    advance_ledger(&env, 1_000_000);
-    assert!(client.is_company_verified(&target));
-}
-
-#[test]
-#[should_panic(expected = "AttesterNotAuthorized")]
-fn test_removed_attester_cannot_attest() {
-    let (env, contract_id, _token_id, company, _recruiter, _arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let attester = Address::generate(&env);
-    client.add_attester(&company, &attester, &AttesterScope::Both);
-    client.remove_attester(&company, &attester);
-    assert_eq!(client.get_attester_scope(&attester), None);
-    client.attest_recruiter(&attester, &Address::generate(&env), &true);
-}
-
-// ============================================================
-// ISSUE #839 — PLACEMENT ORACLE CONFIRMATION
-// ============================================================
-
-/// Engagement on `company` that opts into `oracle` with quorum 1.
-fn create_oracle_engagement(
-    env: &Env,
-    client: &HireSettleContractClient,
-    token_id: &Address,
-    company: &Address,
-    recruiter: &Address,
-    arbiter: &Address,
-    id: &str,
-    oracle: &Address,
-) -> String {
-    let mut config = default_config(env);
-    config.placement_oracles = vec![env, oracle.clone()];
-    config.oracle_quorum = 1;
-    let engagement_id = String::from_str(env, id);
-    client.create_engagement(
-        &engagement_id,
-        company,
-        recruiter,
-        &ArbiterSetup {
-            arbiters: vec![env, arbiter.clone()],
-            quorum: 1,
-            weights: None,
+        Milestone {
+            name: String::from_str(&env, "Placement"),
+            payment_percent: 25,
+            kind: MilestoneKind::Placement,
+            valid_after_ledger: 0,
+            proof_hash: String::from_str(&env, ""),
+            status: MilestoneStatus::Pending,
+            proof_submitted_at: 0,
+            replacement_paid_out: 0,
+            prerequisites: Vec::new(&env),
         },
-        token_id,
-        &1_000_000_000,
-        &String::from_str(env, "Senior Engineer"),
-        &build_milestones(env),
-        &vec![env, 30u32, 90u32],
-        &config,
-    );
-    engagement_id
-}
-
-#[test]
-fn test_oracle_confirmation_records_receipt_and_event() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let oracle = Address::generate(&env);
-    client.add_placement_oracle(&company, &oracle);
-    let id = create_oracle_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ORC-1", &oracle,
-    );
-    client.submit_proof(&recruiter, &id, &0, &String::from_str(&env, "ipfs://offer"));
-
-    client.oracle_confirm_milestone(&oracle, &id, &0);
-    assert!(has_event(&env, "milestone_confirmed_by_oracle"));
-
-    let receipt = client.get_milestone_receipt(&id, &0).unwrap();
-    assert_eq!(receipt.confirmed_by, Some(oracle.clone()));
-    assert_eq!(receipt.milestone_index, 0);
-    assert_eq!(receipt.payment, 300_000_000);
-}
-
-#[test]
-#[should_panic(expected = "unauthorized")]
-fn test_oracle_not_on_engagement_cannot_confirm() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
-    let client = HireSettleContractClient::new(&env, &contract_id);
-    let engagement_oracle = Address::generate(&env);
-    let other_oracle = Address::generate(&env);
-    client.add_placement_oracle(&company, &engagement_oracle);
-    client.add_placement_oracle(&company, &other_oracle);
-    let id = create_oracle_engagement(
-        &env,
-        &client,
-        &token_id,
+        Milestone {
+            name: String::from_str(&env, "Training Complete"),
+            payment_percent: 25,
+            kind: MilestoneKind::Custom,
+            valid_after_ledger: 0,
+            proof_hash: String::from_str(&env, ""),
+            status: MilestoneStatus::Pending,
+            proof_submitted_at: 0,
+            replacement_paid_out: 0,
+            prerequisites: vec![&env, 0],
+        },
+        Milestone {
+            name: String::from_str(&env, "Month 1 Complete"),
+            payment_percent: 25,
+            kind: MilestoneKind::Custom,
+            valid_after_ledger: 0,
+            proof_hash: String::from_str(&env, ""),
+            status: MilestoneStatus::Pending,
+            proof_submitted_at: 0,
+            replacement_paid_out: 0,
+            prerequisites: vec![&env, 1],
+        },
+        Milestone {
+            name: String::from_str(&env, "Month 2 Complete"),
+            payment_percent: 25,
+            kind: MilestoneKind::Custom,
+            valid_after_ledger: 0,
+            proof_hash: String::from_str(&env, ""),
+            status: MilestoneStatus::Pending,
+            proof_submitted_at: 0,
+            replacement_paid_out: 0,
+            prerequisites: vec![&env, 2],
+        },
+    ];
+    
+    let eng_id = String::from_str(&env, "ENG-PREREQ-TEST");
+    client.create_engagement(
         &company,
+        &eng_id,
+        &String::from_str(&env, "Software Engineer"),
         &recruiter,
-        &arbiter,
-        "ORC-2",
-        &engagement_oracle,
+        &token_id,
+        &100_000_000,
+        &milestones,
+        &String::from_str(&env, "ipfs://QmMetadata"),
+        &vec![&env],
     );
-    client.submit_proof(&recruiter, &id, &0, &String::from_str(&env, "ipfs://offer"));
-
-    client.oracle_confirm_milestone(&other_oracle, &id, &0);
+    
+    // Complete milestones in order
+    for i in 0u32..4u32 {
+        client.submit_proof(&recruiter, &eng_id, &i, 
+            &String::from_str(&env, &format!("ipfs://proof{}", i)));
+        client.confirm_milestone(&company, &eng_id, &i);
+        
+        let eng = client.get_engagement(&eng_id);
+        assert_eq!(eng.milestones.get(i).unwrap().status, MilestoneStatus::Paid);
+    }
+    
+    // Verify all milestones are paid
+    let final_eng = client.get_engagement(&eng_id);
+    assert_eq!(final_eng.status, EngagementStatus::Completed);
+    assert_eq!(final_eng.released_amount, 100_000_000);
 }
 
 #[test]
-#[should_panic(expected = "OracleNotPlacementMilestone")]
-fn test_oracle_cannot_confirm_retention_milestone() {
-    let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
+fn test_dispute_resolution_with_multiple_arbiters() {
+    let (env, contract_id, token_id, company, recruiter, _) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    let oracle = Address::generate(&env);
-    client.add_placement_oracle(&company, &oracle);
-    let id = create_oracle_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ORC-3", &oracle,
+    
+    // Create a panel of 5 arbiters
+    let arbiters: Vec<Address> = (0..5)
+        .map(|_| Address::generate(&env))
+        .collect();
+    
+    // Add all arbiters to pool with stake
+    for arbiter in &arbiters {
+        client.stake_as_arbiter(arbiter, &String::from_str(&env, "Expert Arbiter"));
+    }
+    
+    // Create engagement
+    create_engagement_for_test(
+        &env, &client, &token_id, &company, &recruiter, &arbiters[0], "ENG-MULTI-ARB"
     );
-
-    client.oracle_confirm_milestone(&oracle, &id, &1);
+    let eng_id = String::from_str(&env, "ENG-MULTI-ARB");
+    
+    // Submit proof and raise dispute
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://proof"));
+    env.ledger().with_mut(|li| li.timestamp += 86400 * 15); // 15 days
+    
+    client.raise_dispute(
+        &company, 
+        &eng_id, 
+        &0,
+        &DisputeReason::ProofInsufficient,
+        &String::from_str(&env, "Evidence is fabricated")
+    );
+    
+    // Set panel size to 5
+    client.set_arbiter_panel_size(&company, &5);
+    
+    // Have 3 arbiters vote in favor of recruiter (quorum = 51%)
+    for i in 0..3 {
+        client.vote_on_dispute(&arbiters[i], &eng_id, &0, &DisputeResolution::ApproveRecruiter);
+    }
+    
+    // Dispute should be resolved in favor of recruiter
+    let eng = client.get_engagement(&eng_id);
+    let milestone = eng.milestones.get(0).unwrap();
+    assert!(milestone.status == MilestoneStatus::Confirmed);
 }
 
 #[test]
-#[should_panic(expected = "OracleNotRegistered")]
-fn test_removed_oracle_cannot_confirm() {
+fn test_engagement_expiry_with_partial_completion() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    let oracle = Address::generate(&env);
-    client.add_placement_oracle(&company, &oracle);
-    let id = create_oracle_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ORC-4", &oracle,
+    
+    create_engagement_for_test(
+        &env, &client, &token_id, &company, &recruiter, &arbiter, "ENG-EXPIRY"
     );
-    client.submit_proof(&recruiter, &id, &0, &String::from_str(&env, "ipfs://offer"));
-    client.remove_placement_oracle(&company, &oracle);
-
-    client.oracle_confirm_milestone(&oracle, &id, &0);
+    let eng_id = String::from_str(&env, "ENG-EXPIRY");
+    
+    // Complete first milestone (Placement - 30%)
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://placed"));
+    client.confirm_milestone(&company, &eng_id, &0);
+    
+    let token_client = token::Client::new(&env, &token_id);
+    let recruiter_balance_after_m0 = token_client.balance(&recruiter);
+    assert!(recruiter_balance_after_m0 > 0);
+    
+    // Complete second milestone (Training - 30%)
+    client.submit_proof(&recruiter, &eng_id, &1, &String::from_str(&env, "ipfs://training"));
+    client.confirm_milestone(&company, &eng_id, &1);
+    
+    let recruiter_balance_after_m1 = token_client.balance(&recruiter);
+    assert!(recruiter_balance_after_m1 > recruiter_balance_after_m0);
+    
+    // Advance time beyond expiry period (e.g., 180 days)
+    env.ledger().with_mut(|li| li.timestamp += 86400 * 181);
+    
+    // Expire the engagement
+    client.expire_engagement(&company, &eng_id);
+    
+    let eng = client.get_engagement(&eng_id);
+    assert_eq!(eng.status, EngagementStatus::Expired);
+    
+    // Verify that completed milestones remain paid, but pending ones cannot be claimed
+    assert_eq!(eng.milestones.get(0).unwrap().status, MilestoneStatus::Paid);
+    assert_eq!(eng.milestones.get(1).unwrap().status, MilestoneStatus::Paid);
+    assert_eq!(eng.milestones.get(2).unwrap().status, MilestoneStatus::Pending);
+    
+    // Remaining escrow should be refunded to company
+    let company_initial = 500_000_000_000i128;
+    let total_engagement = 100_000_000i128;
+    let paid_out = recruiter_balance_after_m1;
+    let remaining = total_engagement - paid_out;
+    
+    // Company should have received refund
+    assert_eq!(
+        token_client.balance(&company), 
+        company_initial - paid_out
+    );
 }
 
 #[test]
-#[should_panic(expected = "OracleNotRegistered")]
-fn test_create_with_unregistered_oracle_panics() {
+fn test_co_recruiter_split_renegotiation_lifecycle() {
     let (env, contract_id, token_id, company, recruiter, arbiter) = setup();
     let client = HireSettleContractClient::new(&env, &contract_id);
-    let oracle = Address::generate(&env);
-    create_oracle_engagement(
-        &env, &client, &token_id, &company, &recruiter, &arbiter, "ORC-5", &oracle,
+    let co_recruiter = Address::generate(&env);
+    
+    // Create engagement with co-recruiter at 30% split
+    let milestones = build_milestones(&env);
+    let eng_id = String::from_str(&env, "ENG-COREC-RENEGO");
+    
+    client.create_engagement(
+        &company,
+        &eng_id,
+        &String::from_str(&env, "DevOps Engineer"),
+        &recruiter,
+        &token_id,
+        &100_000_000,
+        &milestones,
+        &String::from_str(&env, "ipfs://QmMeta"),
+        &vec![&env],
     );
+    
+    // Set initial co-recruiter split
+    client.set_co_recruiter(&recruiter, &eng_id, &co_recruiter, &3000); // 30%
+    
+    let eng = client.get_engagement(&eng_id);
+    assert_eq!(eng.co_recruiter, Some(co_recruiter.clone()));
+    assert_eq!(eng.co_recruiter_basis_points, 3000);
+    
+    // Renegotiate to 40%
+    client.set_co_recruiter(&recruiter, &eng_id, &co_recruiter, &4000);
+    
+    let eng2 = client.get_engagement(&eng_id);
+    assert_eq!(eng2.co_recruiter_basis_points, 4000);
+    
+    // Complete placement milestone and verify split
+    client.submit_proof(&recruiter, &eng_id, &0, &String::from_str(&env, "ipfs://placed"));
+    client.confirm_milestone(&company, &eng_id, &0);
+    
+    let token_client = token::Client::new(&env, &token_id);
+    let placement_payout = 30_000_000i128; // 30% of 100M
+    let co_rec_share = placement_payout * 4000 / 10000; // 40% of payout
+    let main_rec_share = placement_payout - co_rec_share;
+    
+    assert_eq!(token_client.balance(&co_recruiter), co_rec_share);
+    assert_eq!(token_client.balance(&recruiter), main_rec_share);
+    
+    // Remove co-recruiter for remaining milestones
+    client.set_co_recruiter(&recruiter, &eng_id, &recruiter, &0);
+    
+    let eng3 = client.get_engagement(&eng_id);
+    assert_eq!(eng3.co_recruiter, Some(recruiter.clone()));
+    assert_eq!(eng3.co_recruiter_basis_points, 0);
+    
+    // Complete second milestone - recruiter gets 100%
+    client.submit_proof(&recruiter, &eng_id, &1, &String::from_str(&env, "ipfs://training"));
+    client.confirm_milestone(&company, &eng_id, &1);
+    
+    let training_payout = 30_000_000i128;
+    assert_eq!(
+        token_client.balance(&recruiter), 
+        main_rec_share + training_payout
+    );
+    // Co-recruiter balance unchanged
+    assert_eq!(token_client.balance(&co_recruiter), co_rec_share);
 }

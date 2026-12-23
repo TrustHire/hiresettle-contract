@@ -15,6 +15,7 @@ This guide documents the local development workflow, testing procedures, and pul
 - [Running Tests](#running-tests)
 - [Formatting & Linting](#formatting--linting)
 - [Building the Contract](#building-the-contract)
+- [DataKey Overflow Enums and the 50-Variant Limit](#datakey-overflow-enums-and-the-50-variant-limit)
 - [Pull Request Process](#pull-request-process)
 - [CI Checks](#ci-checks)
 - [Security](#security)
@@ -207,6 +208,63 @@ The optimized WASM will be at:
 ```
 target/wasm32v1-none/release/hiresettle.optimized.wasm
 ```
+
+---
+
+## DataKey Overflow Enums and the 50-Variant Limit
+
+Contract storage keys are split across four enums: `DataKey`, `DataKey2`, `DataKey3` and `DataKey4`. All four are defined in `contracts/hiresettle/src/enums.rs`. `ConfigKey` and `ExtKey` are separate, nested key spaces. `DataKey::Config(ConfigKey)` and `DataKey::Ext(ExtKey)` each hold one variant of `DataKey`.
+
+### Why the split exists
+
+The `#[contracttype]` enums in `enums.rs` are limited to 50 variants, the Soroban SDK union-case limit the source comments cite. A single storage enum cannot grow past that, so new keys overflow into the next enum in the sequence. The overflow enums are declared `#[contracttype(export = false)]`. Each enum's doc comment names the limit it works around: `DataKey2` is "kept under the Soroban 50-variant union limit on `DataKey`", and the doc comments on `DataKey3` and `DataKey4` also cite the 50-variant union limit.
+
+Counts as of this commit, from `contracts/hiresettle/src/enums.rs`:
+
+| Enum | Variants | Status |
+|------|----------|--------|
+| `DataKey` | 47 | 3 free |
+| `DataKey2` | 50 | Full |
+| `DataKey3` | 45 | 5 free |
+| `DataKey4` | 32 | 18 free |
+
+To recount an enum, run this from the repository root and read the number it prints:
+
+```bash
+awk -v name="DataKey4" '$0 ~ "^pub enum " name " \\{" {f=1; next} f && /^\}/ {exit} f && /^    [A-Z]/ {n++} END {print n+0}' contracts/hiresettle/src/enums.rs
+```
+
+### Choosing the enum for a new variant
+
+1. Run the count above for each overflow enum. Do not add to a full enum.
+2. Put the new variant in the enum that matches the feature area and has room. Feature groupings are visible in the existing section comments. Keys for a feature that already has a neighbour go next to that neighbour.
+3. Add a comment above the variant with the issue number, as the existing variants do.
+
+### Append-only rule
+
+Only append new variants to the end of an enum. Do not reorder, rename or change the payload type of an existing variant. Storage keys are built from the variant and its payload, so a change to either one leaves existing entries unreachable under the new key. Adding a variant in the middle also makes every later line of the enum move, which produces merge conflicts for other branches.
+
+### Merge-conflict checklist
+
+When a conflict touches a key enum, a module list or a constants list, resolve it and then check each item:
+
+- **`enums.rs`**
+  - Keep every variant from both sides. Two branches that each appended to the same enum should both keep their additions, in the order they were appended.
+  - Remove no variant unless the change deletes its feature.
+  - Recount each enum with the awk command above. Make sure none is over 50, and `DataKey2` is still at 50 or below.
+  - No variant name appears twice in the same enum.
+- **`lib.rs`**
+  - Keep every `mod` line and every `pub use` line from both sides. `pub use enums::*;` and `pub use types::*;` must both remain.
+  - Remove duplicate `use` lines. A repeated import such as `contractimpl` or `Address` fails with `E0252`.
+- **`types.rs`**
+  - Keep every `#[contracttype]` struct from both sides. A struct that a branch added should not be dropped.
+  - Keep the `use crate::{...}` list complete for every enum the structs refer to.
+- **`constants.rs`**
+  - Keep every `DEFAULT_*` and `MAX_*` constant from both sides. Two branches may define a constant with different values. Pick one value and say which in the PR.
+- **All four files**
+  - Search for leftover markers: `grep -rn '^<<<<<<<\|^=======\|^>>>>>>>' contracts/`. The result must be empty.
+- **Build after resolving**
+  - From `contracts/hiresettle`, run `cargo build`. If the build fails, the merge is not finished. Fix the error before you commit, and do not push the merge until `cargo build` succeeds.
 
 ---
 
