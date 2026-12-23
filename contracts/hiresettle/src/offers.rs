@@ -648,9 +648,17 @@ impl HireSettleContract {
             }
         }
 
+        let mut new_milestones = engagement.milestones.clone();
+        for i in 0..new_milestones.len() {
+            let mut m = new_milestones.get(i).unwrap();
+            m.payment_percent = counter.milestone_percents.get(i).unwrap();
+            new_milestones.set(i, m);
+        }
         engagement.total_amount = counter.total_amount;
-        engagement.milestones = new_milestones;
-        if auto_funded {
+        engagement.milestones = new_milestones.clone();
+
+        if Self::is_retainer_auto_funded_internal(&env, &engagement_id) {
+            let new_carve_out = Self::retainer_share(counter.total_amount, &new_milestones);
             engagement.released_amount = new_carve_out;
             let key = DataKey4::RetainerAutoFund(engagement_id.clone());
             env.storage().persistent().set(&key, &new_carve_out);
