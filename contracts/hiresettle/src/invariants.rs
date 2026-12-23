@@ -313,3 +313,330 @@ impl HireSettleContract {
         env.storage().persistent().get(&key).unwrap_or(0)
     }
 }
+
+// ============================================================
+// TESTS
+// ============================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::{
+        testutils::{Address as _, Ledger, MockAuth, MockAuthInvoke},
+        token, vec, Address, Env, String,
+    };
+
+    fn setup() -> (Env, Address, Address, Address, Address, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        env.ledger().set(soroban_sdk::testutils::LedgerInfo {
+            timestamp: 0,
+            protocol_version: 22,
+            sequence_number: 100,
+            network_id: Default::default(),
+            base_reserve: 5_000_000,
+            min_temp_entry_ttl: 16,
+            min_persistent_entry_ttl: 6_300_000,
+            max_entry_ttl: 6_300_000,
+        });
+
+        let contract_id = env.register(HireSettleContract, ());
+        let token_admin = Address::generate(&env);
+        let token_id = env
+            .register_stellar_asset_contract_v2(token_admin.clone())
+            .address();
+        let token_client = token::StellarAssetClient::new(&env, &token_id);
+        let company = Address::generate(&env);
+        let recruiter = Address::generate(&env);
+        let arbiter = Address::generate(&env);
+
+        token_client.mint(&company, &500_000_000_000);
+
+        let client = HireSettleContractClient::new(&env, &contract_id);
+        client.init(&company);
+
+        (env, contract_id, token_id, company, recruiter, arbiter)
+    }
+
+    fn build_simple_milestones(env: &Env) -> Vec<Milestone> {
+        vec![
+            env,
+            Milestone {
+                name: String::from_str(env, "Placement"),
+                payment_percent: 60,
+                kind: MilestoneKind::Placement,
+                valid_after_ledger: 0,
+                proof_hash: String::from_str(env, ""),
+                status: MilestoneStatus::Pending,
+                proof_submitted_at: 0,
+                replacement_paid_out: 0,
+                prerequisites: Vec::new(env),
+            },
+            Milestone {
+                name: String::from_str(env, "Retention"),
+                payment_percent: 40,
+                kind: MilestoneKind::Retention,
+                valid_after_ledger: 0,
+                proof_hash: String::from_str(env, ""),
+                status: MilestoneStatus::Locked,
+                proof_submitted_at: 0,
+                replacement_paid_out: 0,
+                prerequisites: Vec::new(env),
+            },
+        ]
+    }
+
+    // ============================================================
+    // TEST 1: check_escrow_invariants for a freshly created engagement
+    // ============================================================
+    #[test]
+    fn test_check_escrow_invariants_fresh_engagement() {
+        let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+        let client = HireSettleContractClient::new(&env, &contract_id);
+
+        let engagement_id = String::from_str(&env, "ENG-001");
+        let total_amount = 100_000i128;
+        let milestones = build_simple_milestones(&env);
+
+        client.create_engagement(
+            &company,
+            &engagement_id,
+            &String::from_str(&env, "Software Engineer"),
+            &total_amount,
+            &token_id,
+            &recruiter,
+            &milestones,
+            &Vec::new(&env),
+        );
+
+        client.fund_engagement(&company, &engagement_id);
+
+        // Check escrow invariants
+        let report = client.check_escrow_invariants(&engagement_id);
+
+        assert_eq!(report.engagement_id, engagement_id);
+        assert_eq!(report.status, EngagementStatus::Active);
+        assert_eq!(report.total_amount, total_amount);
+        assert_eq!(report.released_amount, 0);
+        assert_eq!(report.refunded_amount, 0);
+        assert_eq!(report.expected_escrow, total_amount);
+        assert_eq!(report.escrow_balance, Some(total_amount));
+        assert!(report.balance_matches);
+        assert!(report.amounts_in_range);
+        assert!(report.percents_sum_to_100);
+        assert!(report.milestone_states_consistent);
+        assert!(report.terminal_escrow_settled);
+        assert!(report.ok);
+    }
+
+    // ============================================================
+    // TEST 2: check_escrow_invariants after partial release
+    // ============================================================
+    #[test]
+    fn test_check_escrow_invariants_after_partial_release() {
+        let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+        let client = HireSettleContractClient::new(&env, &contract_id);
+
+        let engagement_id = String::from_str(&env, "ENG-002");
+        let total_amount = 100_000i128;
+        let milestones = build_simple_milestones(&env);
+
+        client.create_engagement(
+            &company,
+            &engagement_id,
+            &String::from_str(&env, "Product Manager"),
+            &total_amount,
+            &token_id,
+            &recruiter,
+            &milestones,
+            &Vec::new(&env),
+        );
+
+        client.fund_engagement(&company, &engagement_id);
+
+        // Submit and confirm first milestone (60%)
+        client.submit_proof(
+            &recruiter,
+            &engagement_id,
+            &0,
+            &String::from_str(&env, "proof_hash_1"),
+        );
+        client.confirm_milestone(&company, &engagement_id, &0, &0);
+
+        // Check escrow invariants after partial release
+        let report = client.check_escrow_invariants(&engagement_id);
+
+        let expected_released = (total_amount * 60) / 100; // 60% released
+        let expected_escrow = total_amount - expected_released;
+
+        assert_eq!(report.engagement_id, engagement_id);
+        assert_eq!(report.status, EngagementStatus::Active);
+        assert_eq!(report.total_amount, total_amount);
+        assert_eq!(report.released_amount, expected_released);
+        assert_eq!(report.refunded_amount, 0);
+        assert_eq!(report.expected_escrow, expected_escrow);
+        assert_eq!(report.escrow_balance, Some(expected_escrow));
+        assert!(report.balance_matches);
+        assert!(report.amounts_in_range);
+        assert!(report.percents_sum_to_100);
+        assert!(report.ok);
+    }
+
+    // ============================================================
+    // TEST 3: check_token_invariants with multiple engagements
+    // ============================================================
+    #[test]
+    fn test_check_token_invariants_multiple_engagements() {
+        let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+        let client = HireSettleContractClient::new(&env, &contract_id);
+
+        // Create and fund first engagement
+        let engagement_id_1 = String::from_str(&env, "ENG-003");
+        let total_amount_1 = 100_000i128;
+        let milestones_1 = build_simple_milestones(&env);
+
+        client.create_engagement(
+            &company,
+            &engagement_id_1,
+            &String::from_str(&env, "Engineer 1"),
+            &total_amount_1,
+            &token_id,
+            &recruiter,
+            &milestones_1,
+            &Vec::new(&env),
+        );
+        client.fund_engagement(&company, &engagement_id_1);
+
+        // Create and fund second engagement
+        let recruiter_2 = Address::generate(&env);
+        let engagement_id_2 = String::from_str(&env, "ENG-004");
+        let total_amount_2 = 200_000i128;
+        let milestones_2 = build_simple_milestones(&env);
+
+        client.create_engagement(
+            &company,
+            &engagement_id_2,
+            &String::from_str(&env, "Engineer 2"),
+            &total_amount_2,
+            &token_id,
+            &recruiter_2,
+            &milestones_2,
+            &Vec::new(&env),
+        );
+        client.fund_engagement(&company, &engagement_id_2);
+
+        // Check token invariants
+        let token_report = client.check_token_invariants(&token_id);
+
+        let total_escrow = total_amount_1 + total_amount_2;
+
+        assert_eq!(token_report.token, token_id);
+        assert_eq!(token_report.engagement_count, 2);
+        assert_eq!(token_report.summed_escrow, total_escrow);
+        assert_eq!(token_report.tracked_escrow, total_escrow);
+        assert!(token_report.totals_consistent);
+        assert!(token_report.solvent);
+        assert!(token_report.ok);
+    }
+
+    // ============================================================
+    // TEST 4: get_stray_token_balance and recover_stray_tokens
+    // ============================================================
+    #[test]
+    fn test_recover_stray_tokens() {
+        let (env, contract_id, token_id, company, _recruiter, _arbiter) = setup();
+        let client = HireSettleContractClient::new(&env, &contract_id);
+        let token_client = token::StellarAssetClient::new(&env, &token_id);
+
+        // Send stray tokens directly to the contract
+        let stray_amount = 50_000i128;
+        token_client.transfer(&company, &contract_id, &stray_amount);
+
+        // Check stray balance
+        let stray_balance = client.get_stray_token_balance(&token_id);
+        assert_eq!(stray_balance, stray_amount);
+
+        // Recover stray tokens
+        let recipient = Address::generate(&env);
+        let recovered = client.recover_stray_tokens(&company, &token_id, &recipient);
+
+        assert_eq!(recovered, stray_amount);
+        assert_eq!(token_client.balance(&recipient), stray_amount);
+
+        // No more stray tokens
+        let stray_balance_after = client.get_stray_token_balance(&token_id);
+        assert_eq!(stray_balance_after, 0);
+    }
+
+    // ============================================================
+    // TEST 5: check_escrow_invariants for completed engagement
+    // ============================================================
+    #[test]
+    fn test_check_escrow_invariants_completed_engagement() {
+        let (env, contract_id, token_id, company, recruiter, _arbiter) = setup();
+        let client = HireSettleContractClient::new(&env, &contract_id);
+
+        let engagement_id = String::from_str(&env, "ENG-005");
+        let total_amount = 100_000i128;
+        let milestones = build_simple_milestones(&env);
+
+        client.create_engagement(
+            &company,
+            &engagement_id,
+            &String::from_str(&env, "Designer"),
+            &total_amount,
+            &token_id,
+            &recruiter,
+            &milestones,
+            &Vec::new(&env),
+        );
+
+        client.fund_engagement(&company, &engagement_id);
+
+        // Complete all milestones
+        // First milestone (60%)
+        client.submit_proof(
+            &recruiter,
+            &engagement_id,
+            &0,
+            &String::from_str(&env, "proof_hash_1"),
+        );
+        client.confirm_milestone(&company, &engagement_id, &0, &0);
+
+        // Second milestone (40%) - advance time for retention period
+        env.ledger().set(soroban_sdk::testutils::LedgerInfo {
+            timestamp: 7_776_000, // 90 days
+            protocol_version: 22,
+            sequence_number: 100_000,
+            network_id: Default::default(),
+            base_reserve: 5_000_000,
+            min_temp_entry_ttl: 16,
+            min_persistent_entry_ttl: 6_300_000,
+            max_entry_ttl: 6_300_000,
+        });
+
+        client.submit_proof(
+            &recruiter,
+            &engagement_id,
+            &1,
+            &String::from_str(&env, "proof_hash_2"),
+        );
+        client.confirm_milestone(&company, &engagement_id, &1, &0);
+
+        // Check escrow invariants for completed engagement
+        let report = client.check_escrow_invariants(&engagement_id);
+
+        assert_eq!(report.status, EngagementStatus::Completed);
+        assert_eq!(report.total_amount, total_amount);
+        // Some rounding dust may remain (less than number of milestones)
+        assert!(report.expected_escrow >= 0);
+        assert!(report.expected_escrow < 2); // Less than 2 milestones
+        assert!(report.balance_matches);
+        assert!(report.amounts_in_range);
+        assert!(report.percents_sum_to_100);
+        assert!(report.milestone_states_consistent);
+        assert!(report.terminal_escrow_settled);
+        assert!(report.ok);
+    }
+}
