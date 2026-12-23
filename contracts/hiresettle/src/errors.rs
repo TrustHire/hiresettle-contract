@@ -374,3 +374,6 @@ pub(crate) const ERR_DEPARTMENT_BUDGET_EXCEEDED: &str = "DepartmentBudgetExceede
 /// Raised when a team member confirms a milestone whose gross exceeds the
 /// member's `max_confirm_amount` cap (issue #780).
 pub(crate) const ERR_MEMBER_CONFIRM_CAP_EXCEEDED: &str = "MemberConfirmCapExceeded";
+
+/// Error returned when a config parameter setter is permanently frozen (issue #797).
+pub(crate) const ERR_PARAMETER_FROZEN: &str = "ParameterFrozen";

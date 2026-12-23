@@ -229,16 +229,22 @@ impl HireSettleContract {
             panic!("ReasonTooLong");
         }
         let engagement = Self::get_engagement_internal(&env, &engagement_id);
-        if !Self::is_company_disputer(&env, &company, &engagement.company) {
+        if !Self::is_company_disputer(&env, &company, &engagement.company, &engagement_id) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
         Self::get_milestone_or_panic(&engagement, milestone_index);
 
-        let oracle = Self::get_engagement_oracle(env.clone(), engagement_id.clone())
+        let oracle = Self::get_milestone_receipt(env.clone(), engagement_id.clone(), milestone_index)
+            .and_then(|r| r.confirmed_by)
             .unwrap_or_else(|| panic!("NotOracleConfirmed"));
-        let confirmed_by = Self::get_milestone_receipt(env.clone(), engagement_id.clone(), milestone_index)
-            .and_then(|r| r.confirmed_by);
-        if confirmed_by.as_ref() != Some(&oracle) {
+        let oracles: Option<(Vec<Address>, u32)> = env
+            .storage()
+            .persistent()
+            .get(&DataKey4::EngagementOracles(engagement_id.clone()));
+        if !oracles
+            .map(|(oracles, _)| oracles.contains(&oracle))
+            .unwrap_or(false)
+        {
             panic!("NotOracleConfirmed");
         }
 

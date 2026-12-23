@@ -1,6 +1,5 @@
 use soroban_sdk::{contractimpl, xdr::ToXdr, Address, Env, String, Symbol, Vec};
 use crate::*;
-use soroban_sdk::{contractimpl, Address, Env, String, Symbol};
 
 #[contractimpl]
 impl HireSettleContract {

@@ -1,6 +1,5 @@
 use soroban_sdk::{contractimpl, token, Address, Bytes, BytesN, Env, String, Symbol, Vec};
 use crate::*;
-use soroban_sdk::{contractimpl, token, Address, Env, String, Symbol, Vec};
 
 #[contractimpl]
 impl HireSettleContract {
@@ -161,18 +160,28 @@ impl HireSettleContract {
             recruiter_bond_amount: None,
             bundle_id: None,
             fund_from_pool: false,
+            fund_on_accept: false,
             insured: false,
             snapshot_fee_tier: false,
             co_recruiter_bond_amount: None,
             pull_payouts: false,
             require_recruiter_acceptance: false,
             end_ledger: None,
-            placement_oracle: None,
+            placement_oracles: Vec::new(&env),
+            oracle_quorum: 0,
             external_ref: None,
             candidate: source.candidate,
+            candidate_referrer: None,
+            candidate_referrer_bps: 0,
             withholding_address: source.withholding_address,
             withholding_bps: source.withholding_bps,
             exclusive_until_ledger: None,
+            department: source.department.clone(),
+            candidate_bonus: None,
+            retainer_auto_fund: false,
+            mediator: None,
+            mediation_ledgers: 0,
+            promo_code: None,
         };
 
         Self::create_engagement_impl(
@@ -343,6 +352,7 @@ impl HireSettleContract {
             retention_days,
             config,
             false,
+            None,
         );
         let key = DataKey4::SalaryTerms(engagement_id);
         env.storage().persistent().set(
@@ -814,8 +824,10 @@ impl HireSettleContract {
 
         // Issue #752: the candidate referrer share is capped by the admin
         // maximum (0 disables it) and cannot be the company or the recruiter.
-        if let Some((referrer, bps)) = &config.candidate_referrer {
-            if *bps == 0 || *bps > Self::get_max_candidate_referral_bps(env.clone()) {
+        if let Some(referrer) = &config.candidate_referrer {
+            if config.candidate_referrer_bps == 0
+                || config.candidate_referrer_bps > Self::get_max_candidate_referral_bps(env.clone())
+            {
                 panic!("InvalidCandidateReferralBps");
             }
             if *referrer == company || *referrer == recruiter {
@@ -853,7 +865,7 @@ impl HireSettleContract {
         if let Some(referrer) = &config.candidate_referrer {
             env.storage().persistent().set(
                 &DataKey4::EngagementCandidateReferrer(engagement_id.clone()),
-                referrer,
+                &(referrer.clone(), config.candidate_referrer_bps),
             );
         }
 
@@ -999,14 +1011,12 @@ impl HireSettleContract {
             // Issue #472: draw from the company pool when requested; otherwise
             // perform a fresh token transfer as before.
             if config.fund_from_pool {
-                Self::debit_company_pool(&env, &company, &token, total_amount);
+                Self::debit_company_pool(&env, &company, &token, escrowed_amount);
                 Self::mark_pool_funded(&env, &engagement_id);
             } else {
                 let token_client = token::Client::new(&env, &token);
-                token_client.transfer(&company, &env.current_contract_address(), &total_amount);
+                token_client.transfer(&company, &env.current_contract_address(), &escrowed_amount);
             }
-            // Issue #578: new engagement escrow locked (pool funds were never in TVL).
-            Self::adjust_escrow(&env, &engagement_id, &token, total_amount);
         }
         // Issue #782: bind the engagement to its department before escrow is
         // locked so `adjust_escrow` checks and records against that budget.
@@ -1136,8 +1146,10 @@ impl HireSettleContract {
             env.storage()
                 .persistent()
                 .extend_ttl(&key, 100_000, 6_300_000);
-            // Issue #793: list the engagement under its oracle.
-            Self::index_oracle_engagement(&env, oracle, &engagement_id);
+            // Issue #793: list the engagement under each of its oracles.
+            for oracle in config.placement_oracles.iter() {
+                Self::index_oracle_engagement(&env, &oracle, &engagement_id);
+            }
         }
 
         // Issue #572: index the external reference under the company.
@@ -1568,7 +1580,7 @@ impl HireSettleContract {
                         Self::mark_milestone_pending_since(&env, &engagement_id, i);
                     }
                 }
-                MilestoneKind::Retainer(_) | MilestoneKind::Shortlist(_) => {
+                MilestoneKind::Retainer(_) | MilestoneKind::FixedRetainer(_) | MilestoneKind::Shortlist(_) => {
                     // Retainer instalments and shortlists are not tied to a
                     // placed candidate; a replacement request leaves them untouched.
                 }

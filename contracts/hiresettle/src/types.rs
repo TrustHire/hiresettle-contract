@@ -2,7 +2,7 @@
 
 use crate::{
     ActionKind, ActorRole, DisputeCategory, EngagementStatus, MilestoneKind, MilestoneStatus,
-    ProofAction, TimelineKind,
+    OracleFraudStatus, ProofAction, TimelineKind,
 };
 use soroban_sdk::{contracttype, Address, BytesN, Map, String, Symbol, Vec};
 
@@ -296,7 +296,7 @@ pub struct ArbiterSetup {
 /// Per-party dispute counters (issue #581): how often an address raises
 /// disputes, how many it wins/loses, and how many of its disputes escalate.
 #[contracttype]
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DisputeStats {
     /// Disputes raised by this address (company side only; recruiters never raise).
     pub disputes_raised: u32,
@@ -516,11 +516,29 @@ pub struct EngagementConfig {
     pub withholding_address: Option<Address>,
     /// Withholding rate in basis points (issue #670).
     pub withholding_bps: u32,
-    /// Optional candidate referrer `(address, bps)` (issue #752). `bps` is the
-    /// share of the recruiter's net payout, after platform fee and withholding,
-    /// paid to the referrer on each Placement payout. Capped by the admin's
-    /// `set_max_candidate_referral_bps`. `None` pays no referrer.
-    pub candidate_referrer: Option<(Address, u32)>,
+    /// Optional candidate referrer address (issue #752).
+    pub candidate_referrer: Option<Address>,
+    /// Candidate referrer share in bps (issue #752).
+    pub candidate_referrer_bps: u32,
+    /// Issue #750: optional exclusive search mandate. While the ledger is
+    /// before this value, no other recruiter may open an engagement for the
+    /// same `(company, job_title)`. Ends early when the engagement that set it
+    /// is cancelled. `None` leaves the role open to any recruiter.
+    pub exclusive_until_ledger: Option<u32>,
+    /// Optional department the escrow is charged against (issue #782). Its
+    /// live escrow is capped by `set_department_budget`. `None` = no department.
+    pub department: Option<String>,
+    /// Optional candidate sign-on bonus (issue #753), escrowed from the company
+    /// at creation on top of `total_amount` and paid to `candidate` once the
+    /// Placement milestone is confirmed. Requires `candidate` to be set.
+    pub candidate_bonus: Option<i128>,
+    /// Fund retainer instalments from the company pool at claim (issue #801).
+    pub retainer_auto_fund: bool,
+    /// Optional mediator who may propose a mutual dispute settlement (issue #773).
+    pub mediator: Option<Address>,
+    /// Number of ledgers after a dispute raise during which only mediation is
+    /// available. A zero value disables the mediation phase.
+    pub mediation_ledgers: u32,
 }
 /// Vesting record for a streamed milestone payout (issue #466), stored under
 /// `DataKey::StreamedPayout(engagement_id, milestone_index)`.
@@ -1488,3 +1506,101 @@ pub struct WithholdingCertificate {
     /// Ledger at which the certificate was (last) attached.
     pub attached_at_ledger: u32,
 }
+
+/// Point-in-time reputation attestation for a recruiter (issue #766).
+/// Built from the same counters as `get_recruiter_rating` and
+/// `get_party_dispute_stats`, plus a count of the recruiter's completed
+/// engagements. `hash` is `sha256` over the canonical encoding of the other
+/// fields (see `snapshot_reputation`), so off-chain consumers can verify it.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReputationSnapshot {
+    /// Engagements the recruiter currently holds that are `Completed`.
+    pub completed_count: u32,
+    /// Number of star ratings received (`RatingSummary::rating_count`).
+    pub rating_count: u32,
+    /// Lifetime average rating as stars × 100 (0 when unrated).
+    pub average_rating_x100: u32,
+    /// Dispute counters for the recruiter address (`get_party_dispute_stats`).
+    pub dispute_stats: DisputeStats,
+    /// Ledger sequence at which the snapshot was taken.
+    pub ledger: u32,
+    /// `sha256` commitment over the fields above and the recruiter address.
+    pub hash: BytesN<32>,
+}
+
+/// A sponsor's stake behind a recruiter (issue #765), stored under
+/// `DataKey4::SponsorStake(recruiter, sponsor)`. Its `amount` is also counted
+/// in the recruiter's `RecruiterStake::amount`, so it earns the tier bonus.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SponsorStake {
+    /// Token the sponsored stake is held in; always the configured stake token.
+    pub token: Address,
+    /// Active sponsored stake.
+    pub amount: i128,
+    /// Sponsored stake queued by `unstake_sponsor_stake`, paid out only to the
+    /// sponsor by `withdraw_sponsor_stake`.
+    pub unbonding_amount: i128,
+    /// Ledger at or after which `unbonding_amount` can be withdrawn.
+    pub unbonding_release_ledger: u32,
+}
+
+/// Pending external reference change (issue #791).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternalRefChangeProposal {
+    pub proposer: Address,
+    pub proposed_by_company: bool,
+    pub new_external_ref: String,
+    /// Last ledger at which the proposal can be accepted.
+    pub expires_at_ledger: u32,
+}
+
+/// Issue #750: exclusive search mandate on a `(company, job_title)` pair,
+/// stored under `DataKey4::ExclusiveMandate`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExclusiveMandate {
+    /// Recruiter holding exclusivity on the role.
+    pub recruiter: Address,
+    /// Ledger at which the mandate lapses (exclusive).
+    pub until_ledger: u32,
+    /// Engagement that granted the mandate; cancelling it ends the mandate.
+    pub engagement_id: String,
+}
+
+/// Admin oracle stake settings (issue #788).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct OracleStakeConfig {
+    pub token: Address,
+    /// Stake `add_placement_oracle` requires; `0` requires none.
+    pub min_stake: i128,
+    pub unbonding_ledgers: u32,
+}
+
+/// A placement oracle's stake (issue #788).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct OracleStake {
+    pub token: Address,
+    pub amount: i128,
+    pub unbonding: bool,
+    /// Ledger from which an unbonding stake can be withdrawn.
+    pub release_ledger: u32,
+}
+
+/// Fraud case on an oracle-confirmed milestone (issue #788).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct OracleFraudCase {
+    pub oracle: Address,
+    pub reporter: Address,
+    pub reported_at_ledger: u32,
+    pub status: OracleFraudStatus,
+    pub approvals: Vec<Address>,
+    pub rejections: Vec<Address>,
+    pub slashed_amount: i128,
+}
+
