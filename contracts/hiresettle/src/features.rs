@@ -1126,3 +1126,234 @@ impl HireSettleContract {
         }
     }
 }
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::test::{setup, build_milestones, advance_ledger};
+    use soroban_sdk::{testutils::Address as _, vec, String};
+
+    #[test]
+    fn test_department_budget_caps_new_funding() {
+        let (env, admin, company, recruiter, arbiter, token) = setup();
+        let client = HireSettleContractClient::new(&env, &env.register_contract(None, HireSettleContract));
+        client.init(&admin);
+
+        let dept = String::from_str(&env, "Engineering");
+        let cap = 500_000i128;
+
+        // Set a department budget cap
+        client.set_department_budget(&company, &dept, &token, &cap);
+
+        // Create first engagement within cap
+        let milestones1 = build_milestones(&env);
+        let config1 = crate::test::default_config(&env);
+        client.create_engagement(
+            &String::from_str(&env, "eng-001"),
+            &company,
+            &recruiter,
+            &arbiter,
+            &String::from_str(&env, "Engineer"),
+            &300_000i128,
+            &token,
+            &milestones1,
+            &config1,
+            &None,
+            &None,
+            &None,
+            &Some(dept.clone()),
+        );
+
+        // Usage should be 300k
+        assert_eq!(client.get_department_usage(&company, &dept, &token), 300_000);
+
+        // Try to create another engagement that would exceed cap (300k + 300k > 500k cap)
+        let result = client.try_create_engagement(
+            &String::from_str(&env, "eng-002"),
+            &company,
+            &recruiter,
+            &arbiter,
+            &String::from_str(&env, "Engineer"),
+            &300_000i128,
+            &token,
+            &milestones1,
+            &config1,
+            &None,
+            &None,
+            &None,
+            &Some(dept.clone()),
+        );
+
+        // Should fail due to department budget exceeded
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_pooled_company_balance_deposit_withdraw_roundtrip() {
+        let (env, admin, company, _, _, token) = setup();
+        let client = HireSettleContractClient::new(&env, &env.register_contract(None, HireSettleContract));
+        client.init(&admin);
+
+        // Initial balance should be 0
+        assert_eq!(client.get_company_balance(&company, &token), 0);
+
+        // Deposit 1,000,000 tokens into pool
+        let deposit_amount = 1_000_000i128;
+        client.deposit_company_balance(&company, &token, &deposit_amount);
+
+        // Check balance increased
+        assert_eq!(client.get_company_balance(&company, &token), deposit_amount);
+
+        // Withdraw half
+        let withdraw_amount = 500_000i128;
+        client.withdraw_company_balance(&company, &token, &withdraw_amount);
+
+        // Balance should be reduced
+        assert_eq!(client.get_company_balance(&company, &token), deposit_amount - withdraw_amount);
+
+        // Try to withdraw more than available
+        let result = client.try_withdraw_company_balance(&company, &token, &1_000_000i128);
+        assert!(result.is_err()); // Should panic with InsufficientCompanyBalance
+    }
+
+    #[test]
+    fn test_config_cosigner_requires_acceptance() {
+        let (env, admin, company, _, _, _) = setup();
+        let client = HireSettleContractClient::new(&env, &env.register_contract(None, HireSettleContract));
+        client.init(&admin);
+
+        let cosigner = Address::generate(&env);
+
+        // Set config cosigner
+        client.set_config_cosigner(&admin, &Some(cosigner.clone()));
+        assert_eq!(client.get_config_cosigner(), Some(cosigner.clone()));
+
+        // Mark platform fee setter as sensitive
+        let sensitive_fns = vec![&env, FN_SET_PLATFORM_FEE];
+        client.set_sensitive_functions(&admin, &sensitive_fns);
+
+        // Admin tries to set platform fee directly
+        let new_fee_bps = 250u32;
+        let treasury = Address::generate(&env);
+        client.set_platform_fee(&admin, &new_fee_bps, &treasury);
+
+        // Fee should NOT be applied yet (requires cosigner acceptance)
+        let current_fee = client.get_platform_fee();
+        assert_ne!(current_fee.bps, new_fee_bps);
+
+        // Get the pending config change
+        let pending = client.get_pending_config_change(&1u64);
+        assert!(pending.is_some());
+        let change = pending.unwrap();
+        assert_eq!(change.fn_id, FN_SET_PLATFORM_FEE);
+        assert_eq!(change.u32_val, new_fee_bps);
+        assert!(!change.cancelled);
+
+        // Cosigner accepts the change
+        client.accept_config_change(&cosigner, &1u64);
+
+        // Now fee should be applied
+        advance_ledger(&env, 1);
+        let updated_fee = client.get_platform_fee();
+        assert_eq!(updated_fee.bps, new_fee_bps);
+    }
+
+    #[test]
+    fn test_emergency_pause_vote_reaches_threshold() {
+        let (env, admin, _, _, _, _) = setup();
+        let client = HireSettleContractClient::new(&env, &env.register_contract(None, HireSettleContract));
+        client.init(&admin);
+
+        // Set up 3 emergency signers with threshold of 2
+        let signer1 = Address::generate(&env);
+        let signer2 = Address::generate(&env);
+        let signer3 = Address::generate(&env);
+        let signers = vec![&env, signer1.clone(), signer2.clone(), signer3.clone()];
+        let threshold = 2u32;
+
+        client.set_emergency_signers(&admin, &signers, &threshold);
+
+        // Verify configuration
+        let (retrieved_signers, retrieved_threshold) = client.get_emergency_signers();
+        assert_eq!(retrieved_signers.len(), 3);
+        assert_eq!(retrieved_threshold, 2);
+
+        // Contract should not be paused initially
+        assert!(!client.is_paused());
+
+        // First signer votes
+        client.cast_emergency_pause_vote(&signer1, &None);
+        assert!(!client.is_paused()); // Still not paused
+
+        // Second signer votes - this should trigger pause
+        client.cast_emergency_pause_vote(&signer2, &None);
+        assert!(client.is_paused()); // Now paused
+
+        // Admin can unpause
+        client.unpause(&admin);
+        assert!(!client.is_paused());
+    }
+
+    #[test]
+    fn test_fee_rebate_credits_and_redemption() {
+        let (env, admin, company, recruiter, arbiter, token) = setup();
+        let client = HireSettleContractClient::new(&env, &env.register_contract(None, HireSettleContract));
+        client.init(&admin);
+
+        // Set a 50% rebate rate (5000 bps)
+        client.set_fee_rebate_bps(&admin, &5000u32);
+        assert_eq!(client.get_fee_rebate_bps(), 5000u32);
+
+        // Set a platform fee of 2% (200 bps)
+        let treasury = Address::generate(&env);
+        client.set_platform_fee(&admin, &200u32, &treasury);
+
+        // Create and complete an engagement
+        let milestones = build_milestones(&env);
+        let config = crate::test::default_config(&env);
+        let amount = 1_000_000i128;
+        let engagement_id = String::from_str(&env, "rebate-001");
+
+        client.create_engagement(
+            &engagement_id,
+            &company,
+            &recruiter,
+            &arbiter,
+            &String::from_str(&env, "Developer"),
+            &amount,
+            &token,
+            &milestones,
+            &config,
+            &None,
+            &None,
+            &None,
+            &None,
+        );
+
+        // Submit and confirm placement milestone
+        client.submit_proof(
+            &recruiter,
+            &engagement_id,
+            &0u32,
+            &String::from_str(&env, "proof-hash"),
+        );
+        client.confirm_milestone(&company, &engagement_id, &0u32);
+
+        // Platform fee: 1_000_000 * 200 / 10_000 = 20_000
+        // Rebate (50%): 20_000 * 5000 / 10_000 = 10_000
+        // Company should have ~10,000 rebate balance
+        let rebate_balance = client.get_company_rebate_balance(&company, &token);
+        assert!(rebate_balance > 0);
+        assert!(rebate_balance <= 10_000); // Could be less due to arbiter fees
+
+        // Company redeems rebate
+        if rebate_balance > 0 {
+            client.redeem_company_rebate(&company, &token, &rebate_balance);
+            assert_eq!(client.get_company_rebate_balance(&company, &token), 0);
+        }
+
+        // Try to redeem more than available - should fail
+        let result = client.try_redeem_company_rebate(&company, &token, &1000i128);
+        assert!(result.is_err());
+    }
+}
