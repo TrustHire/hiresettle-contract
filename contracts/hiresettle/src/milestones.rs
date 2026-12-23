@@ -818,7 +818,47 @@ impl HireSettleContract {
         engagement_id: String,
         milestone_index: u32,
     ) {
-        Self::confirm_milestone_internal(env, company, engagement_id, milestone_index, None, None);
+        Self::confirm_milestone_internal(env, company, engagement_id, milestone_index, None, 0, None);
+    }
+
+    /// Issue #777: confirm a milestone and pay the company's performance
+    /// `bonus` to the recruiter on top of the agreed fee.
+    ///
+    /// The bonus is transferred from the company and paid out in this call,
+    /// after the platform fee and withholding, exactly like a milestone
+    /// payout. It is not added to `total_amount` or escrow, so those
+    /// invariants are unchanged. The amount is recorded in the milestone
+    /// receipt's `bonus` field.
+    ///
+    /// Subject to the same checks as [`Self::confirm_milestone`].
+    ///
+    /// # Panics
+    /// Everything [`Self::confirm_milestone`] raises, plus:
+    /// - `"bonus must be greater than zero"` — `bonus` is not positive.
+    ///
+    /// # Events
+    /// Everything [`Self::confirm_milestone`] emits, plus
+    /// `("milestone_bonus_paid", engagement_id)` with
+    /// `(milestone_index, bonus, platform_fee)`.
+    pub fn confirm_milestone_with_bonus(
+        env: Env,
+        company: Address,
+        engagement_id: String,
+        milestone_index: u32,
+        bonus: i128,
+    ) {
+        if bonus <= 0 {
+            panic!("bonus must be greater than zero");
+        }
+        Self::confirm_milestone_internal(
+            env,
+            company,
+            engagement_id,
+            milestone_index,
+            None,
+            bonus,
+            None,
+        );
     }
 
     /// Issue #748: confirm a salary-percentage engagement's Placement milestone
@@ -859,6 +899,7 @@ impl HireSettleContract {
             engagement_id,
             milestone_index,
             None,
+            0,
             Some((salary, salt)),
         );
     }
@@ -901,6 +942,7 @@ impl HireSettleContract {
             engagement_id,
             milestone_index,
             Some(note_hash),
+            0,
             None,
         );
     }
@@ -914,6 +956,7 @@ impl HireSettleContract {
         engagement_id: String,
         milestone_index: u32,
         note_hash: Option<String>,
+        bonus: i128,
         salary_reveal: Option<(i128, BytesN<32>)>,
     ) {
         Self::assert_not_paused(&env);

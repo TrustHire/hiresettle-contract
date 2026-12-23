@@ -3966,7 +3966,7 @@ impl HireSettleContract {
         if engagement.status != EngagementStatus::Active {
             panic!("{}", ERR_ENGAGEMENT_NOT_ACTIVE);
         }
-        if !Self::is_company_disputer(&env, &company, &engagement.company) {
+        if !Self::is_company_disputer(&env, &company, &engagement.company, &engagement_id) {
             panic!("{}", ERR_UNAUTHORIZED);
         }
         let milestone = Self::get_milestone_or_panic(&engagement, milestone_index);

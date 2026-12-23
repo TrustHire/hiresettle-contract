@@ -196,3 +196,29 @@ pub(crate) const MAX_PAYOUT_ROUTES: u32 = 5;
 /// Domain tag prefixed to the payload of a relayed, signed milestone
 /// confirmation (issue #798).
 pub(crate) const SIGNED_CONFIRM_DOMAIN: &str = "hiresettle:confirm_milestone_signed:v1";
+
+/// Maximum length, in bytes, of a promo code redeemed at `create_engagement` (issue #759).
+pub(crate) const MAX_PROMO_CODE_LEN: u32 = 64;
+
+/// Default cap on the referral and promo discounts combined, in bps (issue #759).
+/// Equal to the max platform fee, so it never trims an existing referral discount.
+pub(crate) const DEFAULT_MAX_STACKED_DISCOUNT_BPS: u32 = MAX_PLATFORM_FEE_BPS;
+
+/// Maximum number of engagements a scoped company team member may be limited
+/// to (`add_company_member`'s `engagement_ids`). Bounds the scope scan on
+/// every confirm and dispute.
+pub(crate) const MAX_COMPANY_MEMBER_SCOPE: u32 = 20;
+
+/// Maximum number of distinct sponsors backing one recruiter's stake
+/// (issue #765).
+pub(crate) const MAX_STAKE_SPONSORS: u32 = 20;
+
+/// Largest page `get_insured_engagements` returns; bigger requests are
+/// clamped (issue #794).
+pub(crate) const MAX_INSURED_PAGE_SIZE: u32 = 100;
+
+/// Largest page `get_engagements_by_oracle` returns (issue #793).
+pub(crate) const MAX_ORACLE_ENGAGEMENTS_PAGE_SIZE: u32 = 100;
+
+/// Largest page `get_open_offers` returns (issue #795).
+pub(crate) const MAX_OPEN_OFFERS_PAGE_SIZE: u32 = 50;

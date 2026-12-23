@@ -349,12 +349,6 @@ impl HireSettleContract {
                 eligible = preferred_eligible;
             }
         }
-        // Suspended and unavailable members are already excluded above, so
-        // this counts only the members who can actually be seated.
-        if matching.len() + general.len() < panel_size {
-            panic!("ArbiterPoolTooSmall");
-        }
-
         let mut matching: Vec<Address> = Vec::new(env);
         let mut general: Vec<Address> = Vec::new(env);
         for member in eligible.iter() {
@@ -365,6 +359,11 @@ impl HireSettleContract {
             } else {
                 general.push_back(member);
             }
+        }
+        // Suspended and unavailable members are already excluded above, so
+        // this counts only the members who can actually be seated.
+        if matching.len() + general.len() < panel_size {
+            panic!("ArbiterPoolTooSmall");
         }
 
         let mut panel: Vec<Address> = Vec::new(env);
