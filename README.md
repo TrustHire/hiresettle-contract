@@ -506,6 +506,9 @@ Each milestone transitions through the following states. For `Retention` milesto
 | **Emergency M-of-N pause**        | Admin configures an emergency signer set (M-of-N) that can pause the contract or individual engagements without admin approval. See [Emergency Multi-Sig Pause](#emergency-multi-sig-pause-474).                                                                      |
 | **Emergency signer rotation**     | Emergency signers replace a member by M-of-N vote, or a signer replaces its own key via `rotate_emergency_signer`. See [Emergency Signer Rotation](#emergency-signer-rotation).                                                                                  |
 | **Dispute cycle cap**             | Admin sets a maximum number of dispute cycles per milestone. When reached, escalation becomes instant. Default: unlimited. See [Dispute Cycle Cap](#dispute-cycle-cap-481).                                                                                           |
+| **Retainer milestones**           | `MilestoneKind::Retainer(interval_ledgers)` pays a fixed instalment every interval without proof; the company can cancel future instalments. See [Retainer Milestones](#retainer-milestones-674). |
+| **Placement oracles**             | Admin-registered integrations (e.g. an HRIS) that an engagement can opt into to confirm `Placement` milestones by quorum; the company keeps manual confirm and dispute. See [Placement Oracles](#placement-oracles-667). |
+| **Verification badges & attesters** | Admin or registered attesters issue recruiter/company badges with issuer records; admin company badges can expire. See [Verification Badges and Attesters](#verification-badges-and-attesters-476-660-661). |
 | **Per-engagement dispute window** | Company and recruiter can agree on a custom dispute window (overriding the global default) for a specific engagement. See [Per-Engagement Dispute Window Override](#per-engagement-dispute-window-override-469).                                                      |
 
 ---
@@ -524,7 +527,7 @@ The full on-chain record:
 
 ### `Milestone`
 
-- `name`, `payment_percent`, `kind` (Placement | Retention), `valid_after_ledger`
+- `name`, `payment_percent`, `kind` (Placement | Retention | [Retainer(interval_ledgers)](#retainer-milestones-674) | Shortlist(min_candidates)), `valid_after_ledger`
 - `proof_hash`, `status` (Locked | Pending | ProofSubmitted | Confirmed | Disputed | Resolved), `proof_submitted_at`
 
 ### `EngagementConfig`
@@ -536,6 +539,7 @@ Passed at creation to stay within Soroban's 10-parameter limit:
 - `is_public` (bool) — opt the engagement into `get_public_engagement_ids`. Set once at creation and cannot be changed afterwards. See [Engagement visibility](#engagement-visibility).
 - `pull_payouts` (bool) — credit payouts to a claimable balance instead of transferring them. Default `false`. See [Pull payouts](#pull-payouts-547).
 - `require_recruiter_acceptance` (bool) — create the engagement as an `Offered` offer the recruiter must accept. Default `false`. See [Recruiter acceptance](#recruiter-acceptance-569).
+- `placement_oracles` (Vec<Address>), `oracle_quorum` (u32) — registered oracles allowed to confirm `Placement` milestones, and how many votes confirm. Empty list and `0` keep manual-only confirmation. See [Placement Oracles](#placement-oracles-667).
 
 ### `EngagementStatus`
 
@@ -1571,6 +1575,170 @@ Once `elapsed >= duration`, `vested == total` exactly, so rounding dust is never
 
 Event: `("streamed_payout_claimed", engagement_id)` with `(milestone_index, amount, claimed_total)`, emitted only when `amount > 0`.
 
+## Retainer Milestones (#674)
+
+A retainer milestone pays the recruiter a fixed instalment on a repeating schedule, as in a retained search. Each instalment unlocks on its own once enough ledgers pass. The recruiter does not submit proof and the company does not confirm. A retainer is a milestone kind, `MilestoneKind::Retainer(interval_ledgers)`. It sits in the engagement's `milestones` list next to `Placement` and `Retention` milestones and is paid from the same escrow.
+
+### Creating a retainer milestone
+
+Add a milestone with `kind: Retainer(interval_ledgers)` to the `milestones` argument of `create_engagement`. The contract sets the starting state itself:
+
+| `Milestone` field                                     | Meaning for a retainer                                                                                                                                                                       |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kind`                                                | `Retainer(interval_ledgers)`: the number of ledgers between unlocks. It must be greater than `0`, or creation panics with `InvalidRetainerInterval`.                                          |
+| `payment_percent`                                     | The size of each instalment. Every claim pays `total_amount × payment_percent / 100` gross. Like every milestone, it counts toward the 100% total.                                          |
+| `valid_after_ledger`                                  | Set by the contract: the ledger at which the next instalment unlocks. At creation it is `creation_ledger + interval_ledgers`, so the first instalment is **not** claimable straight away. Pass `0`. |
+| `status`                                              | `Pending` for the retainer's whole life. A claim does not change it. It becomes `Confirmed` only when the company cancels with zero notice. Pass `"Pending"`.                                 |
+| `proof_hash`, `proof_submitted_at`, `replacement_paid_out` | Not used. Pass `""`, `0`, `0`.                                                                                                                                                        |
+| `prerequisites`                                       | Validated at creation like any milestone's, but `claim_retainer_instalment` does not check them.                                                                                             |
+
+A retainer milestone takes no entry in `retention_days`. That list only covers `Retention` milestones.
+
+```rust
+// Monthly retainer: 30 days × 17_280 ledgers/day = 518_400 ledgers.
+let milestones = vec![
+    &env,
+    Milestone {
+        name: String::from_str(&env, "Monthly retainer"),
+        payment_percent: 10,
+        kind: MilestoneKind::Retainer(518_400),
+        valid_after_ledger: 0,
+        proof_hash: String::from_str(&env, ""),
+        status: MilestoneStatus::Pending,
+        proof_submitted_at: 0,
+        replacement_paid_out: 0,
+        prerequisites: vec![&env],
+    },
+    Milestone {
+        name: String::from_str(&env, "Candidate placed"),
+        payment_percent: 90,
+        kind: MilestoneKind::Placement,
+        valid_after_ledger: 0,
+        proof_hash: String::from_str(&env, ""),
+        status: MilestoneStatus::Pending,
+        proof_submitted_at: 0,
+        replacement_paid_out: 0,
+        prerequisites: vec![&env],
+    },
+];
+
+client.create_engagement(
+    &String::from_str(&env, "ENG-RETAINER-001"),
+    &company,
+    &recruiter,
+    &arbiter_setup,
+    &token,
+    &1_000_000_000,
+    &String::from_str(&env, "VP Engineering (retained)"),
+    &milestones,
+    &vec![&env],          // retention_days: no Retention milestones
+    &config,
+);
+```
+
+With `stellar contract invoke`, the milestone's `kind` is written `{"Retainer":518400}`.
+
+### Interval semantics
+
+- **First unlock**: `creation_ledger + interval_ledgers`.
+- **Later unlocks are counted from the claim, not from the previous unlock.** A successful claim sets `valid_after_ledger = claim_ledger + interval_ledgers`. If the recruiter claims late, the whole schedule moves back by the delay.
+- **Missed intervals do not pile up.** One claim pays exactly one instalment, however many intervals have passed. Claiming again before the new `valid_after_ledger` panics with `RetainerNotUnlocked`.
+- **There is no fixed number of instalments.** An unbounded retainer keeps unlocking until the company cancels it. `claim_retainer_instalment` does not limit the instalments to the milestone's share of escrow: every claim pays the full instalment out of the engagement's escrow and adds it to `released_amount`. Plan the funding to match, and cancel the retainer when the search ends.
+
+### `claim_retainer_instalment`
+
+```rust
+pub fn claim_retainer_instalment(env: Env, engagement_id: String, milestone_index: u32) -> i128
+```
+
+Pays one unlocked instalment. The call needs no signature, so the recruiter, a keeper or anyone else can trigger it. The money always goes to the recruiter side, never to the caller.
+
+- Gross is `total_amount × payment_percent / 100`. The engagement's platform fee is taken from the gross, the same way as on any other payout ([Platform fee](#platformfee)).
+- The net is split between the recruiter side exactly like a milestone payout: co-recruiter split or `recruiter_splits`, payout-token preference, and `pull_payouts` crediting all apply. The candidate referrer is **not** paid on a retainer instalment.
+- After the payout, `valid_after_ledger` moves to `now + interval_ledgers` and the milestone stays `Pending`.
+- Returns the net amount paid to the recruiter side.
+
+```rust
+// Once the unlock ledger has passed:
+let net: i128 = client.claim_retainer_instalment(
+    &String::from_str(&env, "ENG-RETAINER-001"),
+    &0, // milestone_index of the retainer
+);
+```
+
+**Panics**, in the order they are checked:
+
+| Message                    | When                                                                                                                                                                  |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ContractPaused`           | The whole contract is paused.                                                                                                                                         |
+| `EngagementPaused`         | The engagement is quarantined with `pause_engagement` (see [Pause behaviour](#pause-behaviour)).                                                                      |
+| `MilestoneOnHold`          | The admin put this milestone on hold with `hold_milestone`.                                                                                                           |
+| `engagement not found`     | No engagement has this ID.                                                                                                                                            |
+| `engagement is not active` | The engagement is not `Active`.                                                                                                                                       |
+| `invalid milestone index`  | `milestone_index` is out of bounds.                                                                                                                                   |
+| `not a retainer milestone` | The milestone is not a `Retainer`.                                                                                                                                    |
+| `RetainerAlreadyClaimed`   | The milestone is no longer `Pending`. In practice this means the company cancelled with `notice_ledgers = 0`, which set it to `Confirmed`.                            |
+| `RetainerCancelled`        | The company cancelled future instalments with `notice_ledgers > 0`. Claims are refused from the cancellation onwards, including during the notice period.              |
+| `RetainerNotUnlocked`      | The current ledger is before `valid_after_ledger`. That is before the first interval has passed, or a second claim inside the same interval.                          |
+
+**Event:** `("retainer_instalment_claimed", engagement_id)` with `(milestone_index, gross, net)`.
+
+### `cancel_retainer_future`
+
+```rust
+pub fn cancel_retainer_future(
+    env: Env,
+    company: Address,
+    engagement_id: String,
+    milestone_index: u32,
+    notice_ledgers: u32,
+)
+```
+
+The company stops all future instalments of a retainer milestone. `company` must sign and must be the engagement's company itself. Cosigners and team members cannot call it.
+
+- The contract records `cancel_at = now + notice_ledgers` under `DataKey4::RetainerCancelled(engagement_id, milestone_index)` and sets the milestone's `valid_after_ledger` to `cancel_at`.
+- **`notice_ledgers = 0`**: the milestone becomes `Confirmed` straight away. Later claims panic with `RetainerAlreadyClaimed`.
+- **`notice_ledgers > 0`**: the milestone stays `Pending`, but every later claim panics with `RetainerCancelled`. The notice period does **not** give the recruiter further instalments. Nothing moves the milestone to `Confirmed` when the notice ends, so it stays `Pending`. The engagement therefore cannot reach `Completed` through this milestone. Cancel with `0` if the engagement should be able to complete.
+- Instalments already paid are not affected. Cancelling refunds no escrow. Unreleased escrow is returned through the normal cancellation or expiry paths.
+- The call does not check the engagement's status or pause state. Calling it again overwrites `cancel_at`.
+
+```rust
+// Stop the retainer with two weeks' notice (14 × 17_280 ledgers).
+client.cancel_retainer_future(
+    &company,
+    &String::from_str(&env, "ENG-RETAINER-001"),
+    &0,
+    &241_920,
+);
+```
+
+**Panics:** `engagement not found`; `unauthorized` (`company` is not the engagement's company); `invalid milestone index`; `not a retainer milestone`.
+
+**Event:** `("retainer_cancelled", engagement_id)` with `(milestone_index, cancel_at)`.
+
+### Pause behaviour
+
+- **Per-engagement pause.** `pause_engagement` records the pause ledger for every `Pending` retainer milestone. While the engagement is paused, claims panic with `EngagementPaused`. `unpause_engagement` adds the length of the pause to each retainer's `valid_after_ledger`. Time spent paused therefore never counts toward an unlock, and the recruiter gets back exactly the part of the interval that was left when the pause began.
+- **Repeated pauses.** Calling `pause_engagement` on an engagement that is already paused overwrites the recorded pause ledger. On unpause, only the time since the **last** `pause_engagement` call is added.
+- **Global pause.** `pause` blocks claims with `ContractPaused` but does **not** move retainer clocks. An instalment that unlocked during a global pause can be claimed as soon as the contract is unpaused, still one instalment per claim.
+- **Milestone hold.** `hold_milestone` blocks claims with `MilestoneOnHold` and does not move the clock either.
+
+### Other interactions
+
+- **Disputes.** A retainer milestone cannot be disputed. `raise_dispute` and the recruiter dispute path panic with `RetainerNotDisputable`.
+- **Replacements.** `request_replacement` leaves retainer milestones unchanged.
+- **Price changes.** The instalment amount can be changed by mutual consent with `propose_retainer_change` and `accept_retainer_change` (#800).
+
+### Queries
+
+| Function                                                                    | Returns                                                                                                                                                          |
+| --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `get_milestone(engagement_id, milestone_index)` → `Milestone`               | `valid_after_ledger` is the ledger at which the next instalment unlocks.                                                                                         |
+| `get_retainer_progress(engagement_id, milestone_index)` → `RetainerProgress` | `claimed`: instalments claimed so far. `total`: `None` for an unbounded retainer. `released`: gross paid by those instalments. Panics with `invalid milestone index` or `not a retainer milestone`. |
+
+---
+
 ## Recruiter Active-Engagement Caps (#482)
 
 Two caps limit how many engagements a recruiter can hold at once. A recruiter can set a cap for themselves, and the admin can set one for every recruiter. The contract enforces the tighter of the two, adjusted for the recruiter's stake.
@@ -1651,6 +1819,97 @@ This is a separate entry point rather than an optional `recruiter` on `create_en
 Panics: `NoEligibleRecruiters`, `TooManyEligibleRecruiters`, `DuplicateEligibleRecruiter`, `CompanyRecruiterCollision`, `RecruiterArbiterCollision`, `OpenOfferBondUnsupported`, plus everything `create_engagement` can raise. `accept_engagement` adds `RecruiterNotEligible` and `RecruiterActiveLimitReached`.
 
 Events: `open_offer_created` with `(company, eligible_recruiters, total_amount)`; `open_offer_claimed` with the bound recruiter, emitted before `engagement_accepted`.
+
+## Placement Oracles (#667)
+
+A placement oracle is a trusted off-chain integration, such as an HRIS or payroll system, that can confirm a `Placement` milestone in place of the company. The admin keeps a registry of oracles. A company opts into one or more of them for each engagement when it creates the engagement. Oracle confirmation is an extra path. The company keeps its own manual confirm and dispute rights.
+
+### Registry
+
+| Function                                                 | Caller | Description                                                                                                                                                                                                                                                         |
+| -------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `add_placement_oracle(admin, oracle)`                    | Admin  | Registers `oracle`. Registering an oracle that is already registered changes nothing, including its pending votes. Once an oracle minimum stake is configured (#788), the oracle must meet it. Panics: `NoAdmin`, `unauthorized`, `OracleStakeRequired`. Emits `("placement_oracle_added",)` with `oracle`. |
+| `remove_placement_oracle(admin, oracle)`                 | Admin  | Removes `oracle` with immediate effect, including on engagements that already named it. It can no longer confirm anywhere, and its pending votes stop counting. Registering it again gives it a new registration generation, so it must vote again. Those engagements keep the manual confirmation path. Panics: `NoAdmin`, `unauthorized`. Emits `("placement_oracle_removed",)` with `oracle`. |
+| `is_placement_oracle(oracle)` → `bool`                   | Anyone | Whether `oracle` is in the registry right now.                                                                                                                                                                                                                      |
+| `get_engagement_oracles(engagement_id)` → `Option<(Vec<Address>, u32)>` | Anyone | The oracles and quorum the engagement opted into, or `None` for a manual-only engagement.                                                                                                                                                |
+| `get_engagements_by_oracle(oracle, page, page_size)` → `Vec<String>` | Anyone | A page of the engagement IDs that named `oracle` at creation (#793).                                                                                                                                                                       |
+
+### Opting in: `EngagementConfig`
+
+Two `EngagementConfig` fields control oracle confirmation. Both are fixed at creation:
+
+| Field                                 | Meaning                                                                                                                                                                         |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `placement_oracles: Vec<Address>`     | Oracles allowed to confirm this engagement's `Placement` milestones. Each must be registered at creation, listed only once, and must not be the recruiter or co-recruiter. At most 8 (`MAX_PLACEMENT_ORACLES`). Pass an empty list for manual-only confirmation. |
+| `oracle_quorum: u32`                  | How many distinct oracle votes confirm a milestone. It must be `0` when `placement_oracles` is empty, and otherwise between `1` and `placement_oracles.len()`. With `1`, the first vote confirms. |
+
+> The single `placement_oracle: Option<Address>` field described in issue #667 was replaced by `placement_oracles` and `oracle_quorum` in #787. A one-oracle setup is `placement_oracles: [oracle]`, `oracle_quorum: 1`.
+
+`create_engagement` panics with these messages when the oracle settings are invalid:
+
+| Message                    | Condition                                                         |
+| -------------------------- | ----------------------------------------------------------------- |
+| `OracleNotRegistered`      | A listed oracle is not in the registry.                           |
+| `OracleRecruiterCollision` | A listed oracle is the recruiter or the co-recruiter.             |
+| `DuplicatePlacementOracle` | An oracle is listed more than once.                               |
+| `TooManyPlacementOracles`  | More than `MAX_PLACEMENT_ORACLES` (8) oracles.                    |
+| `InvalidOracleQuorum`      | `oracle_quorum` does not fit the list as described above.         |
+
+```rust
+// Admin, once:
+client.add_placement_oracle(&admin, &hris_oracle);
+
+// Company, at creation: one oracle, which confirms on the first vote.
+let config = EngagementConfig {
+    placement_oracles: vec![&env, hris_oracle.clone()],
+    oracle_quorum: 1,
+    ..base_config // all other fields as usual
+};
+client.create_engagement(
+    &engagement_id, &company, &recruiter, &arbiter_setup, &token,
+    &total_amount, &job_title, &milestones, &retention_days, &config,
+);
+```
+
+### `oracle_confirm_milestone`
+
+```rust
+pub fn oracle_confirm_milestone(env: Env, oracle: Address, engagement_id: String, milestone_index: u32)
+```
+
+One of the engagement's oracles votes to confirm a `Placement` milestone whose proof has been submitted. `oracle` must sign.
+
+- The vote is recorded against the proof currently under review, identified by `proof_submitted_at`. If the recruiter submits a new proof, earlier votes no longer count.
+- Votes count only from oracles still registered under the same registration they had when they voted.
+- Below the quorum, the vote is stored and the call returns without paying out.
+- When the vote reaches `oracle_quorum`, the milestone's votes are cleared and the milestone is confirmed on the same path as `confirm_milestone`, with the same payout, fees, receipt and engagement completion. The oracle that completes the quorum is recorded as the confirmer.
+- The company can still call `confirm_milestone` or `raise_dispute` on the same milestone. Whichever lands first wins. A company confirmation leaves any recorded oracle votes unused, and a dispute moves the milestone out of `ProofSubmitted`, so later oracle votes fail.
+- Pausing `FN_CONFIRM_MILESTONE` with `set_function_paused` pauses this function together with `confirm_milestone`.
+
+```rust
+client.oracle_confirm_milestone(&hris_oracle, &engagement_id, &0);
+```
+
+**Panics:**
+
+| Message                             | When                                                                                                           |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `ContractPaused`                    | The contract is paused.                                                                                        |
+| `FunctionPaused`                    | `FN_CONFIRM_MILESTONE` is paused.                                                                              |
+| `EngagementPaused`                  | The engagement is quarantined.                                                                                 |
+| `MilestoneOnHold`                   | The milestone is on hold.                                                                                      |
+| `engagement not found`              | No engagement has this ID.                                                                                     |
+| `engagement is not active`          | The engagement is not `Active`.                                                                                |
+| `unauthorized`                      | The engagement has no oracles, or `oracle` is not one of them.                                                 |
+| `OracleNotRegistered`               | `oracle` is listed on the engagement but has since been removed from the registry.                            |
+| `invalid milestone index`           | `milestone_index` is out of bounds.                                                                            |
+| `OracleNotPlacementMilestone`       | The milestone is not a `Placement` milestone (`Retention`, `Retainer` and `Shortlist` milestones are refused). |
+| `milestone proof not yet submitted` | The milestone is not `ProofSubmitted`.                                                                         |
+| `PreviousMilestoneNotComplete`      | A prerequisite milestone is not done. This is checked only when the quorum is reached.                          |
+
+**Events** when the quorum is reached: the usual `confirm_milestone` events, with the completing oracle as the actor in the status-change event and as the confirmer in `milestone_payout`, plus `("milestone_confirmed_by_oracle", engagement_id)` with `(milestone_index, oracle)`. Indexers can use this event to tell oracle confirmations apart from company confirmations. A vote below the quorum emits no event.
+
+---
 
 ## Book-keeping Invariants and Stray Tokens (#671, #672)
 
@@ -1734,6 +1993,94 @@ Assume the base cooldown is `2_880` ledgers, `discount_per_star_ledgers = 100` a
 | 5-star average                   | `500`        | `500`      | `2_380`           | `2_380`            |
 
 If the admin instead sets `discount_per_star_ledgers = 300`, the same 5-star recruiter gets `500 × 300 ÷ 100 = 1_500`. That gives `2_880 − 1_500 = 1_380`, which is below the floor, so the effective cooldown is `2_000`.
+
+## Verification Badges and Attesters (#476, #660, #661)
+
+Recruiters and companies can carry a **verification badge**. It is read-only metadata: no lifecycle flow is gated on it. The admin can issue badges, and so can **attesters**: addresses the admin registers, such as KYC providers or partner job boards, that may issue and clear badges within a scope without holding the admin key. Every badge records who issued it.
+
+### `AttesterScope` and `VerificationRecord`
+
+```rust
+pub enum AttesterScope {
+    Recruiter, // may set or clear recruiter badges only
+    Company,   // may set or clear company badges only
+    Both,      // may set or clear both
+}
+
+pub struct VerificationRecord {
+    pub issuer: Address,        // the admin or attester that issued the current badge
+    pub issued_at_ledger: u32,  // ledger at which it was issued
+}
+```
+
+### Attester registry (admin)
+
+| Function                                          | Description                                                                                                                                                                                                                       |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `add_attester(admin, attester, scope)`            | Registers `attester` with `scope`. Calling it again for a registered attester replaces the scope. Emits `("attester_added",)` with `(attester, scope)`.                                                                          |
+| `remove_attester(admin, attester)`                | Unregisters `attester`. It can no longer issue or clear badges. **Badges it already issued stay valid.** Clear them one by one or call `revoke_attester_badges`. Emits `("attester_removed",)` with `attester`.                  |
+| `revoke_attester_badges(admin, attester)` → `u32` | Clears every recruiter and company badge still issued by `attester`, and returns how many it cleared. Works whether or not `attester` is still registered. Badges that another issuer has re-issued since are left alone. Emits `("attester_badges_revoked",)` with `(attester, revoked_count)`. |
+| `get_attester_scope(attester)` → `Option<AttesterScope>` | Anyone. The attester's scope, or `None` if it is not registered.                                                                                                                                                          |
+
+All three admin functions panic with `NoAdmin` after the admin role is renounced, and with `unauthorized` when `admin` is not the admin.
+
+### Issuing badges
+
+| Function                                                     | Caller                                    | Description                                                                                                                                                       |
+| ------------------------------------------------------------ | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `attest_recruiter(attester, recruiter, verified)`            | Attester with `Recruiter` or `Both` scope | Sets (`true`) or clears (`false`) a recruiter's badge. Emits `("recruiter_attested", attester)` with `(recruiter, verified)`.                                       |
+| `attest_company(attester, company, verified)`                | Attester with `Company` or `Both` scope   | Sets or clears a company's badge. Emits `("company_attested", attester)` with `(company, verified)`.                                                               |
+| `set_recruiter_verified(admin, recruiter, verified)`         | Admin                                     | Sets or clears a recruiter's badge, recording the admin as issuer. Emits `("recruiter_verified_set",)` with `(recruiter, verified)`.                               |
+| `set_company_verified(admin, company, verified, expires_at_ledger)` | Admin                              | Sets or clears a company's badge, recording the admin as issuer. `expires_at_ledger = 0` means the badge never expires. Emits `("company_verification_changed", company)` with `(verified, expires_at_ledger)`. |
+
+Panics:
+
+- `attest_recruiter` / `attest_company`: `AttesterNotAuthorized` when the caller is not registered, or its scope does not cover the subject (a `Company` attester calling `attest_recruiter`, for example).
+- `set_company_verified`: `VerificationExpiryMustBeFuture` when `verified` is `true` and `expires_at_ledger` is non-zero but not after the current ledger. Also `NoAdmin` and `unauthorized`.
+- `set_recruiter_verified`: `NoAdmin`, `unauthorized`.
+
+Rules that apply to every issuer:
+
+- **Issuing replaces the record.** Setting a badge that already exists overwrites `VerificationRecord` with the new issuer and ledger. The badge then belongs to the new issuer, so `revoke_attester_badges` on the earlier issuer no longer touches it.
+- **Clearing works on any badge, whoever issued it.** An attester in scope can clear a badge the admin or another attester issued. Clearing a company badge also removes any admin expiry.
+
+```rust
+// Admin registers a KYC provider for company checks only.
+client.add_attester(&admin, &kyc_provider, &AttesterScope::Company);
+
+// The provider verifies a company.
+client.attest_company(&kyc_provider, &company, &true);
+assert!(client.is_company_verified(&company));
+assert_eq!(client.get_company_verification(&company).unwrap().issuer, kyc_provider);
+
+// Later: the admin drops the provider and withdraws everything it issued.
+client.remove_attester(&admin, &kyc_provider);
+let revoked: u32 = client.revoke_attester_badges(&admin, &kyc_provider);
+```
+
+### Reading badges
+
+| Function                                                            | Returns                                                                                                                   |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `is_recruiter_verified(recruiter)` → `bool`                         | Whether the recruiter has a badge. Recruiter badges never expire.                                                         |
+| `is_company_verified(company)` → `bool`                             | Whether the company has a valid badge. See the rules below.                                                               |
+| `get_recruiter_verification(recruiter)` → `Option<VerificationRecord>` | Who issued the current recruiter badge, and when. `None` if unverified, or if verified before issuer records existed. |
+| `get_company_verification(company)` → `Option<VerificationRecord>`  | Who issued the current company badge, and when. `None` if unverified.                                                     |
+
+### How admin and attester company badges combine
+
+Company badges are the only ones that can expire, and only when the admin sets them. `is_company_verified` decides as follows:
+
+1. **If the admin has set a badge with `set_company_verified(.., true, expires_at_ledger)`**, the admin's expiry decides: `true` when `expires_at_ledger == 0` or the current ledger is before `expires_at_ledger`, otherwise `false`.
+2. **Otherwise**, `true` when there is any issuer record, which in practice means a badge from an attester. **Attester badges never expire.**
+
+Consequences:
+
+- An admin badge that has expired makes `is_company_verified` return `false` even if an attester verifies the company later. The admin's expiry flag stays in place until someone clears the badge, and `attest_company(.., true)` does not remove it. In this state `get_company_verification` still returns the attester as issuer. To make an attester badge count again, clear the badge first (`set_company_verified(.., false, 0)` or `attest_company(.., false)`), then re-issue it.
+- An expired admin badge is not removed automatically. `get_company_verification` keeps returning the admin's record until the badge is cleared or re-issued. Use `is_company_verified`, not the record, to decide whether a company is verified.
+- Clearing a company badge from any path (`set_company_verified(.., false, _)`, `attest_company(.., false)` or `revoke_attester_badges`) removes the issuer record and the admin expiry together. The company is then unverified until a badge is issued again.
+
+---
 
 ## Token Allowlist
 
@@ -2061,6 +2408,7 @@ engagement is quarantined.
 | Release only part of a submitted milestone | `propose_partial_confirmation`, then the recruiter calls `accept_partial_confirmation` or `reject_partial_confirmation` |
 | Add or remove a team member who can confirm or dispute | `add_company_member` / `remove_company_member` |
 | Let a second key act for the company                          | `set_company_cosigner`                                 |
+| Stop future retainer instalments (optionally with notice)     | `cancel_retainer_future` ([details](#cancel_retainer_future))  |
 
 #### Recruiter
 
@@ -2115,6 +2463,7 @@ holds, so a keeper or either party can run them.
 | I want to…                                                                             | Call                         |
 | -------------------------------------------------------------------------------------- | ---------------------------- |
 | Move a retention milestone from `Locked` to `Pending` after its unlock ledger          | `unlock_milestone`           |
+| Pay an unlocked retainer instalment to the recruiter side                              | `claim_retainer_instalment` ([details](#claim_retainer_instalment)) |
 | Recuse arbiters who missed the vote deadline, and settle the dispute on the votes cast | `enforce_vote_deadline`      |
 | Send a stalled dispute to the super-arbiter                                            | `escalate_dispute`           |
 | Settle an escalated dispute the super-arbiter did not decide in time                   | `resolve_escalation_timeout` |
@@ -2150,6 +2499,9 @@ holds, so a keeper or either party can run them.
 | Clear a conflict declaration made in error    | `clear_conflict_declaration` ([details](#conflict-of-interest-declarations--pool-suspension-711))                                                                                                                 |
 | Keep a pool member out of new random draws    | `suspend_arbiter_pool_member` / `unsuspend_arbiter_pool_member` ([details](#conflict-of-interest-declarations--pool-suspension-711))                                                                             |
 | Configure payout-token swaps                  | `set_swap_adapter` / `clear_swap_adapter` ([details](#recruiter-payout-tokens-and-the-swap-adapter-458))                                                                                                         |
+| Register or remove a placement oracle         | `add_placement_oracle` / `remove_placement_oracle` ([details](#placement-oracles-667)) |
+| Register, re-scope or remove an attester; withdraw its badges | `add_attester` / `remove_attester` / `revoke_attester_badges` ([details](#verification-badges-and-attesters-476-660-661)) |
+| Mark a company as verified (optionally expiring) | `set_company_verified` ([details](#how-admin-and-attester-company-badges-combine)) |
 | Mark a recruiter as verified                  | `set_recruiter_verified`                                                                                                                                                                                         |
 | Upgrade the contract                          | `set_upgrade_lock_duration`, `propose_upgrade`, then anyone calls `execute_upgrade`                                                                                                                              |
 | Cancel a pending contract upgrade             | `cancel_upgrade` ([details](#cancelling-a-pending-upgrade))                                                                                                                                                     |
