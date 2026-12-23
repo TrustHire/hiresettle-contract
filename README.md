@@ -4281,6 +4281,116 @@ If this does not hold, the call panics with `ConfirmWindowNotElapsed`. In partic
 
 ---
 
+## Milestone Receipts, Invoice References & External References (#669, #572, #790)
+
+Every confirmed milestone can carry three pieces of off-chain reconciliation data: a **payout receipt** written on-chain at confirmation, a recruiter-supplied **invoice reference** that is locked once the milestone is confirmed, and an engagement-level **external reference** from an ATS or job board that is unique per company.
+
+### `MilestoneReceipt`
+
+`get_milestone_receipt(engagement_id, milestone_index)` returns `Option<MilestoneReceipt>`:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `milestone_index` | `u32` | Index of the confirmed milestone. |
+| `confirmed_by` | `Option<Address>` | Who confirmed: the company, a co-signer, a team member, the placement oracle, or the `force_confirm_milestone` caller. `None` for permissionless auto-confirmation in `close_engagement_at_end`. |
+| `confirmed_at_ledger` | `u32` | Ledger of the confirmation. |
+| `payment` | `i128` | Gross amount released by the confirmation, before the platform fee. |
+| `invoice_ref` | `Option<String>` | Invoice reference set before confirmation (see below), if any. |
+| `note_hash` | `Option<String>` | Optional note hash (e.g. an IPFS CID) the company attached when confirming (#665). |
+| `bonus` | `i128` | Gross performance bonus paid with the confirmation, before the platform fee and withholding; `0` when none was paid (#777). |
+
+A receipt is written by the confirmation paths below. A re-confirmation after a replacement overwrites the receipt. Milestones that reach `Resolved` through dispute arbitration have no receipt; their payout is reported by the `dispute_resolved` event.
+
+| Confirmation path | Writes receipt |
+|-------------------|----------------|
+| `confirm_milestone`, `confirm_milestone_with_note`, `confirm_placement_with_salary` | Yes (shared confirmation core) |
+| `confirm_milestone_signed` (relayed, signed confirmation) | Yes (shared confirmation core) |
+| `oracle_confirm_milestone` | Yes, with `confirmed_by` set to the oracle |
+| `batch_confirm_milestones` | Yes, one per milestone |
+| `accept_partial_confirmation` | Yes |
+| `force_confirm_milestone` | Yes, with `confirmed_by` set to the caller |
+| `close_engagement_at_end` | Yes, with `confirmed_by` set to `None` |
+
+### `milestone_payout` event
+
+Every receipt write emits:
+
+```
+("milestone_payout", engagement_id) with (milestone_index, amount, confirmed_by, invoice_ref)
+```
+
+`amount` is the gross payment, `confirmed_by` is `Option<Address>` and `invoice_ref` is `Option<String>`, matching the receipt fields above.
+
+### Invoice references
+
+A recruiter (or their co-signer) attaches an invoice reference to a milestone so the payout can be reconciled off-chain. It can be corrected repeatedly until the milestone is confirmed; after that it is locked.
+
+```rust
+client.set_milestone_invoice_ref(
+    &recruiter,
+    &engagement_id,
+    &0,                                              // milestone_index
+    &String::from_str(&env, "INV-2026-0001"),        // invoice_ref, 1..=64 chars
+);
+
+let invoice = client.get_milestone_invoice_ref(&engagement_id, &0);
+// Some(String("INV-2026-0001"))
+
+let receipt = client.get_milestone_receipt(&engagement_id, &0).unwrap();
+assert_eq!(receipt.invoice_ref, invoice);       // copied into the receipt on confirmation
+```
+
+`set_milestone_invoice_ref(recruiter, engagement_id, milestone_index, invoice_ref)`:
+
+- **Authorisation:** `recruiter` must authorise the call and be the engagement's recruiter or a recruiter co-signer.
+- **Lock:** the reference is locked once the milestone is `Confirmed` or `Resolved`. A replacement that resets a placement milestone to `Pending` unlocks it again.
+- **Event:** `("milestone_invoice_ref_set", engagement_id)` with `(milestone_index, invoice_ref)`.
+- **Uniqueness:** a reference is unique per company (#790). Setting the same reference on a second milestone of the same company panics. When the company changes via `transfer_company`, the references move to the new company and the transfer panics if it already uses one of them.
+
+Lookups:
+
+- `get_milestone_invoice_ref(engagement_id, milestone_index) -> Option<String>`
+- `get_milestone_by_invoice_ref(company, invoice_ref) -> Option<(String, u32)>` returns the `(engagement_id, milestone_index)` holding the reference for that company.
+
+**Panics** from `set_milestone_invoice_ref`:
+
+| Panic | Cause |
+|-------|-------|
+| `ContractPaused` | The contract is paused. |
+| `EngagementPaused` | The engagement is paused. |
+| `InvoiceRefEmpty` | `invoice_ref` is empty. |
+| `InvoiceRefTooLong` | `invoice_ref` is longer than 64 characters. |
+| `engagement is not active` | The engagement is in a terminal status. |
+| `unauthorized` | The caller is not the recruiter or a recruiter co-signer. |
+| `invalid milestone index` | `milestone_index` is out of bounds. |
+| `InvoiceRefLocked` | The milestone is already `Confirmed` or `Resolved`. |
+| `DuplicateInvoiceRef` | Another milestone of the company already holds this reference. |
+
+### External references
+
+An engagement can be created with an external reference from an ATS or job board in `EngagementConfig::external_ref: Option<String>` (passed as the last argument of `create_engagement`).
+
+- **Validation:** the reference must be 1..=64 characters.
+- **Uniqueness:** a reference is unique per company. Creating an engagement with a reference the company already uses panics with `DuplicateExternalRef`.
+- **Transfers:** after `transfer_company` the reference is found under the new company only. If the new company already uses the reference for a different engagement, the transfer panics with `DuplicateExternalRef`.
+- **Retention:** mappings are kept after the engagement ends, so a reference stays reserved for its company.
+
+```rust
+let found = client.get_engagement_by_external_ref(&company, &String::from_str(&env, "ATS-4521"));
+// Some(String("eng-001")) while the engagement created with that reference exists
+```
+
+`get_engagement_by_external_ref(company, external_ref) -> Option<String>` returns the engagement id. `get_engagement_external_ref(engagement_id) -> Option<String>` returns the reference an engagement was created with.
+
+**Panics** from external reference validation:
+
+| Panic | Cause |
+|-------|-------|
+| `ExternalRefEmpty` | The reference is empty. |
+| `ExternalRefTooLong` | The reference is longer than 64 characters. |
+| `DuplicateExternalRef` | The company already uses this reference (on creation or on `transfer_company`). |
+
+
 ## Events
 
 The contract emits Soroban events for all state transitions. Events are grouped by feature area below. Each event's first topic is its symbol name; `engagement_id` appears as a second topic for engagement-scoped events.
