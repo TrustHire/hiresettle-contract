@@ -298,6 +298,11 @@ rate_recruiter ◄── Completed ◄── confirm_milestone(1) ◄── subm
 - **Capping how many engagements a recruiter holds?** See [Recruiter Active-Engagement Caps (#482)](#recruiter-active-engagement-caps-482).
 - **Shortening proof cooldowns for well-rated recruiters?** See [Rating-Based Proof Cooldown Discount (#470)](#rating-based-proof-cooldown-discount-470).
 - **Cancelling a pending contract upgrade, or delaying re-proposal of a rejected split amendment?** See [Contract Upgrades](#contract-upgrades) and [Amendment Re-proposal Cooldown](#amendment-re-proposal-cooldown).
+- **Rating an arbiter's quality after a dispute resolves?** See [Arbiter Rating After Dispute Resolution (#567)](#arbiter-rating-after-dispute-resolution-567).
+- **Expiring an unlocked retention milestone the recruiter never proves?** See [Retention Milestone Proof Deadline (#555)](#retention-milestone-proof-deadline-555).
+- **Seeing which disputes are waiting for an arbiter's vote?** See [Arbiter Dispute Inbox (#568)](#arbiter-dispute-inbox-568).
+- **Using a time-decayed recruiter rating for proof cooldown discounts?** See [Recency-Weighted Recruiter Rating (#596)](#recency-weighted-recruiter-rating-596).
+- **Setting a recruiter verification that expires automatically?** See [Recruiter Verification Expiry (#597)](#recruiter-verification-expiry-597).
 
 ---
 
@@ -1739,6 +1744,108 @@ client.cancel_retainer_future(
 
 ---
 
+## Retention Milestone Proof Deadline (#555)
+
+The no-show penalty (#465) only covers `Placement` milestones. A `Retention` milestone that is unlocked but never proved locks escrow until the engagement-level inactivity timeout. The retention proof deadline lets the admin configure a shorter window and lets anyone sweep expired milestones.
+
+### Configuration
+
+| Function | Caller | Description | Panics |
+| -------- | ------ | ----------- | ------ |
+| `set_retention_proof_deadline(admin, ledgers)` | Admin | Set how many ledgers after a `Retention` milestone becomes unlockable it may remain unproved before anyone can expire it. `0` disables the feature (the default). | `ContractPaused`, `NoAdmin`, `unauthorized` |
+| `get_retention_proof_deadline()` → `u32` | Anyone | Return the configured deadline in ledgers; `0` when disabled. | — |
+
+### `expire_retention_milestone`
+
+```rust
+pub fn expire_retention_milestone(env: Env, engagement_id: String, milestone_index: u32)
+```
+
+Permissionless. Anyone may call once a `Retention` milestone has been in a provable state (`Pending`) for longer than `get_retention_proof_deadline()` without a proof being submitted.
+
+**What it does:**
+- Refunds that milestone's proportional share of `total_amount` to the company (or to the company's pool for pool-funded engagements).
+- Marks the milestone `Resolved`.
+- Leaves all other milestones and the engagement's `Active` status unchanged.
+
+**Panics:**
+
+| Message | Condition |
+| ------- | --------- |
+| `"ContractPaused"` | The contract is globally paused. |
+| `"EngagementPaused"` | The engagement is quarantined. |
+| `"MilestoneOnHold"` | The milestone is under a compliance hold. |
+| `"engagement is not active"` | The engagement is not `Active`. |
+| `"invalid milestone index"` | `milestone_index` is out of bounds. |
+| `"not a retention milestone"` | The milestone is not of kind `Retention`. |
+| `"RetentionProofDeadlineDisabled"` | `get_retention_proof_deadline()` is `0`. |
+| `"RetentionProofDeadlineNotReached"` | The milestone has not been unlockable for the full deadline yet. |
+| `"milestone proof already submitted"` | Proof is already under review or disputed; the deadline does not apply. |
+
+**Event:** `("retention_milestone_expired", engagement_id)` with `(milestone_index, refund)`.
+
+---
+
+## Arbiter Dispute Inbox (#568)
+
+Arbiters have no on-chain index of which disputes need their vote. The dispute inbox maintains a per-arbiter index updated at every dispute lifecycle event.
+
+### How the index is maintained
+
+| Lifecycle event | Effect on the arbiter's index |
+| --------------- | ----------------------------- |
+| `raise_dispute` / `batch_raise_dispute` | Each panel arbiter for that milestone gets an `(engagement_id, milestone_index)` entry added. |
+| `cast_arbiter_vote` / `reveal_vote` | The voting arbiter's entry for that dispute is removed. |
+| `recuse_arbiter` / `enforce_vote_deadline` (forced recusal) | The recused arbiter's entry is removed. |
+| Dispute resolves (any path) | Remaining entries for that dispute are removed from every panel arbiter's index. |
+| `nominate_arbiter_successor` / `claim_arbiter` | Pending entries move from the old arbiter to the new one. |
+| `admin_add_arbiter` | The new arbiter is added to the index for every open dispute on that engagement. |
+| `admin_remove_arbiter` | The removed arbiter's entries for that engagement are cleared. |
+| `request_replacement` | All entries for that engagement are cleared and rebuilt from the new dispute set. |
+
+### Queries
+
+| Function | Arguments | Returns | Description |
+| -------- | --------- | ------- | ----------- |
+| `get_pending_votes(arbiter, page, page_size)` | `arbiter: Address`, `page: u32`, `page_size: u32` | `Vec<(String, u32)>` | Paginated list of `(engagement_id, milestone_index)` pairs where `arbiter` has not yet voted. `page` is 0-indexed. An empty page signals the end. |
+| `get_pending_vote_count(arbiter)` | `arbiter: Address` | `u32` | Total open disputes waiting for `arbiter`'s vote. |
+| `get_pending_votes_as_delegate(delegate, page, page_size)` | `delegate: Address`, `page: u32`, `page_size: u32` | `Vec<(String, u32)>` | Same as `get_pending_votes` but for all arbiters whose active vote delegate is `delegate`. |
+
+All three queries are permissionless and read-only.
+
+---
+
+## Recency-Weighted Recruiter Rating (#596)
+
+`RatingSummary` is a lifetime average. The recency-weighted rating maintains an exponentially decayed score alongside the lifetime average so recent performance influences the proof cooldown discount more than stale feedback.
+
+### Configuration
+
+| Function | Caller | Description | Panics |
+| -------- | ------ | ----------- | ------ |
+| `set_weighted_rating_half_life(admin, half_life_ledgers)` | Admin | Set the half-life for exponential decay in ledgers. `0` disables decay (default). Emits `weighted_hl_set`. | `NoAdmin`, `unauthorized` |
+| `get_weighted_rating_half_life()` → `u32` | Anyone | Return the configured half-life; `0` when disabled. | — |
+| `set_cooldown_uses_recent_rating(admin, use_recent)` | Admin | `false` (default) uses lifetime average for proof cooldown discount. `true` uses the recency-weighted rating. Emits `cooldown_recent_set`. | `NoAdmin`, `unauthorized` |
+| `get_cooldown_uses_recent_rating()` → `bool` | Anyone | Whether the recency-weighted rating drives the cooldown discount. | — |
+
+### Query
+
+`get_recruiter_recent_rating(recruiter)` → `Option<u32>` — the recruiter's current recency-weighted rating as stars × 100, decayed to the current ledger. `None` when unrated or when all historical weight has decayed to zero. The lifetime `get_recruiter_rating` is unchanged.
+
+---
+
+## Recruiter Verification Expiry (#597)
+
+`set_recruiter_verified(true)` is permanent until manually revoked. The expiry variant lets the admin grant a time-bounded badge that lapses automatically.
+
+| Function | Caller | Description | Panics |
+| -------- | ------ | ----------- | ------ |
+| `set_recruiter_verified_until(admin, recruiter, until_ledger)` | Admin | Grant a verification badge expiring at `until_ledger` (must be in the future). Emits `("recruiter_verified_until_set",)` with `(recruiter, until_ledger)`. | `NoAdmin`, `unauthorized`, `VerificationExpiryMustBeFuture` |
+| `get_recruiter_verification_expiry(recruiter)` → `Option<u32>` | Anyone | Return the expiry ledger, or `None` for a permanent badge or unverified recruiter. | — |
+| `is_recruiter_verified(recruiter)` → `bool` | Anyone | Returns `false` once `current_ledger >= until_ledger`. Permanent badges (`set_recruiter_verified(true)`) are unaffected. | — |
+
+---
+
 ## Recruiter Active-Engagement Caps (#482)
 
 Two caps limit how many engagements a recruiter can hold at once. A recruiter can set a cap for themselves, and the admin can set one for every recruiter. The contract enforces the tighter of the two, adjusted for the recruiter's stake.
@@ -1923,6 +2030,71 @@ Every token the contract holds is in one of six tracked buckets, and each bucket
 | `recover_stray_tokens(admin, token, to)` → `i128`            | Admin                                 | Transfers `contract balance − tracked total` to `to`. Tracked funds can't be withdrawn this way. When a config cosigner is set and fn id `7` (`FN_RECOVER_STRAY_TOKENS`) is in `set_sensitive_functions`, the call only opens a pending config change and returns `0`. The transfer then happens on `accept_config_change`, using the stray amount at that moment. Panics: `ContractPaused`, `unauthorized`, `InvalidRecipient`, `NoStrayTokens`. Emits `("stray_tokens_recovered", token)` with `(to, amount)`. |
 
 The running totals only count balances created after they were introduced. On a contract upgraded from an earlier version, don't call `recover_stray_tokens` until `check_token_invariants` reports `totals_consistent`.
+
+---
+
+## Arbiter Rating After Dispute Resolution (#567)
+
+After a dispute resolves, the company and the recruiter can each rate the arbiters who voted on it. These ratings feed a quality signal distinct from the response-time metrics already tracked in `ArbiterStats`, and can optionally influence the random panel draw through `get_arbiter_selection_weight`.
+
+### `rate_arbiter`
+
+```rust
+pub fn rate_arbiter(
+    env: Env,
+    rater: Address,
+    engagement_id: String,
+    milestone_index: u32,
+    arbiter: Address,
+    stars: u32,
+)
+```
+
+**Caller:** `rater` must be the engagement's `company` or `recruiter` (or their registered co-signer). `rater` must sign the transaction.
+
+**Preconditions:**
+- The milestone must be in `Confirmed` or `Resolved` status (dispute must have resolved).
+- `arbiter` must have cast a vote on that dispute (arbiters who did not vote cannot be rated).
+- Each party may rate each arbiter at most once per dispute. A second attempt panics with `AlreadyRatedArbiter`.
+- `stars` must be 1–5; anything else panics with `InvalidRating`.
+
+**What it does:**
+- Increments the arbiter's `RatingSummary` (`rating_count` and `total_stars`).
+- Records that `rater` has rated `arbiter` for this dispute so duplicates are rejected.
+
+**Panics:**
+
+| Message | Condition |
+| ------- | --------- |
+| `"ContractPaused"` | The contract is globally paused. |
+| `"unauthorized"` | `rater` is not the company or recruiter of this engagement (nor a co-signer). |
+| `"engagement not found"` | No engagement has this ID. |
+| `"invalid milestone index"` | `milestone_index` is out of bounds. |
+| `"DisputeNotResolved"` | The milestone is not `Confirmed` or `Resolved`. |
+| `"ArbiterDidNotVote"` | `arbiter` is not on the engagement's panel or did not cast a vote on this dispute. |
+| `"AlreadyRatedArbiter"` | This party already rated this arbiter for this dispute. |
+| `"InvalidRating"` | `stars` is not in the range 1–5. |
+
+**Event:** `("arbiter_rated", engagement_id)` with `(milestone_index, rater, arbiter, stars)`.
+
+### `get_arbiter_rating`
+
+```rust
+pub fn get_arbiter_rating(env: Env, arbiter: Address) -> RatingSummary
+```
+
+Returns the arbiter's aggregated rating across all disputes. `RatingSummary` has two fields: `rating_count: u32` and `total_stars: u32`. An arbiter that has never been rated returns a zeroed summary rather than panicking. Compute the average as `total_stars / rating_count` after checking `rating_count > 0`.
+
+### Blending into selection weight (admin flag)
+
+The admin can enable an optional blend so that an arbiter's quality rating influences their probability of being drawn for a random panel (see [Arbiter Pool & Randomized Panels](#arbiter-pool--randomized-panels-467-468-562)):
+
+| Function | Caller | Description | Panics |
+| -------- | ------ | ----------- | ------ |
+| `set_arbiter_rating_blend_enabled(admin, enabled)` | Admin | When `true`, `get_arbiter_selection_weight` factors in the arbiter's `RatingSummary` alongside the response-time score. Default `false`. Emits `arbiter_rating_blend_set`. | `NoAdmin`, `unauthorized` |
+| `get_arbiter_rating_blend_enabled()` → `bool` | Anyone | Whether blending is active. | — |
+
+With blending off (the default), `get_arbiter_selection_weight` is unchanged. With it on, arbiters with no rating history retain the neutral weight of `50`.
 
 ---
 
@@ -2404,6 +2576,7 @@ engagement is quarantined.
 | Approve a recruiter's proposed handover to a new address      | `accept_recruiter_transfer`                            |
 | Hand the company role on an engagement to another address     | `transfer_company`                                     |
 | Rate the recruiter on a completed engagement                  | `rate_recruiter`                                       |
+| Rate an arbiter's quality after a resolved dispute | `rate_arbiter` ([details](#arbiter-rating-after-dispute-resolution-567)) |
 | Redeem accrued fee rebates                                    | `redeem_company_rebate`                                |
 | Release only part of a submitted milestone | `propose_partial_confirmation`, then the recruiter calls `accept_partial_confirmation` or `reject_partial_confirmation` |
 | Add or remove a team member who can confirm or dispute | `add_company_member` / `remove_company_member` |
@@ -2422,6 +2595,7 @@ engagement is quarantined.
 | Get paid in a different token                           | `set_recruiter_payout_token` / `clear_recruiter_payout_token` ([details](#recruiter-payout-tokens-and-the-swap-adapter-458)) |
 | Hand the engagement to another recruiter address        | `propose_recruiter_transfer` (then the company calls `accept_recruiter_transfer`) |
 | Let a second key act for the recruiter                  | `set_recruiter_cosigner`                                                          |
+| Rate an arbiter's quality after a resolved dispute | `rate_arbiter` ([details](#arbiter-rating-after-dispute-resolution-567)) |
 | Limit how many engagements I hold at once               | `set_recruiter_active_cap` ([details](#recruiter-active-engagement-caps-482))     |
 
 #### Company or recruiter
@@ -2469,6 +2643,7 @@ holds, so a keeper or either party can run them.
 | Settle an escalated dispute the super-arbiter did not decide in time                   | `resolve_escalation_timeout` |
 | Forfeit a placement milestone the recruiter never proved in time                       | `trigger_no_show`            |
 | Close an inactive engagement and refund the company                                    | `expire_engagement`          |
+| Expire an unlocked retention milestone the recruiter never proved past its deadline | `expire_retention_milestone` ([details](#retention-milestone-proof-deadline-555)) |
 | Apply a scheduled platform-fee change once its delay has passed | `apply_scheduled_fee` ([details](#scheduled-platform-fee-changes-541)) |
 | Apply a time-locked contract upgrade                                                   | `execute_upgrade`            |
 | Clear an emergency signer rotation vote after its window has passed                    | `expire_signer_rotation`     |
@@ -2495,6 +2670,7 @@ holds, so a keeper or either party can run them.
 | Tune timing windows                           | `set_confirm_window`, `set_dispute_window`, `set_proof_cooldown`, [`set_cooldown_rating_discount`](#rating-based-proof-cooldown-discount-470), `set_no_show_deadline_ledgers`, `set_amendment_ttl`, `set_super_arbiter_deadline`, `set_arbiter_vote_deadline` |
 | Tune limits                                   | `set_max_active_per_company`, `set_max_replacements`, `set_max_active_per_recruiter` ([details](#recruiter-active-engagement-caps-482)) |
 | Configure arbitration                         | `set_super_arbiter`, `set_arbiter_fee`, `set_split_voting_enabled`, `add_arbiter_pool_member`, `remove_arbiter_pool_member`, `set_bond_forfeit_bps`                                                              |
+| Enable arbiter quality-rating blend into selection weight | `set_arbiter_rating_blend_enabled` ([details](#arbiter-rating-after-dispute-resolution-567)) |
 | Grow or shrink one engagement's arbiter panel | `admin_add_arbiter` / `admin_remove_arbiter`                                                                                                                                                                     |
 | Clear a conflict declaration made in error    | `clear_conflict_declaration` ([details](#conflict-of-interest-declarations--pool-suspension-711))                                                                                                                 |
 | Keep a pool member out of new random draws    | `suspend_arbiter_pool_member` / `unsuspend_arbiter_pool_member` ([details](#conflict-of-interest-declarations--pool-suspension-711))                                                                             |
@@ -3932,6 +4108,7 @@ argument and return-type details.
 | Show a pending dispute settlement for a milestone | `get_pending_dispute_settlement` |
 | Show a company team member's role | `get_company_member_role` |
 | Show the emergency signer set and threshold | `get_emergency_signers` |
+| Show an arbiter's quality rating from parties | `get_arbiter_rating` ([details](#arbiter-rating-after-dispute-resolution-567)) |
 | Show the in-flight emergency signer rotation vote | `get_signer_rotation_vote` |
 | Show open dispute count on an engagement                               | `get_active_dispute_count`                                                    |
 | Show a pending platform-fee change, or the fee-change delay | `get_scheduled_fee` / `get_fee_change_delay` ([details](#scheduled-platform-fee-changes-541)) |
