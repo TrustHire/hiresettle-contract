@@ -2684,6 +2684,9 @@ holds, so a keeper or either party can run them.
 | Register, re-scope or remove an attester; withdraw its badges | `add_attester` / `remove_attester` / `revoke_attester_badges` ([details](#verification-badges-and-attesters-476-660-661)) |
 | Mark a company as verified (optionally expiring) | `set_company_verified` ([details](#how-admin-and-attester-company-badges-combine)) |
 | Mark a recruiter as verified                  | `set_recruiter_verified`                                                                                                                                                                                         |
+| Grant a time-bounded recruiter verification | `set_recruiter_verified_until` ([details](#recruiter-verification-expiry-597)) |
+| Set how long an unlocked retention milestone may go unproved | `set_retention_proof_deadline` ([details](#retention-milestone-proof-deadline-555)) |
+| Configure the recency-rating half-life | `set_weighted_rating_half_life` ([details](#recency-weighted-recruiter-rating-596)) |
 | Upgrade the contract                          | `set_upgrade_lock_duration`, `propose_upgrade`, then anyone calls `execute_upgrade`                                                                                                                              |
 | Cancel a pending contract upgrade             | `cancel_upgrade` ([details](#cancelling-a-pending-upgrade))                                                                                                                                                     |
 | Limit re-proposal of a rejected split amendment | `set_amendment_reprop_cooldown` ([details](#amendment-re-proposal-cooldown))                                                                                                                                  |
@@ -4249,6 +4252,11 @@ argument and return-type details.
 | Show open dispute count on an engagement                               | `get_active_dispute_count`                                                    |
 | Show a pending platform-fee change, or the fee-change delay | `get_scheduled_fee` / `get_fee_change_delay` ([details](#scheduled-platform-fee-changes-541)) |
 | Show who holds the pauser / fee manager / arbiter pool manager role    | `get_pauser` / `get_fee_manager` / `get_arbiter_pool_manager` ([details](#role-based-admin-pauser-fee-manager-arbiter-pool-manager)) |
+| Get a recruiter's recency-weighted rating | `get_recruiter_recent_rating` ([details](#recency-weighted-recruiter-rating-596)) |
+| List disputes awaiting an arbiter's vote | `get_pending_votes` / `get_pending_vote_count` ([details](#arbiter-dispute-inbox-568)) |
+| List disputes a delegate can vote on behalf of its principals | `get_pending_votes_as_delegate` ([details](#arbiter-dispute-inbox-568)) |
+| Get a recruiter's verification expiry ledger | `get_recruiter_verification_expiry` ([details](#recruiter-verification-expiry-597)) |
+| Read the retention proof deadline | `get_retention_proof_deadline` ([details](#retention-milestone-proof-deadline-555)) |
 
 #### Engagement Queries
 
