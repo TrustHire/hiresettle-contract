@@ -298,10 +298,7 @@ rate_recruiter ◄── Completed ◄── confirm_milestone(1) ◄── subm
 - **Capping how many engagements a recruiter holds?** See [Recruiter Active-Engagement Caps (#482)](#recruiter-active-engagement-caps-482).
 - **Shortening proof cooldowns for well-rated recruiters?** See [Rating-Based Proof Cooldown Discount (#470)](#rating-based-proof-cooldown-discount-470).
 - **Cancelling a pending contract upgrade, or delaying re-proposal of a rejected split amendment?** See [Contract Upgrades](#contract-upgrades) and [Amendment Re-proposal Cooldown](#amendment-re-proposal-cooldown).
-- **Expiring an unlocked retention milestone the recruiter never proves?** See [Retention Milestone Proof Deadline (#555)](#retention-milestone-proof-deadline-555).
-- **Seeing which disputes are waiting for an arbiter's vote?** See [Arbiter Dispute Inbox (#568)](#arbiter-dispute-inbox-568).
-- **Using a time-decayed recruiter rating for proof cooldown discounts?** See [Recency-Weighted Recruiter Rating (#596)](#recency-weighted-recruiter-rating-596).
-- **Setting a recruiter verification that expires automatically?** See [Recruiter Verification Expiry (#597)](#recruiter-verification-expiry-597).
+- **Setting a hard deadline so the engagement closes automatically, or unblocking a paused engagement when the admin key is lost?** See [Hard End Dates and the Paused-Engagement Escape Hatch](#hard-end-dates-and-the-paused-engagement-escape-hatch).
 
 ---
 
@@ -472,6 +469,13 @@ Each milestone transitions through the following states. For `Retention` milesto
 
    batch_confirm_milestones can confirm multiple ProofSubmitted
    milestones atomically.
+
+   close_engagement_at_end auto-confirms every ProofSubmitted milestone
+   and refunds the rest once the engagement's end_ledger has passed.
+
+   emergency_exit cancels a paused engagement and refunds all unreleased
+   escrow once the quarantine has lasted longer than the configured
+   pause-escape delay.
 ```
 
 **Dispute Resolution Flow** (via `cast_arbiter_vote`):
@@ -2032,6 +2036,71 @@ The running totals only count balances created after they were introduced. On a 
 
 ---
 
+## Arbiter Rating After Dispute Resolution (#567)
+
+After a dispute resolves, the company and the recruiter can each rate the arbiters who voted on it. These ratings feed a quality signal distinct from the response-time metrics already tracked in `ArbiterStats`, and can optionally influence the random panel draw through `get_arbiter_selection_weight`.
+
+### `rate_arbiter`
+
+```rust
+pub fn rate_arbiter(
+    env: Env,
+    rater: Address,
+    engagement_id: String,
+    milestone_index: u32,
+    arbiter: Address,
+    stars: u32,
+)
+```
+
+**Caller:** `rater` must be the engagement's `company` or `recruiter` (or their registered co-signer). `rater` must sign the transaction.
+
+**Preconditions:**
+- The milestone must be in `Confirmed` or `Resolved` status (dispute must have resolved).
+- `arbiter` must have cast a vote on that dispute (arbiters who did not vote cannot be rated).
+- Each party may rate each arbiter at most once per dispute. A second attempt panics with `AlreadyRatedArbiter`.
+- `stars` must be 1–5; anything else panics with `InvalidRating`.
+
+**What it does:**
+- Increments the arbiter's `RatingSummary` (`rating_count` and `total_stars`).
+- Records that `rater` has rated `arbiter` for this dispute so duplicates are rejected.
+
+**Panics:**
+
+| Message | Condition |
+| ------- | --------- |
+| `"ContractPaused"` | The contract is globally paused. |
+| `"unauthorized"` | `rater` is not the company or recruiter of this engagement (nor a co-signer). |
+| `"engagement not found"` | No engagement has this ID. |
+| `"invalid milestone index"` | `milestone_index` is out of bounds. |
+| `"DisputeNotResolved"` | The milestone is not `Confirmed` or `Resolved`. |
+| `"ArbiterDidNotVote"` | `arbiter` is not on the engagement's panel or did not cast a vote on this dispute. |
+| `"AlreadyRatedArbiter"` | This party already rated this arbiter for this dispute. |
+| `"InvalidRating"` | `stars` is not in the range 1–5. |
+
+**Event:** `("arbiter_rated", engagement_id)` with `(milestone_index, rater, arbiter, stars)`.
+
+### `get_arbiter_rating`
+
+```rust
+pub fn get_arbiter_rating(env: Env, arbiter: Address) -> RatingSummary
+```
+
+Returns the arbiter's aggregated rating across all disputes. `RatingSummary` has two fields: `rating_count: u32` and `total_stars: u32`. An arbiter that has never been rated returns a zeroed summary rather than panicking. Compute the average as `total_stars / rating_count` after checking `rating_count > 0`.
+
+### Blending into selection weight (admin flag)
+
+The admin can enable an optional blend so that an arbiter's quality rating influences their probability of being drawn for a random panel (see [Arbiter Pool & Randomized Panels](#arbiter-pool--randomized-panels-467-468-562)):
+
+| Function | Caller | Description | Panics |
+| -------- | ------ | ----------- | ------ |
+| `set_arbiter_rating_blend_enabled(admin, enabled)` | Admin | When `true`, `get_arbiter_selection_weight` factors in the arbiter's `RatingSummary` alongside the response-time score. Default `false`. Emits `arbiter_rating_blend_set`. | `NoAdmin`, `unauthorized` |
+| `get_arbiter_rating_blend_enabled()` → `bool` | Anyone | Whether blending is active. | — |
+
+With blending off (the default), `get_arbiter_selection_weight` is unchanged. With it on, arbiters with no rating history retain the neutral weight of `50`.
+
+---
+
 ## Feedback Ratings
 
 Once an engagement reaches `Completed`, each side may rate the other once:
@@ -2510,6 +2579,7 @@ engagement is quarantined.
 | Approve a recruiter's proposed handover to a new address      | `accept_recruiter_transfer`                            |
 | Hand the company role on an engagement to another address     | `transfer_company`                                     |
 | Rate the recruiter on a completed engagement                  | `rate_recruiter`                                       |
+| Rate an arbiter's quality after a resolved dispute | `rate_arbiter` ([details](#arbiter-rating-after-dispute-resolution-567)) |
 | Redeem accrued fee rebates                                    | `redeem_company_rebate`                                |
 | Release only part of a submitted milestone | `propose_partial_confirmation`, then the recruiter calls `accept_partial_confirmation` or `reject_partial_confirmation` |
 | Add or remove a team member who can confirm or dispute | `add_company_member` / `remove_company_member` |
@@ -2528,6 +2598,7 @@ engagement is quarantined.
 | Get paid in a different token                           | `set_recruiter_payout_token` / `clear_recruiter_payout_token` ([details](#recruiter-payout-tokens-and-the-swap-adapter-458)) |
 | Hand the engagement to another recruiter address        | `propose_recruiter_transfer` (then the company calls `accept_recruiter_transfer`) |
 | Let a second key act for the recruiter                  | `set_recruiter_cosigner`                                                          |
+| Rate an arbiter's quality after a resolved dispute | `rate_arbiter` ([details](#arbiter-rating-after-dispute-resolution-567)) |
 | Limit how many engagements I hold at once               | `set_recruiter_active_cap` ([details](#recruiter-active-engagement-caps-482))     |
 
 #### Company or recruiter
@@ -2540,6 +2611,7 @@ engagement is quarantined.
 | Change the co-recruiter fee split                                     | `propose_split_amendment`, then the other party calls `accept_split_amendment` or `reject_split_amendment`                         |
 | Change this engagement's dispute window                               | `propose_dispute_window_override`, then the other party calls `accept_dispute_window_override` or `reject_dispute_window_override` |
 | Force-confirm a milestone the company ignored past the confirm window | `force_confirm_milestone`                                                                                                          |
+| Exit a paused engagement once the quarantine has lasted past the escape delay | `emergency_exit` ([details](#emergency_exit)) |
 
 #### Arbiters
 
@@ -2575,7 +2647,7 @@ holds, so a keeper or either party can run them.
 | Settle an escalated dispute the super-arbiter did not decide in time                   | `resolve_escalation_timeout` |
 | Forfeit a placement milestone the recruiter never proved in time                       | `trigger_no_show`            |
 | Close an inactive engagement and refund the company                                    | `expire_engagement`          |
-| Expire an unlocked retention milestone the recruiter never proved past its deadline | `expire_retention_milestone` ([details](#retention-milestone-proof-deadline-555)) |
+| Close an engagement once its hard deadline passes, paying `ProofSubmitted` milestones and refunding the rest | `close_engagement_at_end` ([details](#close_engagement_at_end)) |
 | Apply a scheduled platform-fee change once its delay has passed | `apply_scheduled_fee` ([details](#scheduled-platform-fee-changes-541)) |
 | Apply a time-locked contract upgrade                                                   | `execute_upgrade`            |
 | Clear an emergency signer rotation vote after its window has passed                    | `expire_signer_rotation`     |
@@ -2592,6 +2664,7 @@ holds, so a keeper or either party can run them.
 | Delegate fee changes to another address       | `set_fee_manager` ([details](#role-based-admin-pauser-fee-manager-arbiter-pool-manager))                                                                                                                        |
 | Delegate arbiter pool management to another address | `set_arbiter_pool_manager` ([details](#role-based-admin-pauser-fee-manager-arbiter-pool-manager)); no entry point uses it yet                                                                 |
 | Set up the emergency M-of-N pause             | `set_emergency_signers`, `set_emergency_vote_window`; signers then vote with `cast_emergency_pause_vote`                                                                                                         |
+| Configure (or disable) the paused-engagement escape delay                     | `set_pause_escape_ledgers` ([details](#hard-end-dates-and-the-paused-engagement-escape-hatch))                                                                                                                   |
 | Require a second signer on sensitive setters  | `set_config_cosigner`, `set_sensitive_functions` ([details](#per-function-pause-and-sensitive-functions)); the cosigner approves each change with `accept_config_change`                                                                                                  |
 | Pause, or resume, one state-changing entry point | `set_function_paused` ([details](#per-function-pause-and-sensitive-functions))                                                                                                                                  |
 | Set platform fees                             | `set_platform_fee`, `set_fee_tiers`, `remove_fee_tier`, `waive_platform_fee`, `set_fee_rebate_bps`, `set_token_platform_fee`, `set_company_platform_fee` / `remove_company_platform_fee`                         |
@@ -2602,6 +2675,7 @@ holds, so a keeper or either party can run them.
 | Tune timing windows                           | `set_confirm_window`, `set_dispute_window`, `set_proof_cooldown`, [`set_cooldown_rating_discount`](#rating-based-proof-cooldown-discount-470), `set_no_show_deadline_ledgers`, `set_amendment_ttl`, `set_super_arbiter_deadline`, `set_arbiter_vote_deadline` |
 | Tune limits                                   | `set_max_active_per_company`, `set_max_replacements`, `set_max_active_per_recruiter` ([details](#recruiter-active-engagement-caps-482)) |
 | Configure arbitration                         | `set_super_arbiter`, `set_arbiter_fee`, `set_split_voting_enabled`, `add_arbiter_pool_member`, `remove_arbiter_pool_member`, `set_bond_forfeit_bps`                                                              |
+| Enable arbiter quality-rating blend into selection weight | `set_arbiter_rating_blend_enabled` ([details](#arbiter-rating-after-dispute-resolution-567)) |
 | Grow or shrink one engagement's arbiter panel | `admin_add_arbiter` / `admin_remove_arbiter`                                                                                                                                                                     |
 | Clear a conflict declaration made in error    | `clear_conflict_declaration` ([details](#conflict-of-interest-declarations--pool-suspension-711))                                                                                                                 |
 | Keep a pool member out of new random draws    | `suspend_arbiter_pool_member` / `unsuspend_arbiter_pool_member` ([details](#conflict-of-interest-declarations--pool-suspension-711))                                                                             |
@@ -3649,6 +3723,137 @@ assert_eq!(client.get_engagement_dispute_window(&other_eng_id), client.get_dispu
 - The override is **immutable** once accepted: it cannot be changed without admin intervention.
 - If the global window is later changed via `set_dispute_window`, engagements with overrides are **not** affected — they keep their agreed custom window.
 
+### Hard End Dates and the Paused-Engagement Escape Hatch
+
+#### `close_engagement_at_end`
+
+```rust
+pub fn close_engagement_at_end(env: Env, engagement_id: String)
+```
+
+Closes an engagement once its absolute deadline has passed. **Permissionless**: any address (the company, the recruiter, a keeper bot) may call it once `current_ledger >= end_ledger`.
+
+The deadline is set at creation via `EngagementConfig::end_ledger: Option<u32>`. Engagements without a deadline keep the existing behaviour — calling this function panics with `"NoEndLedger"`.
+
+**What happens to each milestone state:**
+
+| Milestone status at deadline        | Outcome                                                                                              |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `ProofSubmitted`                    | Auto-confirmed with the same economics as `confirm_milestone`: platform fee collected, net payout distributed to the recruiter side. |
+| `Confirmed` / `Resolved`            | Already paid; no action taken (payment is already in `released_amount`).                            |
+| `Locked` / `Pending`                | Proof never submitted; no payment released.                                                          |
+| `Disputed`                          | The call panics with `"DisputePending"`. Resolve the dispute first, then retry.                      |
+
+After processing milestones, every unit of unreleased escrow (`total_amount − released_amount`) is refunded to the company (or credited to the company's pool for pool-funded engagements). The engagement status moves to `Cancelled`.
+
+Calling on a terminal engagement (already `Completed`, `Cancelled`, or `Expired`) is a silent no-op.
+
+The `confirmed_by` field of the receipt for each auto-confirmed milestone is `None`, because the confirmation is permissionless and no single caller is the approver.
+
+**Panics:**
+
+| Message | Condition |
+| ------- | --------- |
+| `"NoEndLedger"` | The engagement was created without `end_ledger`. |
+| `"EndLedgerNotReached"` | `current_ledger < end_ledger`. |
+| `"engagement is not active"` | The engagement is not `Active`. |
+| `"DisputePending"` | At least one milestone is `Disputed`; resolve it first. |
+
+**Events** (permissionless confirmation path):
+
+- Per auto-confirmed milestone: `("milestone_confirmed", engagement_id)` with `(milestone_index, payment)` and `("milestone_payout", engagement_id)` with `(milestone_index, payment, None, invoice_ref)`.
+- Once all milestones are processed: `("engagement_closed_at_end", engagement_id)` with `(released_amount, refund)`.
+
+**Example:**
+
+```rust
+// Set a deadline of 30 days from creation (30 × 17_280 ledgers at ~5 s/ledger).
+let mut config = default_config();
+config.end_ledger = Some(env.ledger().sequence() + 30 * 17_280);
+client.create_engagement(&eng_id, &company, &recruiter, &arbiter_setup,
+                         &token, &total_amount, &job_title, &milestones,
+                         &retention_days, &config);
+
+// After the deadline anyone can close it:
+client.close_engagement_at_end(&eng_id);
+```
+
+---
+
+#### `emergency_exit`
+
+```rust
+pub fn emergency_exit(env: Env, caller: Address, engagement_id: String)
+```
+
+Refund path for an engagement that is **frozen by `pause_engagement`** when the admin key is lost or unavailable. Either the company or the recruiter (or their registered co-signer) may call it once the engagement has been continuously paused for at least `get_pause_escape_ledgers()` ledgers.
+
+The escape hatch is disabled by default (`get_pause_escape_ledgers()` returns `0`). The admin must configure a non-zero delay with `set_pause_escape_ledgers` to enable it.
+
+**Who can call it:**
+
+The `caller` must be the engagement's `company`, the engagement's `recruiter`, or the registered co-signer of either party. Any other caller panics with `"unauthorized"`.
+
+**What it does:**
+
+1. Verifies the engagement is `Active` and quarantined.
+2. Checks the escape delay is non-zero and that the quarantine has lasted at least that many ledgers.
+3. Refunds all unreleased escrow to the company (or to the company's pool for pool-funded engagements). An engagement that is awaiting its `fund_on_accept` escrow has nothing to refund.
+4. Sets the engagement status to `Cancelled`.
+5. Removes the quarantine markers.
+
+**Panics:**
+
+| Message | Condition |
+| ------- | --------- |
+| `"ContractPaused"` | The global pause is active; `emergency_exit` is blocked while the whole contract is paused. |
+| `"engagement is not active"` | The engagement is not `Active`. |
+| `"unauthorized"` | `caller` is neither the company nor the recruiter (nor a co-signer of either). |
+| `"EngagementNotPaused"` | The engagement is not quarantined with `pause_engagement`. |
+| `"EscapeDisabled"` | `get_pause_escape_ledgers()` returns `0`; no escape delay has been configured. |
+| `"EscapeNotReady"` | The quarantine has not lasted `get_pause_escape_ledgers()` ledgers yet. |
+
+**Events:**
+
+- `("emergency_exit", engagement_id)` with the `caller` address.
+- The usual `Active → Cancelled` status-change event (`status_changed`).
+
+**Example:**
+
+```rust
+// Admin enables a 180-day escape window (180 × 17_280 ledgers).
+client.set_pause_escape_ledgers(&admin, &(180 * 17_280));
+
+// Admin quarantines a suspicious engagement.
+client.pause_engagement(&admin, &eng_id, &String::from_str(&env, "under review"));
+
+// After 180 days with no admin action, either party can exit.
+// (advance ledger past the threshold in tests)
+client.emergency_exit(&company, &eng_id);
+// or:
+client.emergency_exit(&recruiter, &eng_id);
+```
+
+---
+
+#### `set_pause_escape_ledgers` / `get_pause_escape_ledgers`
+
+```rust
+pub fn set_pause_escape_ledgers(env: Env, admin: Address, ledgers: u32)
+pub fn get_pause_escape_ledgers(env: Env) -> u32
+```
+
+| Function | Caller | Description | Panics |
+| -------- | ------ | ----------- | ------ |
+| `set_pause_escape_ledgers(admin, ledgers)` | Admin | Set the quarantine duration (in ledgers) after which either party may call `emergency_exit`. Pass `0` to disable the escape hatch entirely (the default). | `ContractPaused`, `NoAdmin`, `unauthorized` |
+| `get_pause_escape_ledgers()` | Anyone | Return the current delay in ledgers. Returns `0` when the escape hatch is disabled. | — |
+
+A typical value is `180 × 17_280 = 3_110_400` (approximately 180 days). The timer starts from the ledger at which `pause_engagement` was most recently called on the engagement, stored under `DataKey::Config(ConfigKey::QuarantineStartedAt(engagement_id))`. Calling `unpause_engagement` and then `pause_engagement` again resets the clock.
+
+**Event:** `set_pause_escape_ledgers` emits `("pause_escape_ledgers_set",)` with `ledgers`.
+
+---
+
 ### Early Exit
 
 The early-exit protocol allows a **recruiter** to request a graceful exit from an engagement before all milestones are completed. It is a three-step flow involving both the recruiter and the company.
@@ -4042,6 +4247,7 @@ argument and return-type details.
 | Show a pending dispute settlement for a milestone | `get_pending_dispute_settlement` |
 | Show a company team member's role | `get_company_member_role` |
 | Show the emergency signer set and threshold | `get_emergency_signers` |
+| Read the paused-engagement escape delay | `get_pause_escape_ledgers` ([details](#hard-end-dates-and-the-paused-engagement-escape-hatch)) |
 | Show the in-flight emergency signer rotation vote | `get_signer_rotation_vote` |
 | Show open dispute count on an engagement                               | `get_active_dispute_count`                                                    |
 | Show a pending platform-fee change, or the fee-change delay | `get_scheduled_fee` / `get_fee_change_delay` ([details](#scheduled-platform-fee-changes-541)) |
@@ -4574,6 +4780,8 @@ The contract emits Soroban events for all state transitions. Events are grouped 
 | `engagement_cancelled`    | `engagement_id` | `refund`                                        | `cancel_engagement` (company + recruiter)               |
 | `engagement_expired`      | `engagement_id` | `refund`                                        | `expire_engagement` (permissionless keeper)             |
 | `engagement_completed`    | `engagement_id` | `(engagement_id, released_amount, ledger)`      | Final milestone confirmed                               |
+| `engagement_closed_at_end` | `engagement_id` | `(released_amount, refund)`                    | `close_engagement_at_end` (permissionless after deadline) |
+| `emergency_exit`          | `engagement_id` | `caller`                                        | `emergency_exit` (company or recruiter after escape delay) |
 | `escrow_topped_up`        | `engagement_id` | `(amount, total_amount)`                        | `top_up_escrow`                                         |
 | `company_transferred`     | `engagement_id` | `(old_company, new_company)`                    | `transfer_company_role`                                 |
 | `recruiter_transferred`   | `engagement_id` | `(old_recruiter, new_recruiter)`                | `accept_recruiter_transfer`                             |
@@ -5073,6 +5281,12 @@ The contract uses panic messages (strings) to signal errors instead of a formal 
 | `Inactivity timeout not reached`     | `expire_engagement`                     | The inactivity threshold has not been met yet. Wait for `get_inactivity_timeout_ledgers()` ledgers since `last_activity_ledger` before expiring.           |
 | `engagement is in a terminal state`  | `expire_engagement`                     | The engagement is already `Cancelled` or `Expired`, so its escrow was already refunded. Checked after the timeout.                                         |
 | `EngagementNotOffered`               | `accept_engagement` or `withdraw_offer` | The engagement is not in `Offered` status: it was created without `require_recruiter_acceptance`, or the offer was already accepted, withdrawn or expired. |
+| `NoEndLedger`                        | `close_engagement_at_end`               | The engagement was created without `EngagementConfig::end_ledger`. Only engagements with a configured deadline can be closed this way.                     |
+| `EndLedgerNotReached`                | `close_engagement_at_end`               | The current ledger is before `end_ledger`. Wait until the deadline and retry.                                                                              |
+| `DisputePending`                     | `close_engagement_at_end`               | At least one milestone is in `Disputed` status. Resolve all disputes before calling.                                                                       |
+| `EngagementNotPaused`                | `emergency_exit`                        | The engagement is not quarantined with `pause_engagement`. The escape hatch requires an active quarantine.                                                 |
+| `EscapeDisabled`                     | `emergency_exit`                        | `get_pause_escape_ledgers()` is `0`. The admin must call `set_pause_escape_ledgers` with a positive value to enable the escape hatch.                      |
+| `EscapeNotReady`                     | `emergency_exit`                        | The quarantine has not lasted `get_pause_escape_ledgers()` ledgers yet. Wait for the full escape delay to elapse.                                          |
 
 ### Configuration & Arbiter
 
